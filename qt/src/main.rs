@@ -245,10 +245,12 @@ impl Request {
                         let (a, b) = text.split_at(index);
                         // A replacement yields intermediate delete and insert snapshots.
                         // Only the last one belongs to the next physical key.
-                        let start = a.char_indices().rev().nth(128).map_or(0, |(i, _)| i);
+                        // Pass more than a session keeps, so that it can see that
+                        // the text was cut and does not take it for the whole line.
+                        let start = a.char_indices().rev().nth(REPORT).map_or(0, |(i, _)| i);
                         field.snapshot = Some((
                             a[start..].to_string(),
-                            b.chars().take(128).collect(),
+                            b.chars().take(REPORT).collect(),
                             caret != anchor,
                         ));
                     }
@@ -259,6 +261,8 @@ impl Request {
         (api().g_variant_unref)(value);
     }
 }
+
+const REPORT: usize = 640;
 
 fn utf16_index(text: &str, mut offset: u32) -> Option<usize> {
     for (i, c) in text.char_indices() {

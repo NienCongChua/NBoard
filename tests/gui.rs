@@ -6,6 +6,8 @@ mod chromium;
 mod code;
 #[path = "gui/firefox.rs"]
 mod firefox;
+#[path = "gui/office.rs"]
+mod office;
 #[path = "gui/sway.rs"]
 mod sway;
 #[path = "gui/wayland.rs"]
@@ -336,6 +338,11 @@ fn main() {
         unsafe { firefox::run(&home) };
         return;
     }
+    if env::args().nth(1).as_deref() == Some("--office") {
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        unsafe { office::run(&home) };
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--code") {
         let home = PathBuf::from(env::var_os("HOME").unwrap());
         unsafe { code::run(&home) };
@@ -429,6 +436,7 @@ fn main() {
     let app = [
         ("NBOARD_TEST_CODE", "--code"),
         ("NBOARD_TEST_FIREFOX", "--firefox"),
+        ("NBOARD_TEST_OFFICE", "--office"),
         ("NBOARD_TEST_CHROMIUM", "--chromium"),
     ]
     .into_iter()

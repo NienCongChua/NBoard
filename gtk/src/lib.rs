@@ -137,6 +137,11 @@ struct State {
     inline: Cell<i32>,
     terminal: accessible::Terminal,
     preedit: preedit::Preedit,
+    office: office::Queue,
+    // When this context last swallowed a key, see accessible::settling.
+    swallowed: Cell<Option<std::time::Instant>>,
+    // When the pending timer last ran, see accessible::Pending::thaw.
+    ticked: Cell<Option<std::time::Instant>>,
     // A field seen clearing itself on Space, e.g. a typing test. Only it
     // gets one commit per word. Weak, like `widget` and `cached`.
     splits: Cell<Ptr>,
@@ -167,6 +172,9 @@ impl Default for State {
             inline: Cell::new(0),
             terminal: accessible::Terminal::default(),
             preedit: preedit::Preedit::default(),
+            office: office::Queue::default(),
+            swallowed: Cell::new(None),
+            ticked: Cell::new(None),
             splits: Cell::new(nil()),
             moz_local: Cell::new(None),
         }
@@ -219,6 +227,7 @@ unsafe extern "C" fn client(ctx: Ptr, window: Ptr) {
             count_clicks();
         }
         s.preedit.forget();
+        s.office.clear();
         s.terminal.cancel(s);
         s.webkit.clear();
         s.web_edit.set(None);
@@ -257,6 +266,7 @@ unsafe extern "C" fn leave(ctx: Ptr) {
         state(ctx).preedit.forget();
         return;
     }
+    state(ctx).office.clear();
     state(ctx).webkit.clear();
     state(ctx).moz_local.set(None);
     state(ctx).terminal.cancel(state(ctx));
@@ -615,11 +625,12 @@ unsafe fn process(
     }
     if !edit.text.is_empty() {
         if let Ok(text) = CString::new(edit.text) {
-            g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+            office::commit(ctx, s, &text);
         }
     }
     !edit.forward
 }
+
 // The field still holds exactly the text the session predicts, only
 // with a different caret. Any other change, e.g. by the page, re-syncs.
 unsafe fn local_matches(ctx: Ptr, s: &State) -> bool {
@@ -682,7 +693,7 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
     };
     let s = state(ctx);
     if s.preedit.on() {
-        let consumed = s.preedit.filter(ctx, s, sym, flags) || commit_plain(ctx, sym, flags);
+        let consumed = s.preedit.filter(ctx, s, sym, flags) || commit_plain(ctx, s, sym, flags);
         return i32::from(consumed);
     }
     if s.busy.replace(true) {
@@ -691,6 +702,11 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
             return 1;
         }
         return 0;
+    }
+    let office = office::document(s.widget.get()) && !(0xffe1..=0xffee).contains(&sym);
+    if office && s.office.hold(event) {
+        s.busy.set(false);
+        return 1;
     }
     // Resolving an outstanding selection on Tab/Return or editor save can
     // dispatch GLib callbacks. Pin the context until the filter unwinds.
@@ -719,7 +735,13 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         accessible::resume_after_boundary(ctx);
     }
     if !consumed {
-        consumed = commit_plain(ctx, sym, flags);
+        consumed = commit_plain(ctx, s, sym, flags);
+    }
+    if office && !consumed {
+        s.office.passed(ctx);
+    }
+    if consumed {
+        s.swallowed.set(Some(std::time::Instant::now()));
     }
     s.busy.set(false);
     if pin {
@@ -728,7 +750,7 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
     i32::from(consumed && !native)
 }
 // Like GtkIMContextSimple, commit a printable key that has no modifier.
-unsafe fn commit_plain(ctx: Ptr, sym: u32, flags: u32) -> bool {
+unsafe fn commit_plain(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {
     if flags & (4 | 8 | 64 | 128 | 0x1c00_0000) != 0 {
         return false;
     }
@@ -742,11 +764,15 @@ unsafe fn commit_plain(ctx: Ptr, sym: u32, flags: u32) -> bool {
     };
     let mut bytes = [0u8; 5];
     ch.encode_utf8(&mut bytes);
-    g_signal_emit_by_name(ctx, cstr!("commit"), bytes.as_ptr());
+    office::commit(
+        ctx,
+        s,
+        CStr::from_bytes_until_nul(&bytes).unwrap_or_default(),
+    );
     true
 }
 unsafe extern "C" fn preedit_text(ctx: Ptr, text: *mut Str, attrs: *mut Ptr, pos: *mut i32) {
-    if state(ctx).preedit.on() {
+    if state(ctx).preedit.on() || state(ctx).preedit.showing() {
         state(ctx).preedit.get(text, attrs, pos);
     } else {
         inline_text(ctx, text, attrs, pos);
@@ -887,6 +913,7 @@ pub unsafe extern "C" fn g_io_module_query() -> *mut Str {
     names
 }
 mod accessible;
+mod office;
 mod peer;
 mod preedit;
 mod startup;

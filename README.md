@@ -177,7 +177,7 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 
 | Nhóm ứng dụng | Cách NBoard nhận phím | Đã thử |
 | --- | --- | --- |
-| GTK 2, 3, 4 (xed, gedit, LibreOffice) | Mô-đun GTK của NBoard | xed, LibreOffice Writer 24.2 |
+| GTK 2, 3, 4 (xed, gedit, LibreOffice) | Mô-đun GTK của NBoard | xed, LibreOffice Writer và Calc 24.2 |
 | Chromium, Electron | Mô-đun GTK và giao diện trợ năng ATK | Chromium 152 |
 | Firefox, Thunderbird | Mô-đun GTK | Firefox 152 |
 | VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125.1 |
@@ -186,7 +186,7 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 | Qt 5, Qt 6 | `nboard-qt`, máy chủ giao thức IBus riêng | Qt 5.15, Qt 6.12 |
 | Zed, terminal X11, Emacs, Java, Wine | XIM qua `nboard-xim` | Zed 1.18.1, xed qua XIM |
 
-Các phép thử trên dùng X11, gõ ở nhiều tốc độ từ 0 đến 120 ms mỗi phím, có lượt chạy khi CPU bận. Bấm vào từng mục dưới đây để xem ghi chú riêng.
+Các phép thử trên dùng X11, gõ ở nhiều tốc độ từ 0 đến 120 ms mỗi phím, có lượt chạy khi CPU bận và khi ứng dụng bị đóng băng ngẫu nhiên giữa lúc gõ. Bấm vào từng mục dưới đây để xem ghi chú riêng.
 
 ### Mở từng ứng dụng bằng NBoard
 
@@ -225,6 +225,8 @@ Nếu trình duyệt chưa bật trợ năng cho trang, có thể mở Chromium 
 
 Trong thư mục mã nguồn, chạy `make vscode` sau khi đã cài NBoard. Lệnh này tạo lối mở theo tài khoản cho `code`, `code-insiders`, `code-oss` hoặc `codium`, bật cây trợ năng của VS Code để NBoard đọc và sửa được chữ trong trình soạn thảo. Không có tiện ích mở rộng nào được cài. Chạy `make vscode-remove` để trả lại lối mở gốc. Sau mỗi lần đổi, thoát hẳn mọi cửa sổ VS Code rồi mở lại.
 
+Bộ gõ vẫn hoạt động khi danh sách gợi ý từ (IntelliSense) đang mở. Khi VS Code khựng, chữ được giữ lại và hiện ra sau khi VS Code chạy tiếp.
+
 Trong terminal tích hợp của VS Code, chữ có thể hiện chậm hơn khi máy bận. Hãy kiểm tra dòng lệnh trước khi bấm Enter.
 
 </details>
@@ -234,6 +236,14 @@ Trong terminal tích hợp của VS Code, chữ có thể hiện chậm hơn khi
 
 
 Sau khi NBoard tự xóa chữ để đổi dấu, Firefox có thể báo vị trí con trỏ lệch. NBoard giữ vị trí con trỏ của mình cho tới khi có cú bấm chuột, phím di chuyển con trỏ hoặc trang đổi nội dung ô. Nhờ vậy có thể bấm vào giữa “đây”, gõ `f` để được “đầy”, rồi gõ `z` để trở lại “đây”.
+
+</details>
+
+<details>
+<summary><b>LibreOffice</b></summary>
+
+
+Writer có bộ đệm phím riêng khi phím đến dồn dập, nên NBoard ghi chữ thẳng vào văn bản và giữ thứ tự với các phím Writer tự xử lý như Backspace. Dấu cách vẫn được gửi như phím thường để AutoCorrect hoạt động, ví dụ tự viết hoa đầu câu.
 
 </details>
 
@@ -333,8 +343,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 
 - Telex là bộ quy tắc, không có từ điển. Một chuỗi tiếng Anh trùng với cách gõ tiếng Việt hợp lệ có thể bị chuyển đổi.
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
-- LibreOffice Writer gom các phím đến dồn dập, ví dụ khi chương trình vừa khựng, rồi mới chèn. Một vài từ trong đợt phím đó có thể sai dấu hoặc giữ nguyên dạng Telex.
-- Khi máy quá tải hoặc trang web treo lâu, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
+- Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
 - Gói dựng sẵn hiện có cho x86-64 với glibc 2.34 trở lên. Kiến trúc khác, musl và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
 - Ứng dụng Flatpak cần cấu hình riêng như trên. Chưa thử Snap.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
@@ -373,9 +382,12 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup` | Chromium lúc vừa khởi động |
 | `make typing-test` | Trang tự xóa ô sau dấu cách, từ 0 đến 120 ms mỗi phím |
+| `make browser-suggest` | Chromium: ô `contenteditable` và ô tìm kiếm có gợi ý |
 | `make firefox` | Firefox, gồm trang treo 145 ms và sửa dấu giữa từ |
+| `make office` | LibreOffice Writer: phím đến dồn, Backspace, AutoCorrect |
 | `make webkit` | WebKitGTK 6 trên GTK 4 |
 | `make code-test` | VS Code với hồ sơ tạm |
+| `make code-suggest` | VS Code khi danh sách gợi ý từ đang mở |
 | `make wayland`, `make kwin`, `make sway` | Phiên Wayland lồng trong X11 |
 | `make dictionary` | Đối chiếu danh sách từ tiếng Anh cục bộ |
 

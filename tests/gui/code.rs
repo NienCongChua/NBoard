@@ -110,6 +110,13 @@ pub unsafe fn run(home: &Path) {
             );
         }
     }
+    let suggest = env::var_os("NBOARD_TEST_CODE_SUGGEST").is_some();
+    if suggest {
+        // Keep IntelliSense at its default, as in a new installation.
+        let off = r#""editor.quickSuggestions":{"comments":"off","other":"off","strings":"off"},"#;
+        assert!(extra.contains(off));
+        extra = extra.replace(off, "");
+    }
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(&settings, format!("{{{extra}")).unwrap();
     fs::write(
@@ -146,6 +153,14 @@ while IFS= read -er line; do printf '%s\n' "$line" >> "$HOME/terminal"; done
     let w = focus_window(&mut editor.0, "nboard-regression.txt");
     XSetInputFocus(d, w, 2, 0);
     XSync(d, 0);
+    if suggest {
+        sleep(4000);
+        check_suggestions(d, &file);
+        key(d, 113, true);
+        XCloseDisplay(d);
+        sleep(500);
+        return;
+    }
     if env::var_os("NBOARD_TEST_CODE_EDITOR").is_some() {
         sleep(5000);
         check_editor_load(d, &file, &editor.0, &profile);
@@ -288,6 +303,24 @@ unsafe fn check_editor_load(d: P, file: &Path, editor: &std::process::Child, pro
     }
     assert_eq!(errors, 0);
     println!("PASS VS Code editor, {total} saved phrases with {count} busy workers");
+}
+
+// Once the file holds words that match the one being typed, the suggestion
+// list opens and takes the accessibility focus from the editor.
+unsafe fn check_suggestions(d: P, file: &Path) {
+    for (line, delay) in [60, 90, 30, 120, 60, 0].into_iter().enumerate() {
+        type_keys(
+            d,
+            "Vieetj Nam ddaats nuwowcs tieengs Vieetj truwowngf hocj ",
+            delay,
+        );
+        sleep(400);
+        key(d, 115, true);
+        expect_line(file, line, "Việt Nam đất nước tiếng Việt trường học ");
+        key(d, 0xff0d, false);
+        sleep(200);
+    }
+    println!("PASS VS Code editor with word suggestions open");
 }
 
 unsafe fn check_editor(d: P, file: &Path) {

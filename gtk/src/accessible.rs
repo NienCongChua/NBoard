@@ -115,7 +115,8 @@ unsafe fn object_states(obj: Ptr) -> Option<(bool, bool)> {
 
 unsafe fn inspect(obj: Ptr, startup: Option<&startup::Startup>) -> Option<Field> {
     let (focused, editable) = object_states(obj)?;
-    if !focused && (!editable || !code_profile()) {
+    let focused = focused || (editable && suggesting(obj));
+    if !focused && !editable {
         return None;
     }
     if !editable && startup.is_none() {
@@ -125,8 +126,11 @@ unsafe fn inspect(obj: Ptr, startup: Option<&startup::Startup>) -> Option<Field>
     let role_name = symbol!("atk_role_get_name", unsafe extern "C" fn(i32) -> Str)?(role);
     if !focused
         && (role_name.is_null()
-            || CStr::from_ptr(role_name).to_bytes() != b"entry"
-            || !controls_quick_pick(obj))
+            || !matches!(
+                CStr::from_ptr(role_name).to_bytes(),
+                b"entry" | b"combo box"
+            )
+            || !controls_focused_option(obj))
     {
         return None;
     }
@@ -151,6 +155,13 @@ unsafe fn inspect(obj: Ptr, startup: Option<&startup::Startup>) -> Option<Field>
                 | b"list item"
                 | b"block quote"
                 | b"article"
+                // Chromium reports a contenteditable without a role as a
+                // group, and a cell or form can be edited in place.
+                | b"panel"
+                | b"grouping"
+                | b"form"
+                | b"table cell"
+                | b"landmark"
         )
     {
         return None;
@@ -230,6 +241,46 @@ unsafe fn field(obj: Ptr, target: Ptr) -> Option<Field> {
     Some(f)
 }
 
+// Chromium preloads its address bar suggestions as a hidden page whose
+// text box always claims the focus. Text committed for it never arrives.
+// Accept it only while its own window is the active one.
+unsafe fn idle_omnibox_popup(obj: Ptr) -> bool {
+    let (Some(parent), Some(states), Some(has)) = (
+        symbol!("atk_object_get_parent", unsafe extern "C" fn(Ptr) -> Ptr),
+        symbol!("atk_object_ref_state_set", unsafe extern "C" fn(Ptr) -> Ptr),
+        symbol!(
+            "atk_state_set_contains_state",
+            unsafe extern "C" fn(Ptr, i32) -> i32
+        ),
+    ) else {
+        return false;
+    };
+    if !startup::Startup::chromium() {
+        return false;
+    }
+    let mut node = obj;
+    for _ in 0..96 {
+        node = parent(node);
+        if node.is_null() {
+            return false;
+        }
+        if Field::has_class(node, "RoundedOmniboxResultsFrame") {
+            let window = parent(node);
+            if window.is_null() {
+                return true;
+            }
+            let set = states(window);
+            if set.is_null() {
+                return true;
+            }
+            let active = has(set, 1) != 0; // ATK_STATE_ACTIVE
+            g_object_unref(set);
+            return !active;
+        }
+    }
+    false
+}
+
 unsafe fn search(
     obj: Ptr,
     depth: u32,
@@ -241,7 +292,9 @@ unsafe fn search(
     }
     *left -= 1;
     if let Some(f) = inspect(obj, startup) {
-        return Some(f);
+        if !idle_omnibox_popup(obj) {
+            return Some(f);
+        }
     }
     let count = symbol!(
         "atk_object_get_n_accessible_children",
@@ -347,7 +400,9 @@ unsafe fn find_focus(s: &State, startup: Option<&startup::Startup>) -> Option<Fi
         let obj = get();
         if !obj.is_null() {
             if let Some(f) = inspect(obj, startup) {
-                return Some(f);
+                if !idle_omnibox_popup(obj) {
+                    return Some(f);
+                }
             }
         }
     }
@@ -471,6 +526,16 @@ impl Field {
         )
         .is_some_and(|set| set(self.target, 0, start, end) != 0)
     }
+    unsafe fn request(&self, start: i32, end: i32) -> bool {
+        if self.selected {
+            return self.set_range(start, end);
+        }
+        symbol!(
+            "atk_text_add_selection",
+            unsafe extern "C" fn(Ptr, i32, i32) -> i32
+        )
+        .is_some_and(|add| add(self.target, start, end) != 0)
+    }
     unsafe fn select_from(&self, start: i32) -> Option<i32> {
         if start < 0 || start >= self.caret {
             return None;
@@ -514,12 +579,39 @@ pub struct Pending {
     editor_selection: Option<Box<EditorSelection>>,
     editor_commit: Option<EditorCommit>,
     focus_gap: Cell<Option<Instant>>,
-    space_in_flight: bool,
+    in_flight: bool,
     since: Instant,
     batch: Option<Instant>,
     text: String,
     expected: String,
     from_delete: bool,
+    // The field at the last commit, and whether it still looks the same.
+    before: Option<(i32, bool, i32)>,
+    silent: bool,
+    // When the last commit was first seen in the field.
+    shown: Option<Instant>,
+    // What the last commit should have replaced, and how often it did not.
+    replaced: Option<Replaced>,
+    // When the editor first showed the requested selection, and whether it
+    // grew or came late.
+    ranged: Option<Instant>,
+    widened: bool,
+    repairs: u8,
+    // A repair waiting for the editor to settle.
+    redo: Option<Instant>,
+    // Kept across a leave and enter of the same field.
+    resumed: bool,
+    // Since when a swallowed key has postponed this edit.
+    held: Option<Instant>,
+}
+
+// The range a commit was meant to replace, its text, and the length of the
+// whole document afterwards.
+struct Replaced {
+    start: i32,
+    end: i32,
+    text: String,
+    total: i32,
 }
 
 // Monaco can publish the updated document before it publishes the new
@@ -638,17 +730,46 @@ const AFTER_ENTER_LIMIT: Duration = Duration::from_millis(320);
 const BOUNDARY_LIMIT: Duration = Duration::from_millis(300);
 const ACK_LIMIT: Duration = Duration::from_millis(600);
 const QUEUED_LIMIT: Duration = Duration::from_secs(4);
-// A native EditContext target can leave the renderer's queue stuck for
-// several seconds, during which nothing else is confirmed. Give up and
-// release the key loop sooner there instead of waiting the full timeout
-// used for an ordinary Chromium field, without inserting over or erasing
-// any range that is not yet confirmed.
-const QUEUED_LIMIT_EDIT_CONTEXT: Duration = Duration::from_millis(500);
+// A field that has not changed at all since the commit has a renderer that
+// is busy, not one that rewrote the text. Forgetting the word then made the
+// next key read the old text and edit the wrong letters.
+const SILENT_LIMIT: Duration = Duration::from_millis(1500);
 // ATK can see a native EditContext commit before Monaco is ready to move
 // its selection to the just-inserted range: selecting that early inserts
 // instead of replacing. Briefly keep Pending alive to hold off only that
 // re-selection, never a delete ack or an already-selected range.
 const EDIT_CONTEXT_SELECTION_GAP: Duration = Duration::from_millis(58);
+const SLOW_RANGE: Duration = Duration::from_millis(60);
+const RANGE_PAUSE: Duration = Duration::from_millis(45);
+const REDO_PAUSE: Duration = Duration::from_millis(90);
+const MAX_REPAIRS: u8 = 6;
+const RANGE_LOST: Duration = Duration::from_millis(300);
+// The editor can publish a commit well before the caret behind it.
+const CARET_WAIT: Duration = Duration::from_millis(200);
+// The same pause counted from when the commit became visible. A renderer
+// that was busy shows it late and still needs this time afterwards.
+const EDIT_CONTEXT_SHOWN_GAP: Duration = Duration::from_millis(42);
+
+// Chromium takes a commit that follows a swallowed key within the same turn
+// of its main loop as the result of that key: the text is lost and a
+// Backspace runs natively. Every later key then waited for that text. Leave
+// a moment in between. Keys that keep arriving join the same edit, but
+// cannot postpone it forever.
+const SETTLE: Duration = Duration::from_millis(3);
+const SETTLE_LIMIT: Duration = Duration::from_millis(40);
+
+fn settling(swallowed: Option<Duration>, age: Duration) -> bool {
+    swallowed.is_some_and(|t| t < SETTLE) && age < SETTLE_LIMIT
+}
+
+// The timer runs every few milliseconds. A much longer gap means that this
+// whole process was held up, so nothing could be confirmed meanwhile. Such a
+// gap must not use up the time the renderer has to answer.
+const LATE: Duration = Duration::from_millis(60);
+
+fn held_up(gap: Duration, planned: Duration) -> Duration {
+    gap.checked_sub(planned + LATE).unwrap_or_default()
+}
 
 pub(super) struct Anchor {
     field: Field,
@@ -672,7 +793,7 @@ pub(super) fn reset_batch(s: &State) {
     if s.pending
         .borrow()
         .as_ref()
-        .is_some_and(Pending::can_suspend)
+        .is_some_and(|p| p.can_suspend() || p.resumed)
     {
         s.pending.take();
         s.input.borrow_mut().clear();
@@ -683,7 +804,8 @@ pub(super) unsafe fn suspend_batch(ctx: Ptr, s: &State) {
     s.suspended.set(None);
     let Some(p) = s.pending.take() else { return };
     let acking_delete = p.acking_delete();
-    if !acking_delete && (!p.can_suspend() || p.text.is_empty())
+    let awaiting = p.awaiting_echo() || p.awaiting_selection();
+    if !acking_delete && !awaiting && (!p.can_suspend() || p.text.is_empty())
         || p.rebase
         || p.field.unresolved
         || s.cached.get() != p.field.obj
@@ -710,7 +832,12 @@ pub(super) unsafe fn suspend_batch(ctx: Ptr, s: &State) {
         // before touching any of the letters we sent.
         let original = anchor.field.caret == p.field.caret
             && anchor.field.selected == p.field.selected
-            && (p.replacing_all || anchor.selection == p.selection);
+            && (p.replacing_all || anchor.selection == p.selection)
+            || p.awaiting_echo() && p.before == Some(anchor.field.shape())
+            || p.awaiting_selection()
+                && anchor.field.caret == p.end
+                && (!anchor.field.selected
+                    || anchor.selection == p.selecting.map(|start| (start, p.end)));
         if anchor.field.target != p.field.target
             || !(original || (p.batch.is_none() && p.confirmed(&anchor.field)))
         {
@@ -729,7 +856,9 @@ pub(super) unsafe fn resume_batch(ctx: Ptr, s: &State) {
     let Some(batch) = s.suspended.take() else {
         return;
     };
-    if batch.left.elapsed() >= Duration::from_millis(5)
+    // The next timer tick discards it anyway. A busy machine can pause
+    // this process between the two notifications.
+    if batch.left.elapsed() >= Duration::from_millis(50)
         || !ENABLED.load(Relaxed)
         || sensitive(ctx, nil())
     {
@@ -753,7 +882,9 @@ pub(super) unsafe fn resume_batch(ctx: Ptr, s: &State) {
     if batch.anchor.is_some_and(|a| a.unchanged()) {
         State::track(&s.cached, batch.pending.field.obj);
         s.input.replace(batch.input);
-        s.pending.replace(Some(batch.pending));
+        let mut pending = batch.pending;
+        pending.resumed = pending.awaiting_echo() || pending.awaiting_selection();
+        s.pending.replace(Some(pending));
     }
 }
 
@@ -801,6 +932,24 @@ impl Field {
                     )
                     .is_some_and(|count| count(self.target) == end)
             })
+    }
+
+    // The character that ends at this offset, unless a line starts there.
+    unsafe fn letter_before(&self, at: i32) -> Option<char> {
+        if at < 1 {
+            return None;
+        }
+        self.read(at - 1, at, |text| text.chars().next())?
+            .filter(|&c| !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{fffc}'))
+    }
+
+    unsafe fn shape(&self) -> (i32, bool, i32) {
+        let count = symbol!(
+            "atk_text_get_character_count",
+            unsafe extern "C" fn(Ptr) -> i32
+        )
+        .map_or(0, |count| count(self.target));
+        (self.caret, self.selected, count)
     }
 
     fn is_empty(&self) -> bool {
@@ -903,9 +1052,19 @@ impl Field {
             editor_selection: None,
             editor_commit: None,
             focus_gap: Cell::new(None),
-            space_in_flight: false,
+            in_flight: false,
             expected: String::new(),
             from_delete: false,
+            before: None,
+            silent: false,
+            shown: None,
+            replaced: None,
+            ranged: None,
+            widened: false,
+            repairs: 0,
+            redo: None,
+            resumed: false,
+            held: None,
         };
         if n > 0 {
             p.editor_selection = EditorSelection::capture(&p.field);
@@ -966,6 +1125,30 @@ impl Pending {
             && self.end - self.start <= self.expected.chars().count() as i32
     }
 
+    // An ordinary commit the field has not shown yet, with or without later
+    // keys. Chromium can leave and enter the same field while a page loads,
+    // and those keys were lost. A real change of field also resets the
+    // context, which discards a resumed edit (see reset_batch).
+    fn awaiting_echo(&self) -> bool {
+        self.batch.is_none()
+            && self.selecting.is_none()
+            && self.selection.is_none()
+            && !self.replacing_all
+            && !self.from_delete
+            && !self.expected.is_empty()
+            && self.end - self.start <= self.expected.chars().count() as i32
+    }
+
+    // Our own selection request is on its way. Nothing is written until
+    // exactly that range appears in the same focused field.
+    fn awaiting_selection(&self) -> bool {
+        self.batch.is_none()
+            && self.selecting.is_some()
+            && self.selection.is_none()
+            && !self.replacing_all
+            && !self.text.is_empty()
+    }
+
     // A Backspace already applied to the field, waiting only for the
     // renderer's ack. Nothing left to write or replay, so this one case
     // can survive a brief leave/enter around the same object. The flag
@@ -993,8 +1176,139 @@ impl Pending {
                     && current.completion().is_some()))
     }
 
+    // The editor has not shown whether the last replacement went to the
+    // right place. A native Backspace would hide what is needed to repair
+    // it, so that deletion has to wait in the same edit.
+    unsafe fn unproven(&self) -> bool {
+        self.replaced.is_some()
+            && self.field.code_editor()
+            && !check(self.field.obj).is_some_and(|f| self.confirmed(&f))
+    }
+
+    // At the start of a line there is no letter to write again (see
+    // keep_nonempty). The editor can delete the single letter itself.
+    unsafe fn lone_letter(&self) -> bool {
+        self.batch.is_none()
+            && self.end - self.start == 1
+            && self.text.chars().count() == 1
+            && self.field.code_editor()
+            && check(self.field.obj).is_some_and(|f| f.letter_before(self.start).is_none())
+    }
+
+    // Monaco ignores an empty commit, so it cannot delete the selection.
+    // Write the letter before it again instead. Never touch a line break.
+    unsafe fn keep_nonempty(&mut self, current: &Field) {
+        if !self.text.is_empty() || self.start >= self.end || !self.field.code_editor() {
+            return;
+        }
+        if let Some(before) = current.letter_before(self.start) {
+            self.text.push(before);
+            self.start -= 1;
+        }
+    }
+
+    // An editor that is still busy can apply a commit to an older selection
+    // than the one it reports: "u" became "uữ" instead of "ữ", or the end of
+    // the old text stayed behind the caret. The length of the document and
+    // the exact old and new text next to each other prove it. Returns where
+    // the misplaced text ends.
+    unsafe fn misplaced(&self, current: &Field) -> Option<i32> {
+        let r = self.replaced.as_ref()?;
+        if self.repairs >= MAX_REPAIRS
+            || self.selecting.is_some()
+            || current.unresolved
+            || current.target != self.field.target
+        {
+            return None;
+        }
+        let (length, extra) = (r.end - r.start, current.shape().2 - r.total);
+        if extra < 0 || extra > length {
+            return None;
+        }
+        let written = self.expected.chars().count() as i32;
+        let same = |from, text: &str| {
+            text.is_empty()
+                || current.read(from, from + text.chars().count() as i32, |t| t == text)
+                    == Some(true)
+        };
+        if current.selected {
+            // The caret and the selection are out of date as well.
+            let whole = extra == length && current.range() == Some((r.start, r.end));
+            return (whole && same(r.start, &r.text) && same(r.end, &self.expected))
+                .then_some(r.end + written);
+        }
+        if extra == 0 {
+            // Everything is in place, but the caret stayed before the text.
+            return (current.caret == r.start
+                && self.since.elapsed() > CARET_WAIT
+                && same(r.start, &self.expected))
+            .then_some(r.start + written);
+        }
+        let before = current.caret - written - r.start;
+        let (head, tail) = leftovers(&r.text, before, extra)?;
+        (same(r.start, head) && same(r.start + before, &self.expected) && same(current.caret, tail))
+            .then_some(r.start + written + extra)
+    }
+
+    unsafe fn about_to_replace(&self, current: &Field, start: i32) -> Option<Replaced> {
+        if !self.field.code_editor() || current.selected != (start < self.end) {
+            return None;
+        }
+        let written = self.text.chars().count() as i32;
+        Some(Replaced {
+            start,
+            end: self.end,
+            text: if start < self.end {
+                current.read(start, self.end, str::to_owned)?
+            } else {
+                String::new()
+            },
+            total: current.shape().2 - (self.end - start) + written,
+        })
+    }
+
+    // A busy editor still uses its older selection for a moment after the
+    // new one is visible. Only then, or after a repair, wait a little more.
+    fn settling_range(&mut self) -> bool {
+        let first = self.ranged.is_none();
+        let shown = *self.ranged.get_or_insert_with(Instant::now);
+        if first && self.since.elapsed() > SLOW_RANGE {
+            self.widened = true;
+        }
+        (self.widened || self.repairs > 0)
+            && unsafe { self.field.code_editor() }
+            && shown.elapsed() < RANGE_PAUSE
+    }
+
+    // Select both and write the word once more, with any keys since then.
+    fn replace_again(&mut self, caret: i32) {
+        let (start, text) = refold(self.end, self.start, &self.expected, &self.text);
+        self.start = start;
+        self.text = text;
+        self.end = caret;
+        self.replaced = None;
+        self.ranged = None;
+        self.repairs += 1;
+        self.since = Instant::now();
+    }
+
+    // Do not count time in which this process did not run at all.
+    fn thaw(&mut self, lost: Duration) {
+        let now = Instant::now();
+        let later = |t: Option<Instant>| t.map(|t| (t + lost).min(now));
+        self.since = (self.since + lost).min(now);
+        self.shown = later(self.shown);
+        self.ranged = later(self.ranged);
+        self.redo = later(self.redo);
+        self.batch = later(self.batch);
+        self.focus_gap.set(later(self.focus_gap.get()));
+    }
+
     fn queued(&self) -> bool {
-        self.selecting.is_some() || self.start < self.end || !self.text.is_empty()
+        self.redo.is_some()
+            || self.selecting.is_some()
+            || self.start < self.end
+            || !self.text.is_empty()
     }
 
     fn previous_message_visible(&self) -> bool {
@@ -1041,15 +1355,13 @@ impl Pending {
         }
 
         let age = self.since.elapsed();
-        if self.space_in_flight && age < SPACE_ECHO_LIMIT {
+        if self.in_flight && age < ECHO_WAIT {
             return Some(8);
         }
         let limit = if self.queued() {
-            if unsafe { self.field.has_class_native_edit_context() } {
-                QUEUED_LIMIT_EDIT_CONTEXT
-            } else {
-                QUEUED_LIMIT
-            }
+            QUEUED_LIMIT
+        } else if self.silent {
+            SILENT_LIMIT
         } else {
             ACK_LIMIT
         };
@@ -1076,8 +1388,15 @@ impl Pending {
         self.start = self.end;
         self.selecting = None;
         self.editor_selection = None;
-        self.space_in_flight = false;
+        self.in_flight = false;
         self.since = Instant::now();
+        self.before = check(self.field.obj).map(|f| f.shape());
+        self.silent = self.before.is_some();
+        self.shown = None;
+        self.replaced = None;
+        self.ranged = None;
+        self.widened = false;
+        self.resumed = false;
         self.expected = std::mem::take(&mut self.text);
         if let Ok(text) = CString::new(self.expected.as_bytes()) {
             g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
@@ -1132,13 +1451,15 @@ impl Pending {
 
     unsafe fn advance(&mut self, ctx: Ptr, current: &Field) -> bool {
         self.focus_gap.set(None);
-        if self.space_in_flight {
-            // The text immediately before Space and immediately after
-            // Backspace can be identical. Do not acknowledge the deletion
-            // from the pre-Space snapshot, then import a stale space on
-            // the next 'd'. Monaco may also coalesce both notifications.
-            self.space_in_flight = waiting_for_space(current.caret, self.end, self.since.elapsed());
-            if self.space_in_flight {
+        self.silent = self.before == Some(current.shape());
+        if self.in_flight {
+            // The text immediately before a commit and immediately after
+            // its Backspace can be identical. Do not acknowledge the
+            // deletion from the earlier snapshot, then import the stale
+            // letter or space on the next key. A renderer may also merge
+            // both changes, so do not wait for the first one for long.
+            self.in_flight = waiting_for_echo(current.caret, self.end, self.since.elapsed());
+            if self.in_flight {
                 return true;
             }
         }
@@ -1158,8 +1479,30 @@ impl Pending {
             }
             self.batch = None;
         }
+        if let Some(since) = self.redo {
+            // The editor drops a selection requested this soon after a
+            // commit for good, although it reports the range.
+            if since.elapsed() < REDO_PAUSE * u32::from(self.repairs.min(3)) {
+                return true;
+            }
+            self.redo = None;
+            self.selecting = Some(self.start);
+            self.since = Instant::now();
+            return current.request(self.start, self.end);
+        }
+        if self.selecting.is_some() {
+            self.keep_nonempty(current);
+        }
         if let Some(pos) = self.selecting {
             if !current.confirms(pos, self.end) {
+                self.ranged = None;
+                if (1..MAX_REPAIRS).contains(&self.repairs) && self.since.elapsed() > RANGE_LOST {
+                    // The editor can miss the request of a repair. Asking
+                    // for the same range again changes no text.
+                    self.repairs += 1;
+                    self.redo = Some(Instant::now());
+                    return true;
+                }
                 if let Some(snapshot) = &mut self.editor_selection {
                     if current.target == self.field.target && current.obj == self.field.obj {
                         snapshot.retry(current, pos, self.end, self.since.elapsed());
@@ -1173,7 +1516,11 @@ impl Pending {
                     return false;
                 }
                 self.selecting = Some(self.start);
+                self.widened = true;
+                self.ranged = None;
                 self.since = Instant::now();
+            } else if self.settling_range() {
+                return true;
             } else {
                 let rest = self.split_word(ctx);
                 let committed = if self.editor_selection.is_some()
@@ -1184,7 +1531,9 @@ impl Pending {
                 } else {
                     None
                 };
+                let replaced = self.about_to_replace(current, pos);
                 self.write(ctx);
+                self.replaced = replaced;
                 self.editor_commit = committed;
                 if let Some(rest) = rest {
                     self.text = rest;
@@ -1198,6 +1547,12 @@ impl Pending {
                     .editor_commit
                     .as_ref()
                     .is_some_and(|c| c.matches(current, self.end, &self.expected));
+            if let Some(end) = self.misplaced(current) {
+                self.replace_again(end);
+                self.editor_commit = None;
+                self.redo = Some(Instant::now());
+                return true;
+            }
             if stale && !self.queued() {
                 // Do not let a subsequent key import the stale selection.
                 return true;
@@ -1208,6 +1563,7 @@ impl Pending {
             if self.field.has_class_native_edit_context()
                 && defer_edit_context_selection(
                     self.since.elapsed(),
+                    self.shown.get_or_insert_with(Instant::now).elapsed(),
                     self.selection,
                     self.from_delete,
                     self.start,
@@ -1223,6 +1579,10 @@ impl Pending {
                 self.end = current.caret;
             }
             self.alternate_offset = 0;
+            // Only a confirmed field tells which letter comes before.
+            if !stale {
+                self.keep_nonempty(current);
+            }
             if self.start < self.end {
                 self.editor_selection = EditorSelection::capture(current);
                 if stale {
@@ -1244,7 +1604,11 @@ impl Pending {
                 self.selecting = Some(self.start);
                 self.since = Instant::now();
             } else if !self.text.is_empty() {
+                let appended = self.about_to_replace(current, self.end);
                 self.write_word(ctx);
+                if self.text.is_empty() {
+                    self.replaced = appended;
+                }
             } else {
                 if current.selected {
                     state(ctx).completion.set(current.range());
@@ -1333,10 +1697,30 @@ impl Pending {
     }
 }
 
-const SPACE_ECHO_LIMIT: Duration = Duration::from_millis(120);
+const ECHO_WAIT: Duration = Duration::from_millis(160);
 
-fn waiting_for_space(caret: i32, deleted_end: i32, elapsed: Duration) -> bool {
-    caret == deleted_end && elapsed < SPACE_ECHO_LIMIT
+// A commit replaced only a part of `old` and `extra` characters of it are
+// left, `before` of them in front of the new text. Return both pieces.
+fn leftovers(old: &str, before: i32, extra: i32) -> Option<(&str, &str)> {
+    let after = usize::try_from(extra - before).ok()?;
+    let at = |n: usize| old.char_indices().map(|(i, _)| i).chain([old.len()]).nth(n);
+    let head = at(usize::try_from(before).ok()?)?;
+    let tail = at(old.chars().count().checked_sub(after)?)?;
+    (head <= tail).then(|| (&old[..head], &old[tail..]))
+}
+
+// The commit `expected` ended at `end`. `text` was going to replace what
+// follows `start`. Return the edit that covers the commit as well.
+fn refold(end: i32, start: i32, expected: &str, text: &str) -> (i32, String) {
+    let origin = end - expected.chars().count() as i32;
+    let kept = usize::try_from(start - origin).unwrap_or(0);
+    let mut all: String = expected.chars().take(kept).collect();
+    all.push_str(text);
+    (start.min(origin), all)
+}
+
+fn waiting_for_echo(caret: i32, deleted_end: i32, elapsed: Duration) -> bool {
+    caret == deleted_end && elapsed < ECHO_WAIT
 }
 
 // Hold off re-selecting a just-inserted append in a native EditContext
@@ -1344,13 +1728,14 @@ fn waiting_for_space(caret: i32, deleted_end: i32, elapsed: Duration) -> bool {
 // ack, an already-selected range, or an append that is already queued.
 fn defer_edit_context_selection(
     since: Duration,
+    shown: Duration,
     selection: Option<(i32, i32)>,
     from_delete: bool,
     start: i32,
     end: i32,
     text: &str,
 ) -> bool {
-    since < EDIT_CONTEXT_SELECTION_GAP
+    (since < EDIT_CONTEXT_SELECTION_GAP || shown < EDIT_CONTEXT_SHOWN_GAP)
         && selection.is_none()
         && !from_delete
         && (start < end || text.is_empty())
@@ -1361,13 +1746,18 @@ fn defer_edit_context_selection(
 // for native undo. Do not predict how many scalars the browser will remove
 // for combining marks, emoji or line boundaries.
 pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
-    let (field, old_end, space_in_flight) = if let Some(p) = s.pending.take() {
-        if p.selecting.is_some() || !p.text.is_empty() || p.start != p.end {
+    let (field, old_end, in_flight) = if let Some(p) = s.pending.take() {
+        let queued = p.selecting.is_some() || !p.text.is_empty() || p.start != p.end;
+        if queued && !p.lone_letter() || p.unproven() {
             *s.pending.borrow_mut() = Some(p);
             return false;
         }
+        // The text being deleted may not be on the screen yet. Until it
+        // is, the field looks as if the deletion had already happened.
+        let unseen = p.in_flight
+            || !p.expected.is_empty() && !check(p.field.obj).is_some_and(|f| p.confirmed(&f));
         let space = p.expected == " " && p.field.code_editor();
-        (p.field, p.end, space)
+        (p.field, p.end, unseen || space)
     } else {
         let Some(f) = focused(s) else { return false };
         if f.selected || f.caret < 1 || f.code_terminal() {
@@ -1405,12 +1795,22 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         editor_selection: None,
         editor_commit: None,
         focus_gap: Cell::new(None),
-        space_in_flight,
+        in_flight,
         since: Instant::now(),
         batch: None,
         text: String::new(),
         expected,
         from_delete: true,
+        before: None,
+        silent: false,
+        shown: None,
+        replaced: None,
+        ranged: None,
+        widened: false,
+        repairs: 0,
+        redo: None,
+        resumed: false,
+        held: None,
     }
     .schedule(ctx, s);
     true
@@ -1420,7 +1820,8 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
     let Some(mut p) = s.pending.take() else {
         return false;
     };
-    if key == Key::Backspace && p.text.is_empty() && p.selecting.is_none() {
+    // With an earlier deletion still queued this one has to join it.
+    if key == Key::Backspace && !p.queued() && !p.unproven() {
         return false;
     }
     // The timer also checks this before writing. A word separator or
@@ -1560,6 +1961,7 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
 pub(super) unsafe fn schedule(ctx: Ptr, s: &State, delay: u32) {
     if s.timer_ms.get() == 0 {
         s.timer_ms.set(delay);
+        s.ticked.set(Some(Instant::now()));
         g_timeout_add_full(0, delay, tick, g_object_ref(ctx), g_object_unref);
     }
 }
@@ -1571,6 +1973,7 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
         return 1;
     }
     let previous_ms = s.timer_ms.replace(0);
+    let gap = s.ticked.replace(None).map(|t| t.elapsed());
     let Some(mut p) = s.pending.take() else {
         s.startup.tick(ctx, s);
         return 0;
@@ -1582,6 +1985,17 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
         s.input.borrow_mut().clear();
         return 0;
     }
+    if let Some(gap) = gap {
+        p.thaw(held_up(gap, Duration::from_millis(previous_ms.into())));
+    }
+    let age = p.held.map_or(Duration::ZERO, |t| t.elapsed());
+    if p.queued() && settling(s.swallowed.get().map(|t| t.elapsed()), age) {
+        p.held.get_or_insert_with(Instant::now);
+        *s.pending.borrow_mut() = Some(p);
+        schedule(ctx, s, SETTLE.as_millis() as u32);
+        return 0;
+    }
+    p.held = None;
     if let Some(current) = check(p.field.obj) {
         if !p.advance(ctx, &current) {
             return 0;
@@ -1589,6 +2003,7 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
         if let Some(interval) = p.next_interval() {
             *s.pending.borrow_mut() = Some(p);
             s.timer_ms.set(interval);
+            s.ticked.set(Some(Instant::now()));
             if interval == previous_ms {
                 return 1;
             }
@@ -1657,6 +2072,11 @@ impl Field {
         code_profile() && Self::has_class(self.obj, "xterm-helper-textarea")
     }
     unsafe fn has_class(obj: Ptr, class: &str) -> bool {
+        Self::attribute(obj, "class", |classes| {
+            classes.split_ascii_whitespace().any(|c| c == class)
+        })
+    }
+    unsafe fn attribute(obj: Ptr, name: &str, test: impl FnOnce(&str) -> bool) -> bool {
         let (Some(attrs), Some(free)) = (
             symbol!(
                 "atk_object_get_attributes",
@@ -1673,10 +2093,9 @@ impl Field {
             if let Some(attr) = node.data.as_ref() {
                 if !attr.name.is_null()
                     && !attr.value.is_null()
-                    && CStr::from_ptr(attr.name).to_bytes() == b"class"
+                    && CStr::from_ptr(attr.name).to_bytes() == name.as_bytes()
                 {
-                    let classes = CStr::from_ptr(attr.value).to_string_lossy();
-                    matched = classes.split_ascii_whitespace().any(|c| c == class);
+                    matched = test(&CStr::from_ptr(attr.value).to_string_lossy());
                     break;
                 }
             }
@@ -1725,6 +2144,17 @@ pub fn code_profile() -> bool {
     })
 }
 
+// While IntelliSense is open, Monaco points aria-activedescendant at the
+// selected suggestion. Chromium then marks that row FOCUSED instead of the
+// editor, which still receives every key. The editor announces this state
+// as autocomplete=list and returns to autocomplete=both when the list
+// closes, including on blur. Treat only that editor as still focused.
+unsafe fn suggesting(obj: Ptr) -> bool {
+    code_profile()
+        && (Field::has_class(obj, "native-edit-context") || Field::has_class(obj, "inputarea"))
+        && Field::attribute(obj, "autocomplete", |value| value == "list")
+}
+
 fn is_code_executable(name: &str) -> bool {
     matches!(name, "code" | "code-oss" | "code-insiders" | "codium")
 }
@@ -1733,16 +2163,18 @@ fn is_code_executable(name: &str) -> bool {
 mod terminal;
 pub(super) use terminal::{code_terminal, Terminal};
 
-// VS Code exposes focus on a Quick Pick option while its entry still
-// receives the keystrokes. Check the entry's own controller relationship
-// and require a focused descendant of that exact list on every edit.
+// A combo box with aria-activedescendant exposes focus on the selected
+// suggestion while its entry still receives the keystrokes: VS Code's
+// Quick Pick, search boxes and mention pickers. Check the entry's own
+// aria-controls relationship and require a focused descendant of that
+// exact list on every edit.
 #[repr(C)]
 struct Targets {
     data: *const Ptr,
     len: u32,
 }
 
-unsafe fn controls_quick_pick(entry: Ptr) -> bool {
+unsafe fn controls_focused_option(entry: Ptr) -> bool {
     let (Some(relations), Some(by_type), Some(targets), Some(parent)) = (
         symbol!(
             "atk_object_ref_relation_set",
@@ -1768,13 +2200,26 @@ unsafe fn controls_quick_pick(entry: Ptr) -> bool {
     let mut found = false;
     if !relation.is_null() {
         if let Some(array) = targets(relation).as_ref() {
-            if array.len == 1 && !array.data.is_null() {
-                let list = *array.data;
-                if !list.is_null() {
-                    let container = parent(list);
-                    found = !container.is_null()
-                        && Field::has_class(container, "quick-input-list")
-                        && focused_option(list, 4, &mut 128);
+            for i in 0..array.len.min(4) as usize {
+                if array.data.is_null() {
+                    break;
+                }
+                let list = *array.data.add(i);
+                if list.is_null() {
+                    continue;
+                }
+                let container = parent(list);
+                let quick_pick = code_profile();
+                if quick_pick
+                    && (array.len != 1
+                        || container.is_null()
+                        || !Field::has_class(container, "quick-input-list"))
+                {
+                    continue;
+                }
+                found = focused_option(list, 4, &mut 128, quick_pick);
+                if found {
+                    break;
                 }
             }
         }
@@ -1783,7 +2228,7 @@ unsafe fn controls_quick_pick(entry: Ptr) -> bool {
     found
 }
 
-unsafe fn focused_option(obj: Ptr, depth: u8, remaining: &mut i32) -> bool {
+unsafe fn focused_option(obj: Ptr, depth: u8, remaining: &mut i32, quick_pick: bool) -> bool {
     let (Some(count), Some(child)) = (
         symbol!(
             "atk_object_get_n_accessible_children",
@@ -1797,7 +2242,7 @@ unsafe fn focused_option(obj: Ptr, depth: u8, remaining: &mut i32) -> bool {
         return false;
     };
     if matches!(object_states(obj), Some((true, false))) {
-        return Field::has_class(obj, "monaco-list-row");
+        return !quick_pick || Field::has_class(obj, "monaco-list-row");
     }
     if depth == 0 {
         return false;
@@ -1809,7 +2254,7 @@ unsafe fn focused_option(obj: Ptr, depth: u8, remaining: &mut i32) -> bool {
         *remaining -= 1;
         let node = child(obj, i);
         if !node.is_null() {
-            let found = focused_option(node, depth - 1, remaining);
+            let found = focused_option(node, depth - 1, remaining, quick_pick);
             g_object_unref(node);
             if found {
                 return true;
@@ -1821,15 +2266,56 @@ unsafe fn focused_option(obj: Ptr, depth: u8, remaining: &mut i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        defer_edit_context_selection, is_code_executable, uppercased, waiting_for_space, Duration,
-        EDITOR_PAIR_GAP, EDIT_CONTEXT_SELECTION_GAP, QUEUED_LIMIT, QUEUED_LIMIT_EDIT_CONTEXT,
-        SPACE_ECHO_LIMIT,
+        defer_edit_context_selection, held_up, is_code_executable, leftovers, refold, settling,
+        uppercased, waiting_for_echo, Duration, ACK_LIMIT, ECHO_WAIT, EDITOR_PAIR_GAP,
+        EDIT_CONTEXT_SELECTION_GAP, EDIT_CONTEXT_SHOWN_GAP, QUEUED_LIMIT, SETTLE, SETTLE_LIMIT,
+        SILENT_LIMIT,
     };
+
+    #[test]
+    fn a_misplaced_replacement_is_written_again_with_later_keys() {
+        // "chu" + w became "chuư"; then x and Space arrived.
+        assert_eq!(refold(3, 3, "ư", ""), (2, "ư".into()));
+        assert_eq!(refold(3, 2, "ư", "ữ "), (2, "ữ ".into()));
+        assert_eq!(refold(6, 6, "ữ mô", "t"), (2, "ữ môt".into()));
+        // Backspaces reached text before the commit.
+        assert_eq!(refold(3, 1, "ư", "x"), (1, "x".into()));
+    }
+
+    #[test]
+    fn leftovers_of_a_misplaced_commit_are_found_on_both_sides() {
+        assert_eq!(leftovers("êt", 2, 2), Some(("êt", "")));
+        assert_eq!(leftovers("eệt mu", 0, 5), Some(("", "ệt mu")));
+        assert_eq!(leftovers("ệt mệt m", 4, 8), Some(("ệt m", "ệt m")));
+        assert_eq!(leftovers("ti", 1, 1), Some(("t", "")));
+        assert_eq!(leftovers("ti", 3, 2), None);
+        assert_eq!(leftovers("ti", -1, 1), None);
+        assert_eq!(leftovers("ti", 0, 3), None);
+    }
+
+    #[test]
+    fn a_commit_never_follows_a_swallowed_key_at_once() {
+        let ms = Duration::from_millis;
+        assert!(settling(Some(ms(0)), ms(0)));
+        assert!(!settling(Some(SETTLE), ms(0)));
+        assert!(!settling(None, ms(0)));
+        // Keys arriving without a pause cannot hold the text back forever.
+        assert!(!settling(Some(ms(0)), SETTLE_LIMIT));
+    }
+
+    #[test]
+    fn a_frozen_process_does_not_use_up_the_reply_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(held_up(ms(20), ms(20)), ms(0));
+        assert_eq!(held_up(ms(70), ms(20)), ms(0));
+        assert_eq!(held_up(ms(720), ms(20)), ms(640));
+    }
 
     #[test]
     fn defers_a_fresh_native_edit_context_append_only_briefly() {
         assert!(defer_edit_context_selection(
             Duration::from_millis(0),
+            EDIT_CONTEXT_SHOWN_GAP,
             None,
             false,
             0,
@@ -1838,6 +2324,7 @@ mod tests {
         ));
         assert!(defer_edit_context_selection(
             Duration::from_millis(57),
+            EDIT_CONTEXT_SHOWN_GAP,
             None,
             false,
             0,
@@ -1846,6 +2333,7 @@ mod tests {
         ));
         assert!(!defer_edit_context_selection(
             Duration::from_millis(58),
+            EDIT_CONTEXT_SHOWN_GAP,
             None,
             false,
             0,
@@ -1853,12 +2341,29 @@ mod tests {
             "",
         ));
         assert_eq!(EDIT_CONTEXT_SELECTION_GAP, Duration::from_millis(58));
+        // A stalled renderer showed the text just now, long after the commit.
+        for (shown, wait) in [(0, true), (41, true), (42, false)] {
+            assert_eq!(
+                defer_edit_context_selection(
+                    Duration::from_millis(700),
+                    Duration::from_millis(shown),
+                    None,
+                    false,
+                    0,
+                    1,
+                    "",
+                ),
+                wait
+            );
+        }
     }
 
     #[test]
     fn appends_can_proceed_while_replacements_wait() {
-        let defer =
-            |start, text| defer_edit_context_selection(Duration::ZERO, None, false, start, 1, text);
+        let defer = |start, text| {
+            let zero = Duration::ZERO;
+            defer_edit_context_selection(zero, zero, None, false, start, 1, text)
+        };
         assert!(!defer(1, "x"));
         assert!(defer(1, ""));
         assert!(defer(0, "ấ"));
@@ -1868,6 +2373,7 @@ mod tests {
     fn never_defers_after_a_delete_or_with_an_existing_selection() {
         assert!(!defer_edit_context_selection(
             Duration::from_millis(0),
+            EDIT_CONTEXT_SHOWN_GAP,
             None,
             true,
             0,
@@ -1876,6 +2382,7 @@ mod tests {
         ));
         assert!(!defer_edit_context_selection(
             Duration::from_millis(0),
+            EDIT_CONTEXT_SHOWN_GAP,
             Some((0, 1)),
             false,
             0,
@@ -1885,13 +2392,12 @@ mod tests {
     }
 
     #[test]
-    fn edit_context_timing_is_tighter_than_the_ordinary_chromium_defaults() {
-        // A native EditContext target must not wait as long as an ordinary
-        // Chromium field when its renderer queue is stuck, and the first
-        // d/u pair gap must stay well under one typical key interval.
+    fn a_silent_renderer_gets_more_time_than_a_changed_field() {
+        // The first d/u pair gap must stay well under one typical key
+        // interval, while a word outlives a renderer stalled for a second.
         assert!(EDITOR_PAIR_GAP < Duration::from_millis(40));
-        assert!(QUEUED_LIMIT_EDIT_CONTEXT < QUEUED_LIMIT);
-        assert!(QUEUED_LIMIT_EDIT_CONTEXT >= Duration::from_millis(200));
+        assert!(ACK_LIMIT < SILENT_LIMIT && SILENT_LIMIT < QUEUED_LIMIT);
+        assert!(SILENT_LIMIT > Duration::from_secs(1));
     }
 
     #[test]
@@ -1907,10 +2413,10 @@ mod tests {
     #[test]
     fn editor_space_and_backspace_can_have_the_same_caret() {
         // dầu -> dầu<space> -> dầu. A coalesced update must not hang.
-        assert!(waiting_for_space(3, 3, Duration::from_millis(10)));
-        assert!(!waiting_for_space(4, 3, Duration::from_millis(30)));
-        assert!(!waiting_for_space(3, 3, SPACE_ECHO_LIMIT));
-        assert!(!waiting_for_space(1, 3, Duration::from_millis(10)));
+        assert!(waiting_for_echo(3, 3, Duration::from_millis(10)));
+        assert!(!waiting_for_echo(4, 3, Duration::from_millis(30)));
+        assert!(!waiting_for_echo(3, 3, ECHO_WAIT));
+        assert!(!waiting_for_echo(1, 3, Duration::from_millis(10)));
     }
 
     #[test]

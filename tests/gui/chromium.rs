@@ -397,6 +397,58 @@ unsafe fn typing_test(d: P, w: usize) {
     println!("PASS Chromium typing test page that clears its field on Space, {count} busy workers");
 }
 
+// A bare contenteditable has the role "panel", and Chromium's preloaded
+// address bar popup holds a hidden text box that always claims the focus.
+// The combo box moves accessibility focus to a suggestion on every input.
+const SUGGEST_PAGE: &str = r#"<!doctype html><meta charset=utf-8>
+    <title>NBoard regression</title>
+    <div id=plain contenteditable autofocus style="height:9em"></div>
+    <input id=combo role=combobox aria-autocomplete=list aria-controls=list>
+    <ul id=list role=listbox></ul>
+    <script>
+    const title=s=>document.title='NBoard regression '+s;
+    plain.onfocus=()=>title('ready');
+    combo.onfocus=()=>title('combo');
+    if(document.activeElement===plain) title('ready');
+    document.oninput=e=>{
+        const s=e.target===combo?combo.value:plain.textContent;
+        title('value-'+s.replace(/[ \u00a0]/g,'_')+'!');
+        if(e.target!==combo) return;
+        const word=s.split(' ').pop();
+        list.innerHTML=word&&[0,1,2].map(i=>`<li role=option id=o${i}>${word} ${i}</li>`).join('');
+        if(word) combo.setAttribute('aria-activedescendant','o0');
+        else combo.removeAttribute('aria-activedescendant');
+    };
+    </script>"#;
+
+unsafe fn suggest_test(d: P, window: usize) {
+    for field in ["ready", "combo"] {
+        wait_field(window, field);
+        let mut text = String::new();
+        for (delay, keys, word) in [
+            (40, "Ddaay ", "Đây "),
+            (15, "tieengs ", "tiếng "),
+            (90, "Vieetj ", "Việt "),
+            (0, "truwowngf ", "trường "),
+        ] {
+            for c in keys.chars() {
+                key(d, c as usize, false);
+                thread::sleep(Duration::from_millis(delay));
+            }
+            text.push_str(word);
+            let started = Instant::now();
+            wait_value(window, &text);
+            // Writing to the hidden box took four seconds to give up.
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{field}: {text}"
+            );
+        }
+        key(d, 0xff09, false);
+    }
+    println!("PASS Chromium bare contenteditable and combo box suggestions");
+}
+
 pub unsafe fn run(home: &std::path::Path) {
     assert!(home.join("private-test").is_file());
     assert!(env::var_os("XAUTHORITY").is_some());
@@ -482,8 +534,11 @@ pub unsafe fn run(home: &std::path::Path) {
     );
     let startup = env::var_os("NBOARD_TEST_STARTUP").is_some();
     let typing = env::var_os("NBOARD_TEST_TYPING").is_some();
+    let suggest = env::var_os("NBOARD_TEST_SUGGEST").is_some();
     let page = if typing {
         TYPING_PAGE
+    } else if suggest {
+        SUGGEST_PAGE
     } else if startup {
         // A page can advance focus on the first input event. No part
         // of the initial burst should be replayed into the next field.
@@ -534,7 +589,11 @@ pub unsafe fn run(home: &std::path::Path) {
                 "--user-data-dir={}",
                 home.join("chromium").display()
             ))
-            .arg(if startup { format!("--app={url}") } else { url })
+            .arg(if startup || suggest {
+                format!("--app={url}")
+            } else {
+                url
+            })
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -546,6 +605,14 @@ pub unsafe fn run(home: &std::path::Path) {
         XSync(d, 0);
         wait_field(w, "ready");
         typing_test(d, w);
+        key(d, 'q' as usize, true);
+        XCloseDisplay(d);
+        return;
+    }
+    if suggest {
+        XSetInputFocus(d, w, 2, 0);
+        XSync(d, 0);
+        suggest_test(d, w);
         key(d, 'q' as usize, true);
         XCloseDisplay(d);
         return;

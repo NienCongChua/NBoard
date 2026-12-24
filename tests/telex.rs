@@ -758,3 +758,64 @@ fn navigation_never_guesses_unknown_text() {
     }
     assert_eq!(s.press(Key::Char('f')).text, "àu");
 }
+
+// A client that reports only the text near the caret must not make the
+// session forget the keys of the current word, however long the line is.
+#[test]
+fn a_shortened_report_keeps_the_typo_recovery() {
+    let window = |text: &str, chars: usize| -> String {
+        let skip = text.chars().count().saturating_sub(chars);
+        text.chars().skip(skip).collect()
+    };
+    for before in ["", "một dòng ngắn ", &"một câu khá dài, ".repeat(60)] {
+        for (keys, expected) in [
+            ("tir\x08eengs", "tiếng"),
+            ("Vier\x08etj", "Việt"),
+            ("vieet \x08j", "việt"),
+            ("daauf \x08ds", "đấu"),
+        ] {
+            for (chars, partial) in [(64, true), (usize::MAX, false)] {
+                let mut field = before.to_owned();
+                let mut session = Session::default();
+                for c in keys.chars() {
+                    let key = if c == '\x08' {
+                        Key::Backspace
+                    } else {
+                        // The client is asked before every printable key.
+                        if partial {
+                            session.sync_partial(&window(&field, chars), false);
+                        } else {
+                            session.sync(&field, "", false);
+                        }
+                        Key::Char(c)
+                    };
+                    let edit = session.press(key);
+                    for _ in 0..edit.remove + usize::from(key == Key::Backspace) {
+                        field.pop();
+                    }
+                    field.push_str(&edit.text);
+                    if edit.forward && key != Key::Backspace {
+                        field.push(c);
+                    }
+                }
+                assert_eq!(
+                    field.strip_prefix(before),
+                    Some(expected),
+                    "{keys:?} after {} bytes, partial {partial}",
+                    before.len()
+                );
+            }
+        }
+    }
+}
+
+// The same report after a click must still be believed.
+#[test]
+fn a_shortened_report_of_other_text_is_not_mistaken_for_ours() {
+    let mut session = Session::default();
+    session.sync_partial("mua dau", false);
+    session.press(Key::Backspace);
+    session.sync_partial("ban", false);
+    let edit = session.press(Key::Char('s'));
+    assert_eq!((edit.remove, edit.text.as_str()), (2, "án"));
+}

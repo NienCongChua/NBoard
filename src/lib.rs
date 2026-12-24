@@ -184,11 +184,17 @@ impl Session {
     /// or field. Unchanged spelling preserves the physical keystrokes even if
     /// a client reset its IM context.
     pub fn sync(&mut self, left: &str, right: &str, selection: bool) {
+        self.import(left, right, selection, false);
+    }
+
+    fn import(&mut self, left: &str, right: &str, selection: bool, partial: bool) {
         if selection {
             self.clear();
             self.selection = true;
             return;
         }
+        // Our own copy, the report, or both can be cut at the front.
+        let cut = partial || !self.start_known || left.len() > HISTORY;
         self.start_known = left.len() <= HISTORY;
         self.end_known = right.chars().nth(HISTORY).is_none();
         let left = if left.len() > HISTORY {
@@ -200,7 +206,17 @@ impl Session {
         } else {
             left
         };
-        if self.left != left {
+        let same_end = cut
+            && !left.is_empty()
+            && !self.left.is_empty()
+            && (self.left.ends_with(left) || left.ends_with(&self.left));
+        if self.left != left && same_end && self.replacement.is_none() && self.word() == tail(left)
+        {
+            // Only the length of the known text differs, so the user moved
+            // nothing. Keep the keystrokes, even right after Backspace.
+            self.left.clear();
+            self.left.push_str(left);
+        } else if self.left != left {
             // After replacing a selection we initially know only the inserted
             // letters. Keep their boundary if importing the old prefix would
             // make the initial consonants impossible (d + dầu). A valid
@@ -232,7 +248,7 @@ impl Session {
     /// caret, such as the current word. Home and End then forget the context
     /// instead of guessing what lies beyond it.
     pub fn sync_partial(&mut self, left: &str, selection: bool) {
-        self.sync(left, "", selection);
+        self.import(left, "", selection, true);
         self.start_known = false;
         self.end_known = false;
     }

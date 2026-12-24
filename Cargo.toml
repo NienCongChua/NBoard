@@ -1,6 +1,6 @@
 [package]
 name = "nboard"
-version = "0.2.25"
+version = "0.2.26"
 edition = "2021"
 rust-version = "1.74"
 description = "Vietnamese Telex input for Linux"

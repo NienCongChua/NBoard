@@ -137,6 +137,21 @@ impl Preedit {
         self.visible.borrow_mut().clear();
     }
 
+    pub(super) fn showing(&self) -> bool {
+        !self.visible.borrow().is_empty()
+    }
+
+    /// Commit text as a composition that ends at once, for a program that
+    /// inserts compositions directly but delays plain commits.
+    pub(super) unsafe fn commit_composed(&self, ctx: Ptr, text: &CStr) {
+        let Ok(shown) = text.to_str() else { return };
+        self.show(ctx, shown);
+        self.visible.borrow_mut().clear();
+        g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+        g_signal_emit_by_name(ctx, cstr!("preedit-changed"));
+        g_signal_emit_by_name(ctx, cstr!("preedit-end"));
+    }
+
     unsafe fn show(&self, ctx: Ptr, text: &str) {
         let was = std::mem::replace(&mut *self.visible.borrow_mut(), text.to_owned());
         if was == text {
