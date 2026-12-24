@@ -1,0 +1,12 @@
+[package]
+name = "nboard-gtk"
+version = "0.2.25"
+edition = "2021"
+rust-version = "1.74"
+license-file = "../LICENSE"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nboard = { path = ".." }

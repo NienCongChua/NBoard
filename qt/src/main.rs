@@ -1,0 +1,741 @@
+//! A private per-application or per-login Qt input endpoint.
+//! The app keeps its normal session bus. No desktop-wide name is claimed.
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::io::{BufRead, BufReader};
+use std::os::unix::{
+    fs::{DirBuilderExt, MetadataExt},
+    process::CommandExt,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+extern "C" {
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn getppid() -> i32;
+    fn getuid() -> u32;
+}
+use std::path::PathBuf;
+use std::ptr::null;
+use std::{
+    env, fs, io,
+    process::{Child, Command, Stdio},
+};
+fn nil() -> P {
+    std::ptr::null_mut()
+}
+use nboard::{Edit, Key, Session};
+use std::sync::Mutex;
+type P = *mut c_void;
+type Str = *const c_char;
+macro_rules! c {
+    ($s:literal) => {
+        concat!($s, "\0").as_ptr().cast::<c_char>()
+    };
+}
+
+// Load the installed GIO ABI at runtime, so a cross-build needs only
+// the target C runtime. The handle remains live until process exit.
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(name: Str, flags: i32) -> P;
+    fn dlsym(handle: P, name: Str) -> P;
+}
+macro_rules! system_api {
+    ($($name:ident: $ty:ty),* $(,)?) => {
+        struct Api { $($name: $ty),* }
+        impl Api {
+            unsafe fn load()->io::Result<Self>{
+                let handle=dlopen(c!("libgio-2.0.so.0"),2);
+                if handle.is_null(){return Err(io::Error::other("Missing libgio-2.0.so.0"));}
+                Ok(Self { $($name:{
+                    let sym=dlsym(handle,concat!(stringify!($name),"\0").as_ptr().cast());
+                    if sym.is_null(){return Err(io::Error::other(stringify!($name)));}
+                    std::mem::transmute::<P,$ty>(sym)
+                }),* })
+            }
+        }
+    }
+}
+static API: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+fn api() -> &'static Api {
+    API.get().expect("GIO initialized before dispatch")
+}
+system_api! {
+    g_dbus_connection_new_for_address_sync: unsafe extern "C" fn(Str,i32,P,P,P)->P,
+    g_dbus_connection_call_sync: unsafe extern "C" fn(P,Str,Str,Str,Str,P,Str,i32,i32,P,P)->P,
+    g_dbus_connection_add_filter: unsafe extern "C" fn(P,unsafe extern "C" fn(P,P,i32,P)->P,P,unsafe extern "C" fn(P))->u32,
+    g_dbus_connection_emit_signal: unsafe extern "C" fn(P,Str,Str,Str,Str,P,P)->i32,
+    g_dbus_connection_send_message: unsafe extern "C" fn(P,P,i32,P,P)->i32,
+    g_dbus_message_get_message_type: unsafe extern "C" fn(P)->i32,
+    g_dbus_message_get_member: unsafe extern "C" fn(P)->Str,
+    g_dbus_message_get_path: unsafe extern "C" fn(P)->Str,
+    g_dbus_message_get_sender: unsafe extern "C" fn(P)->Str,
+    g_dbus_message_get_body: unsafe extern "C" fn(P)->P,
+    g_dbus_message_new_method_reply: unsafe extern "C" fn(P)->P,
+    g_dbus_message_set_body: unsafe extern "C" fn(P,P),
+    g_object_unref: unsafe extern "C" fn(P),
+    g_variant_new: unsafe extern "C" fn(Str,...)->P,
+    g_variant_get: unsafe extern "C" fn(P,Str,...),
+    g_variant_is_of_type: unsafe extern "C" fn(P,Str)->i32,
+    g_variant_unref: unsafe extern "C" fn(P),
+    g_variant_get_child_value: unsafe extern "C" fn(P,usize)->P,
+    g_variant_n_children: unsafe extern "C" fn(P)->usize,
+    g_variant_is_container: unsafe extern "C" fn(P)->i32,
+    g_variant_get_string: unsafe extern "C" fn(P,P)->Str,
+}
+
+// A native key returned directly to Qt can overtake queued D-Bus signals.
+// Use the same connection until the widget reports its new position.
+#[derive(Default, PartialEq, Eq)]
+enum Queue {
+    #[default]
+    Idle,
+    Writing,
+    Tab,
+}
+
+#[derive(Default)]
+struct Context {
+    owner: String,
+    session: Session,
+    off: bool,
+    disabled: bool,
+    protected: bool,
+    snapshot: Option<(String, String, bool)>,
+    queue: Queue,
+}
+impl Context {
+    fn reset(&mut self) {
+        self.session.clear();
+        self.snapshot = None;
+        self.queue = Queue::Idle;
+    }
+
+    fn press(&mut self, sym: u32, state: u32) -> Edit {
+        if let Some((a, b, selected)) = self.snapshot.take() {
+            // A selection belongs to one snapshot, not to the whole burst.
+            self.session.sync(&a, &b, selected);
+            self.queue = Queue::Idle;
+        }
+        // A queued Tab can move to a protected widget. Until Qt reports
+        // the new context, relay the original events without composing them.
+        if self.queue == Queue::Tab {
+            return Edit::PASS;
+        }
+        let key = Key::from_sym(sym, state);
+        // Even after the space is acknowledged, Qt may dispatch native
+        // Backspace after the next CommitText. Keep the single ASCII space
+        // deletion ordered with the correction. Leave selections, emoji
+        // and other graphemes to the widget.
+        let undo_space = key == Key::Backspace && self.session.prefix().ends_with(' ');
+        let mut edit = self.session.press(key);
+        if undo_space {
+            edit.remove = 1;
+            edit.forward = false;
+        }
+        if edit.forward {
+            if let Key::Char(c) = key {
+                edit.text.push(c);
+                edit.forward = false;
+            }
+        }
+        if edit.remove != 0 || !edit.text.is_empty() {
+            self.queue = Queue::Writing;
+        }
+        if key == Key::Cancel {
+            // Leave application shortcuts and unrecognized keysyms native.
+            self.queue = Queue::Idle;
+        } else if self.queue == Queue::Writing && matches!(sym, 0xff09 | 0xfe20) {
+            self.queue = Queue::Tab;
+        }
+        edit
+    }
+}
+#[derive(Default)]
+struct Server {
+    next: u64,
+    fields: HashMap<String, Context>,
+}
+struct Request {
+    bus: P,
+    from: Str,
+    path: Str,
+    args: P,
+}
+
+impl Request {
+    unsafe fn signal(&self, name: Str, data: P) {
+        (api().g_dbus_connection_emit_signal)(
+            self.bus,
+            self.from,
+            self.path,
+            c!("org.freedesktop.IBus.InputContext"),
+            name,
+            data,
+            nil(),
+        );
+    }
+    unsafe fn commit(&self, text: &str) {
+        if let Ok(s) = CString::new(text) {
+            let attrs = (api().g_variant_new)(c!("(sa{sv}av)"), c!("IBusAttrList"), nil(), nil());
+            let value =
+                (api().g_variant_new)(c!("(sa{sv}sv)"), c!("IBusText"), nil(), s.as_ptr(), attrs);
+            self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
+        }
+    }
+    unsafe fn keys(&self, field: &mut Context) -> bool {
+        let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
+        (api().g_variant_get)(self.args, c!("(uuu)"), &mut sym, &mut code, &mut state);
+        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) {
+            return false;
+        }
+        if field.disabled || field.protected {
+            return false;
+        }
+        if sym == 32 && state & 13 == 4 {
+            field.off = !field.off;
+            field.reset();
+            if !field.off {
+                self.signal(c!("RequireSurroundingText"), nil());
+            }
+            return true;
+        }
+        if field.off {
+            return false;
+        }
+        let edit = field.press(sym, state);
+        if edit.remove > 0 {
+            self.signal(
+                c!("DeleteSurroundingText"),
+                (api().g_variant_new)(c!("(iu)"), -(edit.remove as i32), edit.remove as u32),
+            );
+        }
+        if !edit.text.is_empty() {
+            self.commit(&edit.text);
+        }
+        if edit.forward && field.queue != Queue::Idle {
+            // Keep Backspace, navigation, selection and Enter after any
+            // delete/commit above. Qt still performs the native operation.
+            self.signal(
+                c!("ForwardKeyEvent"),
+                (api().g_variant_new)(c!("(uuu)"), sym, code, state),
+            );
+            return true;
+        }
+        !edit.forward
+    }
+    unsafe fn surrounding(&self, field: &mut Context) {
+        let (mut value, mut caret, mut anchor) = (nil(), 0u32, 0u32);
+        (api().g_variant_get)(self.args, c!("(vuu)"), &mut value, &mut caret, &mut anchor);
+        if !field.protected
+            && !field.disabled
+            && !field.off
+            && (api().g_variant_is_container)(value) != 0
+            && (api().g_variant_n_children)(value) >= 3
+        {
+            let string = (api().g_variant_get_child_value)(value, 2);
+            let data = if (api().g_variant_is_of_type)(string, c!("s")) != 0 {
+                (api().g_variant_get_string)(string, nil())
+            } else {
+                null()
+            };
+            if !data.is_null() {
+                if let Ok(text) = CStr::from_ptr(data).to_str() {
+                    if let Some(index) = utf16_index(text, caret) {
+                        let (a, b) = text.split_at(index);
+                        // A replacement yields intermediate delete and insert snapshots.
+                        // Only the last one belongs to the next physical key.
+                        let start = a.char_indices().rev().nth(128).map_or(0, |(i, _)| i);
+                        field.snapshot = Some((
+                            a[start..].to_string(),
+                            b.chars().take(128).collect(),
+                            caret != anchor,
+                        ));
+                    }
+                }
+            }
+            (api().g_variant_unref)(string);
+        }
+        (api().g_variant_unref)(value);
+    }
+}
+
+fn utf16_index(text: &str, mut offset: u32) -> Option<usize> {
+    for (i, c) in text.char_indices() {
+        if offset == 0 {
+            return Some(i);
+        }
+        offset = offset.checked_sub(c.len_utf16() as u32)?;
+    }
+    (offset == 0).then_some(text.len())
+}
+
+unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
+    let path = CStr::from_ptr(req.path).to_string_lossy();
+    let owner = CStr::from_ptr(req.from).to_string_lossy();
+    let has = |ty: Str| !req.args.is_null() && (api().g_variant_is_of_type)(req.args, ty) != 0;
+    if member == "CreateInputContext" {
+        service.next += 1;
+        let id = format!("/org/freedesktop/IBus/InputContext_{}", service.next);
+        let path = CString::new(id.as_str()).unwrap();
+        let value = (api().g_variant_new)(c!("(o)"), path.as_ptr());
+        service.fields.insert(
+            id,
+            Context {
+                owner: owner.into_owned(),
+                ..Context::default()
+            },
+        );
+        return value;
+    }
+    let Some(field) = service
+        .fields
+        .get_mut(path.as_ref())
+        .filter(|f| f.owner == owner)
+    else {
+        return if member == "ProcessKeyEvent" {
+            (api().g_variant_new)(c!("(b)"), 0i32)
+        } else {
+            nil()
+        };
+    };
+    if member == "Destroy" {
+        service.fields.remove(path.as_ref());
+        return nil();
+    }
+    match member {
+        "ProcessKeyEvent" if has(c!("(uuu)")) => {
+            return (api().g_variant_new)(c!("(b)"), i32::from(req.keys(field)))
+        }
+        "FocusIn" | "SetCapabilities" => req.signal(c!("RequireSurroundingText"), nil()),
+        "Enable" => {
+            field.disabled = false;
+            req.signal(c!("RequireSurroundingText"), nil());
+        }
+        "FocusOut" | "Disable" | "Reset" => {
+            if member == "Disable" {
+                field.disabled = true;
+            }
+            field.reset();
+        }
+        "SetSurroundingText" if has(c!("(vuu)")) => req.surrounding(field),
+        "SetContentType" if has(c!("(uu)")) => {
+            let (mut purpose, mut hints) = (0u32, 0u32);
+            (api().g_variant_get)(req.args, c!("(uu)"), &mut purpose, &mut hints);
+            field.protected = matches!(purpose, 2..=4 | 8 | 9) || hints & 2048 != 0;
+            if field.protected {
+                field.reset();
+            }
+        }
+        _ => {}
+    }
+    nil()
+}
+
+// GIO runs filters on a worker thread. Never access GUI objects from it.
+// A filter owns the incoming reference only when it consumes the message.
+unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
+    if incoming == 0 {
+        return msg;
+    }
+    let kind = (api().g_dbus_message_get_message_type)(msg);
+    let path = (api().g_dbus_message_get_path)(msg);
+    let name = (api().g_dbus_message_get_member)(msg);
+    let from = (api().g_dbus_message_get_sender)(msg);
+    if kind == 4
+        && !name.is_null()
+        && !from.is_null()
+        && CStr::from_ptr(from).to_bytes() == b"org.freedesktop.DBus"
+        && CStr::from_ptr(name).to_bytes() == b"NameOwnerChanged"
+    {
+        let args = (api().g_dbus_message_get_body)(msg);
+        if !args.is_null() && (api().g_variant_is_of_type)(args, c!("(sss)")) != 0 {
+            let (mut id, mut old, mut new): (Str, Str, Str) = (null(), null(), null());
+            (api().g_variant_get)(args, c!("(&s&s&s)"), &mut id, &mut old, &mut new);
+            if *new == 0 && CStr::from_ptr(id).to_bytes().starts_with(b":") {
+                if let Ok(mut server) = (&*data.cast::<Mutex<Server>>()).lock() {
+                    server
+                        .fields
+                        .retain(|_, f| f.owner.as_bytes() != CStr::from_ptr(id).to_bytes());
+                }
+            }
+        }
+        return msg;
+    }
+    if kind != 1
+        || path.is_null()
+        || name.is_null()
+        || from.is_null()
+        || !CStr::from_ptr(path)
+            .to_bytes()
+            .starts_with(b"/org/freedesktop/IBus")
+    {
+        return msg;
+    }
+    let service = &*data.cast::<Mutex<Server>>();
+    let Ok(mut server) = service.lock() else {
+        return msg;
+    };
+    let req = Request {
+        bus,
+        from,
+        path,
+        args: (api().g_dbus_message_get_body)(msg),
+    };
+    let result = handle(
+        &req,
+        &mut server,
+        CStr::from_ptr(name).to_str().unwrap_or(""),
+    );
+    let reply = (api().g_dbus_message_new_method_reply)(msg);
+    if !result.is_null() {
+        (api().g_dbus_message_set_body)(reply, result);
+    }
+    (api().g_dbus_connection_send_message)(bus, reply, 0, nil(), nil());
+    (api().g_object_unref)(reply);
+    (api().g_object_unref)(msg);
+    nil()
+}
+unsafe extern "C" fn destroy(data: P) {
+    drop(Box::from_raw(data.cast::<Mutex<Server>>()));
+}
+unsafe fn serve(address: &str) -> io::Result<P> {
+    let addr = CString::new(address).map_err(|_| io::Error::other("Invalid bus address"))?;
+    let bus = (api().g_dbus_connection_new_for_address_sync)(addr.as_ptr(), 9, nil(), nil(), nil());
+    if bus.is_null() {
+        return Err(io::Error::other("Cannot open private D-Bus"));
+    }
+    let result = (api().g_dbus_connection_call_sync)(
+        bus,
+        c!("org.freedesktop.DBus"),
+        c!("/org/freedesktop/DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("RequestName"),
+        (api().g_variant_new)(c!("(su)"), c!("org.freedesktop.IBus"), 4u32),
+        c!("(u)"),
+        0,
+        2000,
+        nil(),
+        nil(),
+    );
+    if result.is_null() {
+        return Err(io::Error::other("Cannot register Qt endpoint"));
+    }
+    (api().g_variant_unref)(result);
+    let subscribed = (api().g_dbus_connection_call_sync)(
+        bus,
+        c!("org.freedesktop.DBus"),
+        c!("/org/freedesktop/DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("AddMatch"),
+        (api().g_variant_new)(
+            c!("(s)"),
+            c!("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''"),
+        ),
+        c!("()"),
+        0,
+        2000,
+        nil(),
+        nil(),
+    );
+    if subscribed.is_null() {
+        return Err(io::Error::other("Cannot monitor Qt disconnects"));
+    }
+    (api().g_variant_unref)(subscribed);
+    let data = Box::into_raw(Box::new(Mutex::new(Server::default())));
+    (api().g_dbus_connection_add_filter)(bus, filter, data.cast(), destroy);
+    Ok(bus)
+}
+
+struct Private {
+    dir: PathBuf,
+    bus: Option<Child>,
+}
+impl Drop for Private {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.bus {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for name in ["address", "pending", "bus.conf"] {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+        let _ = fs::remove_file(self.dir.join("bus"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+// Keep the bus private to this user. An input endpoint must never start
+// unrelated services or enable message monitoring by other applications.
+const BUS: &str = r#"<busconfig>
+<type>session</type>
+<auth>EXTERNAL</auth>
+<listen>unix:tmpdir=/tmp</listen>
+<!-- Qt can queue several surrounding-text updates per keystroke during
+     a burst. Bound outstanding replies on this private connection only. -->
+<limit name="max_replies_per_connection">4096</limit>
+<policy context="default">
+  <allow send_destination="*"/>
+  <allow receive_sender="*"/>
+  <allow own="org.freedesktop.IBus"/>
+  <deny send_interface="org.freedesktop.DBus.Monitoring"/>
+</policy>
+</busconfig>"#;
+
+fn instance() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+fn directory(id: u32, nonce: u64) -> PathBuf {
+    let root = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| {
+            d.is_absolute()
+                && d.as_os_str().len() < 55
+                && d.to_str().is_some_and(|s| {
+                    s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+                })
+                && d.symlink_metadata().is_ok_and(|m| {
+                    m.is_dir() && m.uid() == unsafe { getuid() } && m.mode() & 0o077 == 0
+                })
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    root.join(format!("nboard-qt-{id}-{nonce:x}"))
+}
+fn login(pid: u32) -> io::Result<()> {
+    let nonce = instance();
+    let mut worker = Command::new(env::current_exe()?)
+        .arg("--session")
+        .arg(pid.to_string())
+        .arg(nonce.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let dir = directory(worker.id(), nonce);
+    let path = dir.join("address");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if worker.try_wait()?.is_some() {
+            return Err(io::Error::other("Qt login endpoint unavailable"));
+        }
+        if path.is_file()
+            && dir.symlink_metadata().is_ok_and(|m| {
+                m.is_dir() && m.uid() == unsafe { getuid() } && m.mode() & 0o077 == 0
+            })
+        {
+            println!("{}", path.display());
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = worker.kill();
+    let _ = worker.wait();
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Qt login startup timed out",
+    ))
+}
+fn main() -> io::Result<()> {
+    // This compatibility name identifies our protocol service to Qt.
+    // Do not interpret commands intended for a different daemon as apps.
+    if env::args_os()
+        .next()
+        .is_some_and(|arg| PathBuf::from(arg).ends_with("ibus-daemon"))
+    {
+        println!(
+            "NBoard {} — Qt input protocol provider (nboard-qt)",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    let mut args = env::args_os().skip(1);
+    let program = args
+        .next()
+        .ok_or_else(|| io::Error::other("nboard qt PROGRAM [ARGS]"))?;
+    let session = if program == "--login" || program == "--session" {
+        let pid = args
+            .next()
+            .and_then(|s| s.to_str()?.parse::<u32>().ok())
+            .filter(|p| *p > 1)
+            .ok_or_else(|| io::Error::other("Missing desktop session PID"))?;
+        if program == "--login" {
+            return login(pid);
+        }
+        let path = PathBuf::from(format!("/proc/{pid}"));
+        let inode = path.metadata()?.ino();
+        Some((path, inode))
+    } else {
+        None
+    };
+    let _ = API.set(unsafe { Api::load()? });
+    let id = std::process::id();
+    let nonce = if session.is_some() {
+        args.next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .unwrap_or_else(instance)
+    } else {
+        instance()
+    };
+    let dir = directory(id, nonce);
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut guard = Private { dir, bus: None };
+    fs::write(guard.dir.join("bus.conf"), BUS)?;
+    let mut daemon = Command::new("dbus-daemon");
+    daemon
+        .arg(format!("--config-file={}/bus.conf", guard.dir.display()))
+        .arg("--nofork")
+        .arg("--print-address=1")
+        .arg(format!("--address=unix:path={}/bus", guard.dir.display()))
+        .stdout(Stdio::piped());
+    // Linux PR_SET_PDEATHSIG protects against an orphaned private bus when
+    // the session is terminated abruptly. Only async-signal-safe calls here.
+    unsafe {
+        daemon.pre_exec(move || {
+            if prctl(1, 15, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if getppid() != id as i32 {
+                return Err(io::Error::from_raw_os_error(3));
+            }
+            Ok(())
+        });
+    }
+    let child = daemon.spawn()?;
+    guard.bus = Some(child);
+    let mut address = String::new();
+    BufReader::new(guard.bus.as_mut().unwrap().stdout.take().unwrap()).read_line(&mut address)?;
+    let address = address.trim();
+    let connection = unsafe { serve(address)? };
+    let file = guard.dir.join("address");
+    fs::write(
+        guard.dir.join("pending"),
+        format!(
+            "IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={}\n",
+            std::process::id()
+        ),
+    )?;
+    fs::rename(guard.dir.join("pending"), &file)?;
+    if let Some((path, inode)) = session {
+        // LightDM execs the desktop in its session shell's PID. Keep no
+        // connection to the real session bus and stop on logout or PID reuse.
+        while path.metadata().is_ok_and(|m| m.ino() == inode)
+            && guard.bus.as_mut().unwrap().try_wait()?.is_none()
+        {
+            thread::sleep(Duration::from_secs(1));
+        }
+        unsafe {
+            (api().g_object_unref)(connection);
+        }
+        return Ok(());
+    }
+    let exit = Command::new(program)
+        .args(args)
+        .env("QT_IM_MODULE", "ibus")
+        .env("QT_IM_MODULES", "ibus")
+        .env("IBUS_ADDRESS_FILE", file)
+        .env_remove("IBUS_USE_PORTAL")
+        .env("IBUS_ENABLE_SYNC_MODE", "1")
+        .status()?;
+    unsafe {
+        (api().g_object_unref)(connection);
+    }
+    drop(guard);
+    std::process::exit(exit.code().unwrap_or(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_text(field: &mut Context, keys: &str) {
+        for c in keys.chars() {
+            assert!(!field.press(c as u32, 0).forward);
+        }
+    }
+
+    #[test]
+    fn burst_keeps_backspace_and_corrections_ordered() {
+        let mut field = Context::default();
+        type_text(&mut field, "daauf ");
+        assert_eq!(field.session.prefix(), "dầu ");
+        let erase = field.press(0xff08, 0);
+        assert_eq!((erase.forward, erase.remove), (false, 1));
+        assert!(field.queue == Queue::Writing);
+        type_text(&mut field, "d");
+        assert_eq!(field.session.prefix(), "đầu");
+        type_text(&mut field, "s");
+        assert_eq!(field.session.prefix(), "đấu");
+        field.snapshot = Some(("🙂 dầu".into(), " cuối".into(), false));
+        type_text(&mut field, "d");
+        assert_eq!(field.session.prefix(), "🙂 đầu");
+    }
+
+    #[test]
+    fn confirmed_space_cannot_be_erased_after_the_correction() {
+        let mut field = Context::default();
+        type_text(&mut field, "daauf ");
+        field.snapshot = Some(("dầu ".into(), String::new(), false));
+        assert_eq!(field.press(0xff08, 0).remove, 1);
+        assert_eq!(field.press('d' as u32, 0).text, "đầu");
+        field.reset();
+        type_text(&mut field, "ddaauf ");
+        assert_eq!(field.press(0xff08, 0).remove, 1);
+        assert_eq!(field.press('s' as u32, 0).text, "ấu");
+        assert!(field.press(0xff08, 0).forward);
+        for (left, selected) in [("dầu ", true), ("🙂", false), ("a\u{301}", false)] {
+            field.snapshot = Some((left.into(), String::new(), selected));
+            assert!(field.press(0xff08, 0).forward);
+        }
+    }
+
+    #[test]
+    fn restore_word_before_tab_and_do_not_compose_across_fields() {
+        let mut field = Context::default();
+        type_text(&mut field, "vieet");
+        let edit = field.press(0xff09, 0);
+        assert!(edit.forward);
+        assert_eq!((edit.remove, edit.text.as_str()), (2, "eet"));
+        for c in "daauf".chars() {
+            assert_eq!(field.press(c as u32, 0), Edit::PASS);
+            assert!(field.queue == Queue::Tab);
+            assert!(field.session.prefix().is_empty());
+        }
+        // A text editor can also insert a tab without changing focus.
+        field.snapshot = Some(("vieet\t".into(), String::new(), false));
+        type_text(&mut field, "daauf");
+        assert_eq!(field.session.prefix(), "vieet\tdầu");
+        field.reset();
+        assert!(field.queue == Queue::Idle);
+    }
+
+    #[test]
+    fn replay_navigation_only_while_waiting_for_the_widget() {
+        for (sym, state) in [
+            (0xff08, 0),
+            (0xffff, 0),
+            (0xff51, 0),
+            (0xff53, 0),
+            (0xff50, 0),
+            (0xff57, 0),
+            (0xff0d, 0),
+            (97, 4),
+        ] {
+            let mut field = Context::default();
+            type_text(&mut field, "abc");
+            assert!(field.press(sym, state).forward);
+            assert!(field.queue == Queue::Writing);
+            field.snapshot = Some(("abc".into(), String::new(), false));
+            assert!(field.press(sym, state).forward);
+            assert!(field.queue == Queue::Idle);
+        }
+        let mut field = Context::default();
+        type_text(&mut field, "abc");
+        assert!(field.press('c' as u32, 4).forward);
+        assert!(field.queue == Queue::Idle);
+    }
+}

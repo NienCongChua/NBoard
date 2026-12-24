@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="200" viewBox="0 0 760 200" role="img" aria-label="Gõ Ddaay laf tieengs Vieetj được Đây là tiếng Việt">
+  <rect x="1" y="1" width="758" height="198" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="2"/>
+  <g font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="26">
+    <text x="40" y="62" fill="#57606a">Phím gõ</text>
+    <text x="200" y="62" fill="#24292f">Ddaay laf tieengs Vieetj</text>
+    <text x="40" y="142" fill="#57606a">Kết quả</text>
+    <text x="200" y="142" fill="#da251d" font-weight="bold">Đây là tiếng Việt</text>
+  </g>
+  <path d="M200 92h300" stroke="#d0d7de" stroke-width="2" stroke-dasharray="6 6"/>
+</svg>

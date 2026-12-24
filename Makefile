@@ -1,0 +1,56 @@
+CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
+CODE ?= code
+.PHONY: all test code-test code-load code-editor-load code-stall firefox webkit stress dictionary integration browser browser-startup typing-test wayland kwin sway sway-browser check bench install rollback uninstall vscode vscode-remove
+all:
+	$(CARGO) build --offline --locked --workspace --release
+test:
+	$(CARGO) test --offline --locked --workspace
+stress:
+	$(CARGO) test --offline --locked --release --test stress
+dictionary:
+	$(CARGO) test --offline --locked --release --test telex word_boundaries -- --ignored --nocapture
+integration:
+	$(CARGO) build --offline --locked --workspace
+	$(CARGO) test --offline --locked --features gui-tests --test gui
+webkit:
+	$(CARGO) build --offline --locked --workspace
+	$(CARGO) test --offline --locked --features webkit-tests --test webkit
+code-test:
+	NBOARD_TEST_CODE=1 $(MAKE) integration
+code-load:
+	NBOARD_TEST_CODE_LOAD=1 $(MAKE) integration
+code-editor-load:
+	NBOARD_TEST_CODE_EDITOR=1 $(MAKE) code-test
+code-stall:
+	NBOARD_TEST_CODE_STALL=1 $(MAKE) code-test
+firefox:
+	NBOARD_TEST_FIREFOX=1 $(MAKE) integration
+browser:
+	NBOARD_TEST_CHROMIUM=1 $(MAKE) integration
+browser-startup:
+	NBOARD_TEST_STARTUP=1 $(MAKE) browser
+typing-test:
+	NBOARD_TEST_TYPING=1 $(MAKE) browser
+wayland:
+	NBOARD_TEST_WAYLAND=1 $(MAKE) integration
+kwin:
+	NBOARD_TEST_KWIN=1 $(MAKE) wayland
+sway:
+	NBOARD_TEST_SWAY=1 $(MAKE) integration
+sway-browser:
+	NBOARD_TEST_SWAY_BROWSER=1 $(MAKE) sway
+check:
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --workspace --all-targets --all-features --offline --locked -- -D warnings
+bench:
+	$(CARGO) run --offline --locked --release --example bench
+install: all
+	./target/release/nboard install
+rollback:
+	"$(HOME)/.local/bin/nboard" rollback
+uninstall:
+	"$(HOME)/.local/bin/nboard" uninstall
+vscode:
+	python3 scripts/vscode.py install --editor "$(CODE)"
+vscode-remove:
+	python3 scripts/vscode.py remove --editor "$(CODE)"

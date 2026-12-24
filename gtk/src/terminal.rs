@@ -1,0 +1,383 @@
+//! Ordering Telex edits in the xterm.js helper textarea of the private
+//! Code profile. The textarea receives DEL bytes as *text*, while the
+//! terminal interprets them as erases. Its caret is not the shell cursor.
+use super::*;
+
+const RETRY: Duration = Duration::from_millis(12);
+const QUIET: Duration = Duration::from_millis(78);
+const AFTER_SPACE: Duration = Duration::from_millis(20);
+const BATCH_LIMIT: Duration = Duration::from_millis(540);
+// ATK may lag several keystrokes behind a newly opened terminal. Sending
+// before xterm.js sees the marker can merge two different replacements.
+// This limits waiting for the marker, independently of the batching limit.
+const MARKER_LIMIT: Duration = Duration::from_millis(500);
+const ECHO_LIMIT: Duration = Duration::from_millis(800);
+const SUBMIT_GUARD: Duration = Duration::from_millis(45);
+const NATIVE_GUARD: Duration = Duration::from_millis(260);
+const ERASE: char = '\x7f';
+
+// When a key such as Return beats xterm.js's deferred read, it consumes
+// the range recorded by the last composition update. A one-space marker
+// then delivers just the first character (often DEL). Keep the unstyled
+// range the same length as the entire outgoing edit, including erases.
+// Telex output, ASCII and DEL each occupy one UTF-16 code unit per scalar.
+fn marker_width(text: &str) -> i32 {
+    i32::try_from(text.chars().count().max(1)).unwrap_or(i32::MAX)
+}
+
+unsafe fn update_marker(ctx: Ptr, s: &State, width: i32) {
+    let old = s.inline.replace(width);
+    if old == 0 {
+        g_signal_emit_by_name(ctx, cstr!("preedit-start"));
+    }
+    if old != width {
+        g_signal_emit_by_name(ctx, cstr!("preedit-changed"));
+    }
+}
+
+struct Change {
+    field: Field,
+    text: String,
+    since: Instant,
+    last: Instant,
+}
+
+// A second composition started during xterm.js's deferred read of the
+// first one can repeat a suffix. Keep quick edits together, but still
+// show progress for a long run without pauses.
+fn batch_delay(age: Duration, idle: Duration, space: bool) -> Duration {
+    let quiet = if space { AFTER_SPACE } else { QUIET };
+    BATCH_LIMIT
+        .saturating_sub(age)
+        .min(quiet.saturating_sub(idle))
+}
+
+// Only cancel letters still in our queue. DELs that refer to text
+// already sent to the terminal must remain in the outgoing stream.
+fn append(text: &mut String, key: Key, edit: &nboard::Edit) {
+    for _ in 0..edit.remove + usize::from(key == Key::Backspace) {
+        if text.is_empty() || text.ends_with(ERASE) {
+            text.push(ERASE);
+        } else {
+            text.pop();
+        }
+    }
+    text.push_str(&edit.text);
+    if let Key::Char(ch) = key {
+        if edit.forward {
+            text.push(ch);
+        }
+    }
+}
+
+struct Echo {
+    sent: Instant,
+    end: i32,
+    suffix: String,
+}
+
+impl Echo {
+    fn new(start: i32, text: &str) -> Self {
+        // Bound the amount of terminal text retained and read via ATK.
+        let offset = text.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+        Self {
+            sent: Instant::now(),
+            end: start.saturating_add(i32::try_from(text.chars().count()).unwrap_or(i32::MAX)),
+            suffix: text[offset..].to_owned(),
+        }
+    }
+
+    fn start(&self, caret: i32, selected: bool) -> Option<i32> {
+        if selected || caret < self.end {
+            return None;
+        }
+        Some(caret - self.suffix.chars().count() as i32)
+    }
+
+    // An expired timer does not make a short composition safe to submit.
+    // If the renderer froze before the last letter, xterm.js can still be
+    // one cell short when it processes Return. Only guard this first key:
+    // the caller takes the echo and never replays a command automatically.
+    fn incomplete(&self, age: Duration, caret: i32, selected: bool) -> bool {
+        age < SUBMIT_GUARD || self.start(caret, selected).is_none()
+    }
+
+    unsafe fn waiting(&self, field: &Field) -> bool {
+        // A terminal can reset its helper textarea on its own. Expiry
+        // discards the prediction, never retries a commit or a deletion.
+        if self.sent.elapsed() >= ECHO_LIMIT {
+            return false;
+        }
+        let Some(start) = self.start(field.caret, field.selected) else {
+            return true;
+        };
+        field.read(start, field.caret, |s| s == self.suffix) != Some(true)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Terminal {
+    echo: Cell<Option<Echo>>,
+    pending: RefCell<Option<Change>>,
+    timer: Cell<Option<(Instant, u32)>>,
+}
+
+impl Terminal {
+    // Schedule the next decision, not a poll every few milliseconds.
+    // A space can bring the deadline forward. A later deadline is checked
+    // by the existing source. GTK dispatches all of these on one thread.
+    unsafe fn wake(&self, ctx: Ptr, delay: Duration) {
+        extern "C" {
+            fn g_source_remove(id: u32) -> i32;
+        }
+        let due = Instant::now() + delay;
+        if self.timer.get().is_some_and(|(old, _)| old <= due) {
+            return;
+        }
+        let ms = delay.as_micros().div_ceil(1000).max(1) as u32;
+        let id = g_timeout_add_full(0, ms, tick, g_object_ref(ctx), g_object_unref);
+        if let Some((_, old)) = self.timer.replace(Some((due, id))) {
+            g_source_remove(old);
+        }
+    }
+
+    pub(crate) fn cancel(&self, s: &State) {
+        self.echo.take();
+        if self.pending.take().is_some() {
+            s.inline.set(0);
+        }
+    }
+
+    unsafe fn commit(&self, ctx: Ptr, start: i32, text: String) {
+        self.echo
+            .set((!text.is_empty()).then(|| Echo::new(start, &text)));
+        if let Ok(text) = CString::new(text) {
+            g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+        }
+    }
+
+    pub(crate) unsafe fn finish(&self, ctx: Ptr, s: &State) {
+        let Some(change) = self.pending.take() else {
+            return;
+        };
+        s.inline.set(0);
+        if s.cached.get() == change.field.obj
+            && s.widget.get().is_null()
+            && ENABLED.load(Relaxed)
+            && !sensitive(ctx, nil())
+            && check(change.field.obj).is_some_and(|f| f.code_terminal())
+        {
+            self.commit(ctx, change.field.caret, change.text);
+        }
+        g_signal_emit_by_name(ctx, cstr!("preedit-changed"));
+        g_signal_emit_by_name(ctx, cstr!("preedit-end"));
+    }
+}
+
+unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
+    let s = state(ctx);
+    s.terminal.timer.take();
+    let Some((obj, start, since, last, space)) = s.terminal.pending.borrow().as_ref().map(|p| {
+        (
+            p.field.obj,
+            p.field.caret,
+            p.since,
+            p.last,
+            p.text.ends_with(' '),
+        )
+    }) else {
+        return 0;
+    };
+    // A prior source may be firing for a cancelled composition. Never
+    // let it end the new one before its first renderer update.
+    let delay = batch_delay(since.elapsed(), last.elapsed(), space);
+    if !delay.is_zero() || s.busy.replace(true) {
+        s.terminal
+            .wake(ctx, if delay.is_zero() { RETRY } else { delay });
+        return 0;
+    }
+    let n = s.inline.get();
+    let wait = since.elapsed() < MARKER_LIMIT
+        && s.cached.get() == obj
+        && s.widget.get().is_null()
+        && ENABLED.load(Relaxed)
+        && !sensitive(ctx, nil())
+        && check(obj).is_some_and(|f| {
+            f.code_terminal()
+                && (f.caret < start.saturating_add(n)
+                    || f.read(f.caret - n, f.caret, |v| {
+                        v.len() == n as usize && v.bytes().all(|b| b == b' ')
+                    }) != Some(true))
+        });
+    if wait {
+        s.terminal.wake(ctx, RETRY);
+    } else {
+        s.terminal.finish(ctx, s);
+    }
+    s.busy.set(false);
+    0
+}
+
+pub(crate) unsafe fn code_terminal(
+    ctx: Ptr,
+    s: &State,
+    k: Key,
+    event: Ptr,
+    native: &mut bool,
+) -> bool {
+    if !code_profile() {
+        return false;
+    }
+    let term = &s.terminal;
+    let echo = term.echo.take();
+    if !matches!(k, Key::Char(_) | Key::Backspace) {
+        // Return clears the textarea. Do not submit an unfinished command
+        // or replay the key if it coincides with a composition.
+        let target = s.cached.get();
+        if k == Key::Break && !target.is_null() {
+            let pending = term
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| target == p.field.obj);
+            if pending || echo.is_some() {
+                if let Some(field) = check(target).filter(|f| f.code_terminal()) {
+                    if pending
+                        || echo.is_some_and(|e| {
+                            let age = e.sent.elapsed();
+                            e.incomplete(age, field.caret, field.selected)
+                                || (age < MARKER_LIMIT && e.waiting(&field))
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        term.finish(ctx, s);
+        return false;
+    }
+    let previous = s.cached.get();
+    let Some(field) = focused(s).filter(|f| f.code_terminal()) else {
+        term.cancel(s);
+        return false;
+    };
+    if previous != field.obj {
+        term.cancel(s);
+    }
+    let edit = s.input.borrow_mut().press(k);
+    let width = term.pending.borrow_mut().as_mut().map(|change| {
+        append(&mut change.text, k, &edit);
+        change.last = Instant::now();
+        marker_width(&change.text)
+    });
+    if let Some(width) = width {
+        if k == Key::Char(' ') {
+            term.wake(ctx, AFTER_SPACE);
+        }
+        update_marker(ctx, s, width);
+        return true;
+    }
+    // The textarea can already contain the full edit while xterm.js still
+    // has a deferred read pending. A native key then cuts the edit short.
+    // Continue via the IM during this interval, without blocking the UI.
+    let waiting = previous == field.obj
+        && echo.is_some_and(|e| e.sent.elapsed() < NATIVE_GUARD || e.waiting(&field));
+    if !event.is_null() && !waiting && edit == nboard::Edit::PASS {
+        *native = true;
+        return true;
+    }
+    let mut text = String::new();
+    append(&mut text, k, &edit);
+    if waiting || edit.remove > 0 {
+        // xterm.js schedules its textarea read on keydown. Wait for the
+        // temporary marker to reach the renderer before committing.
+        let now = Instant::now();
+        let width = marker_width(&text);
+        term.pending.replace(Some(Change {
+            field,
+            text,
+            since: now,
+            last: now,
+        }));
+        let delay = if k == Key::Char(' ') {
+            AFTER_SPACE
+        } else {
+            QUIET
+        };
+        term.wake(ctx, delay);
+        update_marker(ctx, s, width);
+    } else {
+        term.commit(ctx, field.caret, text);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typing_burst_cannot_defer_the_change_indefinitely() {
+        let age = Duration::from_millis(97);
+        assert_eq!(batch_delay(age, Duration::ZERO, false), QUIET);
+        assert_eq!(batch_delay(age, Duration::ZERO, true), AFTER_SPACE);
+        assert!(!batch_delay(age, AFTER_SPACE, false).is_zero());
+        assert!(batch_delay(age, AFTER_SPACE, true).is_zero());
+        assert!(batch_delay(age, QUIET, false).is_zero());
+        assert!(batch_delay(BATCH_LIMIT, Duration::ZERO, false).is_zero());
+        assert_eq!(
+            batch_delay(BATCH_LIMIT - RETRY, Duration::ZERO, false),
+            RETRY
+        );
+    }
+
+    #[test]
+    fn marker_spans_the_whole_terminal_replacement() {
+        assert_eq!(marker_width(""), 1);
+        assert_eq!(marker_width("\x7fđầu tiếng Việt"), 15);
+        assert_eq!(marker_width("\x7f\x7fệt"), 4);
+        assert_eq!(marker_width(&"ấ".repeat(350)), 350);
+    }
+
+    #[test]
+    fn timeout_cannot_submit_a_truncated_command() {
+        let echo = Echo::new(12, "Việt");
+        for age in [MARKER_LIMIT, Duration::from_millis(577), ECHO_LIMIT] {
+            assert!(echo.incomplete(age, 15, false));
+            assert!(echo.incomplete(age, 16, true));
+            assert!(!echo.incomplete(age, 16, false));
+        }
+        assert!(echo.incomplete(Duration::ZERO, 16, false));
+    }
+
+    #[test]
+    fn echo_needs_enough_scalars_and_no_selection() {
+        let echo = Echo::new(3, "\x7f\x7fđầu");
+        assert_eq!(echo.start(7, false), None);
+        assert_eq!(echo.start(8, true), None);
+        assert_eq!(echo.start(8, false), Some(3));
+        let echo = Echo::new(7, "12345đầu tiếng");
+        assert_eq!(echo.suffix, "ầu tiếng");
+        assert_eq!(echo.start(echo.end, false), Some(13));
+    }
+
+    #[test]
+    fn compact_only_the_uncommitted_suffix() {
+        let mut session = Session::default();
+        session.press(Key::Char('d'));
+        let mut queued = String::new();
+        for c in "daauf tieengs Vieetj".chars() {
+            let k = Key::Char(c);
+            append(&mut queued, k, &session.press(k));
+        }
+        assert_eq!(queued, "\x7fđầu tiếng Việt");
+        for _ in 0..3 {
+            append(&mut queued, Key::Backspace, &nboard::Edit::PASS);
+        }
+        assert_eq!(queued, "\x7fđầu tiếng V");
+        queued.truncate(1);
+        append(&mut queued, Key::Backspace, &nboard::Edit::PASS);
+        assert_eq!(queued, "\x7f\x7f");
+    }
+}
