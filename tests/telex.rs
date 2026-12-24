@@ -819,3 +819,38 @@ fn a_shortened_report_of_other_text_is_not_mistaken_for_ours() {
     let edit = session.press(Key::Char('s'));
     assert_eq!((edit.remove, edit.text.as_str()), (2, "án"));
 }
+
+#[test]
+fn a_repeated_lone_w_is_a_plain_w() {
+    for (keys, want) in [
+        ("w", "ư"),
+        ("ww", "w"),
+        ("Ww", "W"),
+        ("WW", "W"),
+        ("tww", "tw"),
+        ("thww", "thw"),
+        ("ddww", "đw"),
+        ("www", "www"),
+        ("wwww", "wwww"),
+        ("www.google.com ", "www.google.com "),
+        ("wwindow ", "window "),
+        ("wwifi ", "wifi "),
+        ("wf", "ừ"),
+        ("wa", "ưa"),
+        // A typed u stays.
+        ("uw", "ư"),
+        ("uww", "uw"),
+        ("huww", "huw"),
+        ("tuww", "tuw"),
+        ("oww", "ow"),
+        ("aww", "aw"),
+        ("uoww", "uow"),
+        // Deleting it starts over.
+        ("ww\x08w", "ư"),
+        ("ww\x08aa", "â"),
+        ("www\x08", "ww"),
+        ("mww ww", "mw w"),
+    ] {
+        assert_eq!(convert(keys), want, "{keys:?}");
+    }
+}

@@ -610,7 +610,11 @@ unsafe fn process(
         // Firefox's own delete-surrounding is not ordered with a page that
         // is still busy, so it gets BackSpace like WebKitGTK. See moz_local.
         let deleted = if web {
-            let done = web_delete(w, event, n);
+            let done = if moz {
+                moz_delete(ctx, w, event, n)
+            } else {
+                web_delete(w, event, n)
+            };
             if done && moz {
                 s.moz_local.set(Some(CLICKS.load(Relaxed)));
             }
@@ -942,6 +946,33 @@ unsafe fn terminal(w: Ptr, edit: &nboard::Edit) -> bool {
     bytes.extend_from_slice(edit.text.as_bytes());
     feed(w, bytes.as_ptr().cast(), bytes.len() as isize);
     true
+}
+
+// Firefox's address bar completes a typed prefix and selects the rest. A
+// BackSpace removes only that rest, so "do" + w became "doơ". The bar runs in
+// this process and reports at once whether the letter before the caret is
+// still there. A page answers later and never matches this pattern.
+unsafe fn moz_delete(ctx: Ptr, w: Ptr, event: Ptr, n: i32) -> bool {
+    let report = || {
+        let mut found = None;
+        surrounding(ctx, |left, right, _| {
+            found = Some((left.to_owned(), right.to_owned()));
+        });
+        found
+    };
+    let before = report();
+    if !web_delete(w, event, 1) {
+        return false;
+    }
+    let rest = match (before, report()) {
+        (Some((left, right)), Some(after))
+            if after.0 == left && after.1.len() < right.len() && right.ends_with(&after.1) =>
+        {
+            n
+        }
+        _ => n - 1,
+    };
+    rest == 0 || web_delete(w, event, rest)
 }
 
 // WebKitGTK versions that don't implement delete-surrounding still accept

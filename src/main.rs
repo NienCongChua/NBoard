@@ -5,10 +5,10 @@ fn main() -> io::Result<()> {
     match args.first().and_then(|s| s.to_str()) {
         Some(
             cmd @ ("install" | "uninstall" | "default" | "rollback" | "enable" | "run" | "qt"
-            | "xim" | "kwin" | "editor" | "code" | "status" | "use"),
+            | "xim" | "kwin" | "editor" | "code" | "status" | "use" | "zed"),
         ) => return install::dispatch(cmd, &args[1..]),
         Some("--help" | "-h") => {
-            println!("NBoard Telex {}\n  nboard [convert] [TEXT]\n  nboard install | default | status | rollback | enable | uninstall\n  nboard use nboard | ibus | fcitx5 | ...\n  nboard run|qt|xim PROGRAM [ARGS]\n  nboard editor | code [FILES]\n  nboard kwin (launched by KWin)",env!("CARGO_PKG_VERSION"));
+            println!("NBoard Telex {}\n  nboard [convert] [TEXT]\n  nboard install | default | status | rollback | enable | uninstall\n  nboard use nboard | ibus | fcitx5 | ...\n  nboard run|qt|xim PROGRAM [ARGS]\n  nboard editor | code [FILES]\n  nboard zed [remove]\n  nboard kwin (launched by KWin)",env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("convert" | "--") => {

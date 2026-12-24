@@ -1,6 +1,7 @@
 //! Per-user deployment. Only the explicit default command opts into X11 login.
 mod elf;
 mod login;
+mod zed;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::{
@@ -83,6 +84,10 @@ impl Layout {
     }
     fn qt_alias(&self) -> PathBuf {
         self.base.join("qt-protocol/ibus-daemon")
+    }
+    // The user removed the Zed binding. Later installations respect that.
+    fn zed_off(&self) -> PathBuf {
+        self.base.join("zed-off")
     }
     fn enabled(&self) -> bool {
         !self.base.join("disabled").exists()
@@ -220,6 +225,10 @@ impl Layout {
     fn remove(&self) -> io::Result<()> {
         self.verify()?;
         self.restore()?;
+        // An unreadable Zed keymap must not keep NBoard installed.
+        if let Err(e) = zed::unbind() {
+            eprintln!("Could not change Zed's keymap: {e}");
+        }
         let alias = self.qt_alias();
         if fs::read_link(&alias).as_deref().ok() == Some(Path::new("../nboard-qt")) {
             fs::remove_file(alias)?;
@@ -234,6 +243,7 @@ impl Layout {
             }
         }
         for f in [
+            self.zed_off(),
             self.library(),
             self.base.join("immodules.cache"),
             self.base.join("nboard"),
@@ -320,7 +330,17 @@ impl Layout {
 pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
     let l = location()?;
     match action {
-        "install" => l.install(),
+        "install" => {
+            l.install()?;
+            // Zed then works however it is started. It is optional, so a
+            // keymap that cannot be read must not fail the installation.
+            if zed::present() && !l.zed_off().exists() {
+                if let Err(e) = zed::bind() {
+                    eprintln!("Skipped the Zed key binding: {e}");
+                }
+            }
+            Ok(())
+        }
         "default" => l.activate(),
         "uninstall" => l.remove(),
         "kwin" => {
@@ -362,6 +382,20 @@ pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
                     println!("Usage: nboard use nboard | ibus | fcitx5 | ...");
                     Ok(())
                 }
+            }
+        }
+        "zed" => {
+            l.verify()?;
+            match args.first().and_then(|a| a.to_str()) {
+                None => {
+                    let _ = fs::remove_file(l.zed_off());
+                    zed::bind()
+                }
+                Some("remove") => {
+                    write(&l.zed_off(), b"", 0o600)?;
+                    zed::unbind()
+                }
+                _ => Err(invalid("Usage: nboard zed [remove]")),
             }
         }
         "status" => {

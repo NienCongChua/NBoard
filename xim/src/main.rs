@@ -1,6 +1,7 @@
 //! Process- or session-scoped XIM endpoint for legacy X11 applications.
 //! Xlib handles X11 transport and COMPOUND_TEXT conversion only.
 mod context;
+mod probe;
 mod protocol;
 use protocol::Client;
 use std::{
@@ -149,6 +150,7 @@ extern "C" {
         style: i32,
         out: *mut TextProperty,
     ) -> i32;
+    fn XConvertSelection(d: P, selection: Id, target: Id, property: Id, w: Id, time: Id) -> i32;
     fn XSetErrorHandler(handler: unsafe extern "C" fn(P, P) -> i32) -> P;
 }
 unsafe extern "C" fn gone(_: P, _: P) -> i32 {
@@ -169,6 +171,12 @@ struct Display {
     connect: Id,
     more: Id,
     backspace: u8,
+    right: u8,
+    chord: u8,
+    utf8: Id,
+    word: Id,
+    // First event code of XFixes, if selections can be observed.
+    fixes: Option<i32>,
     props: Vec<Id>,
     name: String,
     locale: String,
@@ -256,6 +264,11 @@ impl Display {
             connect: atom("_XIM_XCONNECT"),
             more: atom("_XIM_MOREDATA"),
             backspace: XKeysymToKeycode(raw, 0xff08),
+            right: XKeysymToKeycode(raw, 0xff53),
+            chord: XKeysymToKeycode(raw, probe::CHORD_SYM),
+            utf8: atom("UTF8_STRING"),
+            word: atom("_NBOARD_XIM_WORD"),
+            fixes: watch_selection(raw, owner),
             props: (0..16).map(|n| atom(&format!("_NBOARD_XIM_{n}"))).collect(),
             locale,
         };
@@ -287,6 +300,20 @@ impl Display {
                 sym ^= 32;
             }
             sym
+        }
+    }
+    fn can_probe(&self, window: Id) -> bool {
+        self.fixes.is_some()
+            && self.chord != 0
+            && self.right != 0
+            && unsafe { self.property(window, 67, 31, false) }
+                .split(|&b| b == 0)
+                .any(|name| name.starts_with(b"dev.zed.Zed"))
+            && probe::bound()
+    }
+    fn read_selection(&self) {
+        unsafe {
+            XConvertSelection(self.raw, 1, self.utf8, self.word, self.owner, 0);
         }
     }
     fn compound(&self, text: &str) -> Option<Vec<u8>> {
@@ -498,6 +525,24 @@ impl Display {
                     let p = event.as_mut_ptr().cast::<c_void>();
                     XNextEvent(self.raw, p);
                     match *p.cast::<i32>() {
+                        kind if self.fixes == Some(kind) => {
+                            for client in clients.values_mut() {
+                                client.selection_changed(self);
+                            }
+                        }
+                        31 => {
+                            let a = &*p.cast::<Answer>();
+                            if a.window == self.owner && a.selection == 1 {
+                                let text = (a.property == self.word)
+                                    .then(|| self.property(self.owner, self.word, self.utf8, true))
+                                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                                for client in clients.values_mut() {
+                                    for packet in client.selection_text(self, text.clone()) {
+                                        self.packet(client, &packet);
+                                    }
+                                }
+                            }
+                        }
                         35 => {
                             if let Some(w) =
                                 self.buttons.as_ref().and_then(|b| b.click(self.raw, p))
@@ -530,12 +575,21 @@ impl Display {
                         _ => {}
                     }
                 }
+                let mut wait_ms = idle_ms;
+                for client in clients.values_mut() {
+                    for packet in client.tick(self) {
+                        self.packet(client, &packet);
+                    }
+                    if client.probing() {
+                        wait_ms = 10;
+                    }
+                }
                 XFlush(self.raw);
                 if let Some(status) = exited()? {
                     return Ok(status);
                 }
                 if XPending(self.raw) == 0 {
-                    poll(&mut wait, 1, idle_ms);
+                    poll(&mut wait, 1, wait_ms);
                 }
             }
         }
@@ -608,6 +662,34 @@ fn main() -> io::Result<()> {
     let status = d.run(|| Ok(app.try_wait()?.map(|e| e.code().unwrap_or(1))), 100)?;
     drop(d);
     std::process::exit(status);
+}
+
+// Ask for changes of the owner of the primary selection, not its text.
+unsafe fn watch_selection(d: P, window: Id) -> Option<i32> {
+    extern "C" {
+        fn dlopen(name: Str, mode: i32) -> P;
+        fn dlsym(module: P, name: Str) -> P;
+    }
+    let module = dlopen(b"libXfixes.so.3\0".as_ptr().cast(), 1);
+    if module.is_null() {
+        return None;
+    }
+    let query = dlsym(module, b"XFixesQueryExtension\0".as_ptr().cast());
+    let version = dlsym(module, b"XFixesQueryVersion\0".as_ptr().cast());
+    let select = dlsym(module, b"XFixesSelectSelectionInput\0".as_ptr().cast());
+    if query.is_null() || version.is_null() || select.is_null() {
+        return None;
+    }
+    type Query = unsafe extern "C" fn(P, *mut i32, *mut i32) -> i32;
+    let query: Query = std::mem::transmute(query);
+    let version: Query = std::mem::transmute(version);
+    let select: unsafe extern "C" fn(P, Id, Id, usize) = std::mem::transmute(select);
+    let (mut base, mut error, mut major, mut minor) = (0, 0, 5, 0);
+    if query(d, &mut base, &mut error) == 0 || version(d, &mut major, &mut minor) == 0 {
+        return None;
+    }
+    select(d, window, 1, 1);
+    Some(base)
 }
 
 // GTK 3 uses XInput2. Listen only for button presses delivered to a

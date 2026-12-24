@@ -400,6 +400,19 @@ impl Session {
             }
         }
         if self.literal {
+            // "ww" is a plain w, and web addresses still start with "www".
+            if c.eq_ignore_ascii_case(&'w')
+                && self.raw.eq_ignore_ascii_case("w")
+                && self.word().eq_ignore_ascii_case("w")
+            {
+                let text = String::from_iter([c, c]);
+                self.left.push_str(&text);
+                return Edit {
+                    remove: 0,
+                    text,
+                    forward: false,
+                };
+            }
             self.left.push(c);
             self.push_key(c);
             return Edit::PASS;
@@ -452,7 +465,17 @@ impl Session {
                 }
                 s
             }
-            Change::Literal(s) => {
+            Change::Literal(mut s) => {
+                // A lone w wrote this ư, so repeating it gives back the w
+                // and not a u that nobody typed: ww, tww.
+                if self.tracked && !self.raw.contains(['u', 'U']) && c.eq_ignore_ascii_case(&'w') {
+                    let mut end = s.char_indices().rev();
+                    let (last, before) = (end.next(), end.next());
+                    if let (Some((at, _)), Some((_, u @ ('u' | 'U')))) = (last, before) {
+                        s.truncate(at - 1);
+                        s.push(if u == 'U' { 'W' } else { 'w' });
+                    }
+                }
                 let mut chars = self.raw.chars().rev();
                 let last = chars.next();
                 let prev = chars.next();

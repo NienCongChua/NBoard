@@ -145,6 +145,7 @@ Một số ví dụ:
 | Bấm chuột ngay sau “dầu” trong “mua dầu ăn”, gõ `d` rồi `s` | mua đầu ăn, mua đấu ăn |
 | `windows` rồi Space | windows |
 | `a`, `s`, `s`, `s` | a, á, as, ass |
+| `w`, `ww`, `www` | ư, w, www |
 | `asssistant`, `cofffee` | assistant, coffee |
 
 Space bắt đầu từ mới. Để sửa lại từ vừa gõ, xóa khoảng trắng sau từ hoặc đặt con trỏ sát từ đó.
@@ -253,7 +254,21 @@ Writer có bộ đệm phím riêng khi phím đến dồn dập, nên NBoard gh
 
 Zed, Alacritty, WezTerm, kitty, xterm, Emacs, ứng dụng Java và Wine nhận chữ qua XIM khi không dùng mô-đun GTK hoặc Qt. Đã thử Zed 1.18.1 và xed qua XIM. Các ứng dụng còn lại dùng cùng giao thức nhưng chưa được thử riêng.
 
-XIM không cho biết chữ quanh con trỏ. Trong các ứng dụng này, bấm chuột vào giữa một từ rồi gõ phím dấu sẽ ghi phím đó nguyên dạng. Với ứng dụng GTK 3 mở bằng `nboard xim`, một mô-đun đi kèm cung cấp từ ngay trước con trỏ nên vẫn sửa được từ đó. XIM cũng không báo ô mật khẩu, nên tránh gõ dữ liệu nhạy cảm qua XIM.
+XIM không cho biết chữ quanh con trỏ. Trong các ứng dụng này, trừ Zed như dưới đây, bấm chuột vào giữa một từ rồi gõ phím dấu sẽ ghi phím đó nguyên dạng. Với ứng dụng GTK 3 mở bằng `nboard xim`, một mô-đun đi kèm cung cấp từ ngay trước con trỏ nên vẫn sửa được từ đó. XIM cũng không báo ô mật khẩu, nên tránh gõ dữ liệu nhạy cảm qua XIM.
+
+</details>
+
+<details>
+<summary><b>Zed</b></summary>
+
+
+Mở Zed từ menu như bình thường. Khi cài trên máy đã có Zed, NBoard tự thêm một phím tắt để sửa dấu được cho từ cũ sau khi bấm chuột hoặc di chuyển con trỏ. Nếu cài Zed sau NBoard, chạy lệnh sau một lần.
+
+~~~sh
+~/.local/bin/nboard zed
+~~~
+
+Lệnh thêm một khối có đánh dấu vào `~/.config/zed/keymap.json` và giữ nguyên các phím tắt khác. Khi gõ chữ đầu tiên sau lúc di chuyển con trỏ, NBoard bảo Zed chọn từ ngay trước con trỏ, đọc vùng chọn đó một lần rồi thay hoặc bỏ chọn. Vì vậy nội dung dán bằng nút chuột giữa sẽ đổi thành từ đó. Terminal và chế độ lệnh Vim của Zed không dùng cách này. Gỡ bằng `nboard zed remove`.
 
 </details>
 
@@ -384,6 +399,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make typing-test` | Trang tự xóa ô sau dấu cách, từ 0 đến 120 ms mỗi phím |
 | `make browser-suggest` | Chromium: ô `contenteditable` và ô tìm kiếm có gợi ý |
 | `make firefox` | Firefox, gồm trang treo 145 ms và sửa dấu giữa từ |
+| `make firefox-bar` | Thanh địa chỉ Firefox khi tự điền tên miền |
 | `make office` | LibreOffice Writer: phím đến dồn, Backspace, AutoCorrect |
 | `make webkit` | WebKitGTK 6 trên GTK 4 |
 | `make code-test` | VS Code với hồ sơ tạm |

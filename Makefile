@@ -1,6 +1,6 @@
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 CODE ?= code
-.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox office webkit stress dictionary integration browser browser-startup browser-suggest typing-test wayland kwin sway sway-browser check bench install rollback uninstall vscode vscode-remove
+.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-suggest typing-test wayland kwin sway sway-browser check bench install rollback uninstall vscode vscode-remove
 all:
 	$(CARGO) build --offline --locked --workspace --release
 test:
@@ -27,6 +27,8 @@ code-suggest:
 	NBOARD_TEST_CODE_SUGGEST=1 $(MAKE) code-test
 firefox:
 	NBOARD_TEST_FIREFOX=1 $(MAKE) integration
+firefox-bar:
+	NBOARD_TEST_FIREFOX_BAR=1 $(MAKE) firefox
 office:
 	NBOARD_TEST_OFFICE=1 $(MAKE) integration
 browser:

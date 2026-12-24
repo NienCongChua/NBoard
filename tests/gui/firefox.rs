@@ -1,9 +1,67 @@
 //! Drive a local Firefox page through the actual GTK module in Xvfb.
 //! The window title includes the field generation so a previous matching
 //! value can never satisfy a later check.
-use super::chromium::{focus_window, key, wait_field, Browser};
+use super::chromium::{focus_window, key, selected_text, wait_field, Browser};
 use super::*;
 use std::path::Path;
+
+// Bookmarks make the address bar complete a typed prefix and select the
+// rest. A BackSpace then removed only that rest: "dow" became "doơ".
+const SITES: [&str; 6] = ["docs", "tieng", "gooz", "truong", "facet", "aab"];
+const TYPED: &[(&str, &str)] = &[
+    ("dow", "dơ"),
+    ("doos", "dố"),
+    ("dowf ", "dờ "),
+    ("tieengs", "tiếng"),
+    ("truowngf", "trường"),
+    ("gox", "gõ"),
+    ("goof", "gồ"),
+    ("fas", "fas"),
+    ("facebook", "facebook"),
+    ("aab", "aab"),
+    ("aa", "â"),
+    ("doc", "doc"),
+    ("dow\x08o", "do"),
+    ("tiengs vieetj", "tiengs việt"),
+    ("tww", "tw"),
+    ("wowf ", "wowf "),
+    ("aaa", "aa"),
+    ("daauf \x08ds", "đấu"),
+    ("ddaay laf dow", "đây là dơ"),
+    ("w", "ư"),
+    ("ww", "w"),
+    ("www.google", "www.google"),
+    ("facebook.com", "facebook.com"),
+];
+
+unsafe fn address_bar(d: P) {
+    let mut failures = Vec::new();
+    for delay in [120, 45, 15, 0] {
+        for &(keys, want) in TYPED {
+            key(d, 'l' as usize, true);
+            thread::sleep(Duration::from_millis(60));
+            key(d, 0xff08, false);
+            thread::sleep(Duration::from_millis(160));
+            for c in keys.chars() {
+                key(d, if c == '\x08' { 0xff08 } else { c as usize }, false);
+                thread::sleep(Duration::from_millis(delay));
+            }
+            thread::sleep(Duration::from_millis(260));
+            // The completion after the typed text is Firefox's own.
+            let got = selected_text(d);
+            // Firefox copies a complete address with its scheme.
+            let got = got.strip_prefix("https://").unwrap_or(&got).to_owned();
+            let completed = got.strip_prefix(want).is_some_and(|rest| {
+                rest.is_empty() || SITES.iter().any(|s| got == format!("{s}.sites.vn/"))
+            });
+            if !completed {
+                failures.push(format!("{keys:?} at {delay} ms: {got:?}, not {want:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "address bar:\n{}", failures.join("\n"));
+    println!("PASS Firefox address bar with completions");
+}
 
 pub unsafe fn run(home: &Path) {
     assert!(home.join("private-test").is_file());
@@ -53,7 +111,18 @@ pub unsafe fn run(home: &Path) {
         user_pref("datareporting.policy.dataSubmissionEnabled", false);
         user_pref("browser.aboutwelcome.enabled", false);
         user_pref("browser.startup.homepage_override.mstone", "ignore");
+        user_pref("browser.places.importBookmarksHTML", true);
+        user_pref("browser.urlbar.suggest.searches", false);
     "#,
+    )
+    .unwrap();
+    let bookmarks: String = SITES
+        .iter()
+        .map(|s| format!("<DT><A HREF=\"https://{s}.sites.vn/\">{s}</A>\n"))
+        .collect();
+    fs::write(
+        profile.join("bookmarks.html"),
+        format!("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<H1>Bookmarks</H1>\n<DL><p>\n{bookmarks}</DL><p>\n"),
     )
     .unwrap();
     let mut browser = Browser(
@@ -70,6 +139,13 @@ pub unsafe fn run(home: &Path) {
     XSetInputFocus(d, w, 2, 0);
     XSync(d, 0);
     thread::sleep(Duration::from_millis(950));
+    if env::var_os("NBOARD_TEST_FIREFOX_BAR").is_some() {
+        thread::sleep(Duration::from_millis(2500));
+        address_bar(d);
+        key(d, 'q' as usize, true);
+        XCloseDisplay(d);
+        return;
+    }
     let mut trial = 0;
     for delay in [60, 30, 12, 0] {
         for (input, want) in [

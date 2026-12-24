@@ -1,5 +1,6 @@
 //! X11 XIM v1 frames for local clients with the same byte order. We advertise
 //! only direct input styles. No nested preedit or status callbacks are needed.
+use super::probe::{Probe, Stage};
 use super::Display;
 use nboard::{Key, Session};
 use std::collections::{HashMap, VecDeque};
@@ -12,6 +13,9 @@ const REPLY_LIMIT: Duration = Duration::from_millis(750);
 fn word(data: &[u8], at: usize) -> u16 {
     data.get(at..at + 2)
         .map_or(0, |v| u16::from_ne_bytes([v[0], v[1]]))
+}
+fn word_at(data: &[u8], at: usize) -> u32 {
+    word(data, at).into()
 }
 fn pad(buf: &mut Vec<u8>) {
     buf.resize((buf.len() + 3) & !3, 0);
@@ -73,8 +77,14 @@ struct Context {
     attrs: [u32; 7],
     key_window: usize,
     disabled: bool,
+    // The caret moved to text we have not seen.
+    lost: bool,
 }
 impl Context {
+    fn forget(&mut self) {
+        self.session.clear();
+        self.lost = true;
+    }
     fn set(&mut self, d: &Display, mut values: &[u8]) {
         while values.len() >= 4 {
             let id = word(values, 0) as usize;
@@ -82,7 +92,7 @@ impl Context {
             if size == 4 && (2..=4).contains(&id) && values.len() >= 8 {
                 let value = u32::from_ne_bytes(values[4..8].try_into().unwrap());
                 if id != 2 && self.attrs[id] != value {
-                    self.session.clear();
+                    self.forget();
                     d.watch_input(value as usize);
                 }
                 self.attrs[id] = value;
@@ -119,6 +129,10 @@ pub struct Client {
     since: Option<Instant>,
     pub incoming: Vec<u8>,
     pub property: usize,
+    // The application selected text since the last click or caret key.
+    selected: bool,
+    probe: Option<Probe>,
+    held: VecDeque<(u16, Vec<u8>)>,
 }
 impl Client {
     pub fn new(window: usize) -> Self {
@@ -130,12 +144,97 @@ impl Client {
     pub fn clicked(&mut self, window: usize) {
         for c in self.contexts.values_mut() {
             if c.key_window == window || c.attrs[3..=4].contains(&(window as u32)) {
-                c.session.clear();
+                c.forget();
+                self.selected = false;
             }
         }
     }
+    pub fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+    /// Some application took the primary selection.
+    pub fn selection_changed(&mut self, d: &Display) {
+        match &mut self.probe {
+            Some(p) if matches!(p.stage, Stage::Sent) => p.selected = true,
+            Some(p) if matches!(p.stage, Stage::Answered(_)) => {
+                p.selected = true;
+                p.stage = Stage::Reading(Instant::now());
+                d.read_selection();
+            }
+            Some(_) => {}
+            None => self.selected = true,
+        }
+    }
+    pub fn selection_text(&mut self, d: &Display, text: Option<String>) -> Vec<Vec<u8>> {
+        if !matches!(&self.probe, Some(p) if matches!(p.stage, Stage::Reading(_))) {
+            return Vec::new();
+        }
+        self.finish(d, text);
+        self.drain(d)
+    }
+    /// Give up on an application that did not select or tell anything.
+    pub fn tick(&mut self, d: &Display) -> Vec<Vec<u8>> {
+        if !self.probe.as_ref().is_some_and(Probe::expired) {
+            return Vec::new();
+        }
+        self.finish(d, None);
+        self.drain(d)
+    }
+    // The word before the caret is known now, or stays unknown. A selection
+    // is replaced by the corrected word or removed before the key goes on.
+    fn finish(&mut self, d: &Display, text: Option<String>) {
+        let Some(p) = self.probe.take() else { return };
+        if matches!(p.stage, Stage::Sent) {
+            self.waiting = None;
+        }
+        let Some(c) = self.contexts.get_mut(&p.ic) else {
+            self.held.clear();
+            return;
+        };
+        c.session.clear();
+        let word = text.filter(|t| nboard::correction_prefix(t) == t && t.chars().count() <= 16);
+        if let Some(word) = &word {
+            c.session.sync_partial(word, false);
+        }
+        let flags = word_at(&p.event, 36);
+        let edit = c
+            .session
+            .press(Key::from_sym(d.symbol(p.event[9], flags), flags));
+        let replaced = word
+            .filter(|_| p.selected)
+            .and_then(|w| p.replace(&w, &edit));
+        match replaced.and_then(|t| compound(&t, |t| d.compound(t))) {
+            Some(text) => self.commit(p.ic, text),
+            None => {
+                if p.selected {
+                    self.output.push_back(frame(60, p.key(d.right, 0)));
+                }
+                self.output.push_back(frame(60, p.event));
+            }
+        }
+        while self.probe.is_none() {
+            let Some((ic, data)) = self.held.pop_front() else {
+                break;
+            };
+            self.key(d, ic, &data);
+        }
+    }
+    fn commit(&mut self, ic: u16, text: Vec<u8>) {
+        // Some clients, e.g. Zed, insert a synchronous commit but never
+        // answer it, which stalled every later key. Send the text
+        // asynchronously and then XIM_SYNC, which Xlib and other
+        // clients answer only after the commit before it.
+        let mut commit = words(&[1, ic, 2, text.len() as u16]);
+        commit.extend(text);
+        self.output.push_back(frame(63, commit));
+        self.output.push_back(frame(61, words(&[1, ic])));
+    }
     fn key(&mut self, display: &Display, ic: u16, data: &[u8]) {
         if data.len() < 40 {
+            return;
+        }
+        if self.probe.is_some() && data[8] & 127 == 2 {
+            self.held.push_back((ic, data.to_vec()));
             return;
         }
         let Some(c) = self.contexts.get_mut(&ic) else {
@@ -145,7 +244,7 @@ impl Client {
         event[4..6].copy_from_slice(&1u16.to_ne_bytes());
         let window = u32::from_ne_bytes(event[20..24].try_into().unwrap()) as usize;
         if window != c.key_window {
-            c.session.clear();
+            c.forget();
             c.key_window = window;
             display.watch(window);
         }
@@ -168,7 +267,7 @@ impl Client {
             .and_then(|channel| channel.prefix(&event));
         if sym == 32 && flags & 13 == 4 {
             c.disabled = !c.disabled;
-            c.session.clear();
+            c.forget();
             return;
         }
         if c.disabled {
@@ -181,7 +280,33 @@ impl Client {
             c.session.clear();
             c.session.sync_partial(&left, false);
         }
-        let edit = c.session.press(Key::from_sym(sym, flags));
+        let pressed = Key::from_sym(sym, flags);
+        match pressed {
+            Key::Char(letter) if std::mem::take(&mut c.lost) => {
+                if letter.is_ascii_alphabetic()
+                    && !std::mem::take(&mut self.selected)
+                    && display.can_probe(window)
+                {
+                    let probe = Probe::new(ic, event);
+                    self.output
+                        .push_back(frame(60, probe.key(display.chord, super::probe::CHORD)));
+                    self.probe = Some(probe);
+                    return;
+                }
+            }
+            Key::Char(_) | Key::Backspace | Key::Delete => {}
+            Key::Select => c.lost = false,
+            _ => self.selected = false,
+        }
+        let edit = c.session.press(pressed);
+        // Known text keeps working without asking the application.
+        if !matches!(
+            pressed,
+            Key::Char(_) | Key::Backspace | Key::Delete | Key::Select
+        ) && c.session.prefix().is_empty()
+        {
+            c.lost = true;
+        }
         if edit.remove != 0 || !edit.text.is_empty() {
             let Some(compound) = compound(&edit.text, |text| display.compound(text)) else {
                 c.session.clear();
@@ -196,14 +321,7 @@ impl Client {
             for _ in 0..edit.remove {
                 self.output.push_back(frame(60, back.clone()));
             }
-            // Some clients, e.g. Zed, insert a synchronous commit but never
-            // answer it, which stalled every later key. Send the text
-            // asynchronously and then XIM_SYNC, which Xlib and other
-            // clients answer only after the commit before it.
-            let mut commit = words(&[1, ic, 2, compound.len() as u16]);
-            commit.extend(compound);
-            self.output.push_back(frame(63, commit));
-            self.output.push_back(frame(61, words(&[1, ic])));
+            self.commit(ic, compound);
         }
         if edit.forward {
             self.output.push_back(frame(60, event));
@@ -220,7 +338,10 @@ impl Client {
         };
         let ic = word(b, 2);
         let op = packet[0];
-        if self.waiting.is_some() && self.since.is_some_and(|t| t.elapsed() >= REPLY_LIMIT) {
+        if self.waiting.is_some()
+            && self.probe.is_none()
+            && self.since.is_some_and(|t| t.elapsed() >= REPLY_LIMIT)
+        {
             self.waiting = None;
         }
         let mut reply = |code, body| out.push(frame(code, body));
@@ -232,6 +353,8 @@ impl Client {
                 self.contexts.clear();
                 self.output.clear();
                 self.waiting = None;
+                self.probe = None;
+                self.held.clear();
                 reply(33, words(&[1, 0]));
             }
             38 => {
@@ -274,6 +397,10 @@ impl Client {
             52 => {
                 self.contexts.remove(&ic);
                 self.output.retain(|f| word(f, 6) != ic);
+                self.held.retain(|(id, _)| *id != ic);
+                if self.probe.as_ref().is_some_and(|p| p.ic == ic) {
+                    self.probe = None;
+                }
                 if self.waiting == Some(ic) {
                     self.waiting = None;
                 }
@@ -296,7 +423,7 @@ impl Client {
             58 => {}
             59 => {
                 if let Some(c) = self.contexts.get_mut(&ic) {
-                    c.session.clear();
+                    c.forget();
                 }
             }
             60 => {
@@ -309,16 +436,32 @@ impl Client {
             62 => {
                 if self.waiting == Some(ic) {
                     self.waiting = None;
+                    if let Some(p) = &mut self.probe {
+                        // Every earlier frame was answered as well.
+                        if self.output.is_empty() && matches!(p.stage, Stage::Sent) {
+                            p.stage = if p.selected {
+                                d.read_selection();
+                                Stage::Reading(Instant::now())
+                            } else {
+                                Stage::Answered(Instant::now())
+                            };
+                        }
+                    }
                 }
             }
             64 => {
                 if let Some(c) = self.contexts.get_mut(&ic) {
-                    c.session.clear();
+                    c.forget();
                 }
                 reply(65, words(&[1, ic, 0, 0]));
             }
             _ => {}
         }
+        out.extend(self.drain(d));
+        out
+    }
+    fn drain(&mut self, _: &Display) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
         while self.waiting.is_none() {
             let Some(msg) = self.output.pop_front() else {
                 break;
