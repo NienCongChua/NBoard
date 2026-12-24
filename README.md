@@ -38,7 +38,13 @@ Mở terminal và chạy lệnh sau bằng tài khoản thường, không dùng 
 curl -fsSL https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh
 ```
 
-Lệnh tự chọn gói hợp với máy, kiểm tra SHA-256, cài vào `~/.local` và đặt NBoard làm bộ gõ mặc định. Sau đó **đăng xuất rồi đăng nhập lại** là có thể gõ tiếng Việt. Máy không có `curl` có thể dùng `wget -qO- https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh`.
+Lệnh tự chọn gói hợp với máy, kiểm tra SHA-256, cài vào `~/.local` và đặt NBoard làm bộ gõ mặc định. Sau đó **đăng xuất rồi đăng nhập lại** là có thể gõ tiếng Việt. Máy không có `curl` có thể dùng lệnh sau:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh
+```
+
+Đặt `NBOARD_NO_DEFAULT=1` trước `sh` nếu chỉ muốn cài mà giữ nguyên bộ gõ hiện tại.
 
 <details>
 <summary><b>English summary</b></summary>
