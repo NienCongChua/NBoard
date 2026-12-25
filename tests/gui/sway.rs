@@ -107,7 +107,7 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     gtk_container_add(col, field);
     gtk_container_add(col, password);
     gtk_widget_show_all(win);
-    if compositor == "KWin" {
+    if compositor != "Sway" {
         gtk_window_fullscreen(win);
     }
     gtk_window_present(win);

@@ -45,6 +45,17 @@ const SETTLE: Duration = Duration::from_millis(60);
 /// Firefox reports the old text right after an edit and the new one only with
 /// the next text it gets. When an edit waits, an empty text asks for it.
 const ASK: Duration = Duration::from_millis(5);
+/// The same for an application that has reported without being asked.
+const TELLS: Duration = Duration::from_millis(40);
+
+/// GTK 3 does not tell when a click or the program itself changes the text.
+/// After such a pause the next letter asks first, for it may belong to a word
+/// that was not typed just now. It does not wait for long.
+const PAUSE: Duration = Duration::from_millis(250);
+const REFRESH: Duration = Duration::from_millis(15);
+
+/// How long the reports after Ctrl+A may belong to it.
+const SELECT: Duration = Duration::from_millis(150);
 
 struct Press {
     msg: P,
@@ -78,6 +89,22 @@ struct Field {
     deadline: Option<Instant>,
     /// The application has not reported the predicted text yet.
     pending: bool,
+    /// The predicted text was reported, but it was the same some keys ago.
+    early: bool,
+    /// Everything was selected at that time. GTK 3 reports this as a caret at
+    /// the start and then one at the end.
+    selecting: Option<Instant>,
+    /// When the last key was handled.
+    last: Option<Instant>,
+    /// It was asked for its text before the first letter after a pause, and how
+    /// often in a row it did not answer then.
+    fresh: bool,
+    refreshing: bool,
+    silent: u32,
+    /// Whether it reports plain keys, and edits, before it is asked.
+    tells: [bool; 2],
+    /// The last key was an edit.
+    edit: bool,
     /// The last edit kept the length of the text. Firefox does not notice
     /// such an edit and goes on reporting the text before it.
     even: bool,
@@ -203,7 +230,9 @@ impl Field {
         self.composer.forget();
         self.typed.clear();
         self.deadline = None;
+        self.selecting = None;
         self.pending = false;
+        self.early = false;
         self.settle = false;
         self.asked = 0;
         self.heard = false;
@@ -213,10 +242,17 @@ impl Field {
     /// The time to wait for a report is over.
     unsafe fn expire(&mut self) {
         self.deadline = None;
+        if std::mem::take(&mut self.refreshing) {
+            self.silent += 1;
+            return;
+        }
         if self.settle || !self.pending {
             return;
         }
-        if self.heard {
+        if self.early && self.asked > 3 {
+            // Nothing else came: it skipped the texts in between.
+            self.give_up();
+        } else if self.heard {
             if self.even && self.asked > 2 {
                 // What it still counts by has as many characters.
                 self.pending = false;
@@ -246,15 +282,29 @@ impl Field {
         self.deadline = Some(Instant::now() + limit);
         (gio().g_timeout_add)(limit.as_millis() as u32 + 1, tick, nil());
     }
+    /// How long to wait for a report before asking for it. A question that
+    /// arrives while Chromium has a report to send makes it drop the report,
+    /// and it then ignores the next deletion. So let it finish.
+    fn patience(&self) -> Duration {
+        if self.asked == 1 && self.tells[usize::from(self.edit)] {
+            TELLS
+        } else {
+            ASK * (1 << self.asked.saturating_sub(1).min(5))
+        }
+    }
+    /// An empty text makes most applications report theirs.
+    unsafe fn poke(&self) {
+        if let Some(value) = ibus_text("") {
+            self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
+        }
+    }
     /// An edit waits for the application to confirm the previous one.
     unsafe fn ask(&mut self) {
         if self.asked > 0 {
-            if let Some(value) = ibus_text("") {
-                self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
-            }
+            self.poke();
         }
         self.asked += 1;
-        self.until(ASK * (1 << (self.asked - 1).min(5)));
+        self.until(self.patience());
     }
     /// The field changed. Returns whether queued keys may go on.
     fn report(&mut self, text: String, cursor: u32, anchor: u32) -> bool {
@@ -270,15 +320,31 @@ impl Field {
         } else {
             (cursor, anchor)
         };
-        let known = self.editor.confirmed(&text, cursor, anchor);
-        let late = self.editor.echoes(&text, cursor, anchor);
-        let report = Some((text, cursor, anchor));
+        let mut known = self.editor.confirmed(&text, cursor, anchor);
+        if std::mem::take(&mut self.refreshing) {
+            self.silent = 0;
+        }
+        let at_end = cursor as usize == text.len();
+        let report = Some((text.clone(), cursor, anchor));
         let new = self.text != report;
+        let changed = self.text.as_ref().is_some_and(|old| old.0 != text);
+        // Saying it twice does not make it later.
+        self.early =
+            known && self.pending && (self.early && !new || self.editor.early(&text, cursor));
+        known &= !self.early;
+        let late = self.editor.echoes(&text, cursor, anchor);
         self.heard = self.asked > 1;
+        if known && self.pending && !self.heard {
+            self.tells[usize::from(self.edit)] = true;
+        }
         self.answers |= self.heard && !self.shy;
         if new && self.pending {
             // It is catching up. Start counting again.
             self.asked = self.asked.min(1);
+            if self.deadline.is_some() && !self.settle {
+                let patience = self.patience();
+                unsafe { self.until(patience) };
+            }
         }
         self.blind = false;
         self.shy &= !self.even;
@@ -287,8 +353,16 @@ impl Field {
         if self.settle && !new {
             return self.deadline.is_none();
         }
+        if self.selecting.is_some_and(|t| t.elapsed() < SELECT) && cursor == anchor && !changed {
+            if at_end {
+                self.deadline = None;
+                self.settle = false;
+            }
+            return self.deadline.is_none();
+        }
+        self.selecting = None;
         // Neither expected nor said before: something else changed the text.
-        if known || !self.pending || (new && !late) {
+        if known || !self.pending || (new && !late && !self.early) {
             self.give_up();
         }
         self.deadline.is_none()
@@ -297,6 +371,7 @@ impl Field {
     fn give_up(&mut self) {
         self.deadline = None;
         self.pending = false;
+        self.early = false;
         self.settle = false;
         self.asked = 0;
         self.heard = false;
@@ -311,7 +386,10 @@ impl Field {
     }
     /// Returns `false` if the application must report its text first.
     unsafe fn replace(&mut self, real: &str, count: usize, text: &str) -> bool {
-        if !self.pending || count == 0 {
+        // Mutter sends a key on only after the answer to it, so text can
+        // overtake the key before.
+        let overtakes = !self.edit && !text.is_empty();
+        if !self.pending || count == 0 && !overtakes {
             self.delete(count);
             self.commit(text);
             return true;
@@ -319,6 +397,12 @@ impl Field {
         if self.blind {
             let old = self.text.as_ref();
             let old = old.and_then(|(text, caret, _)| text.get(..*caret as usize));
+            if count == 0 {
+                self.commit(text);
+                self.blind = false;
+                self.asked = 0;
+                return true;
+            }
             if let Some((count, again)) = old.and_then(|old| align(old, real, count)) {
                 self.delete(count);
                 self.commit(&(again + text));
@@ -336,6 +420,11 @@ impl Field {
     }
     /// Returns whether the key was consumed, or `None` if it has to wait.
     unsafe fn press(&mut self, sym: u32, state: u32, off: &mut bool) -> Option<bool> {
+        if state & 0x4000_0000 == 0 && !self.surrounding && Key::from_sym(sym, state) == Key::Select
+        {
+            // The first report after a change of the focus is still to come.
+            self.selecting = Some(Instant::now());
+        }
         if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || self.protected {
             return Some(false);
         }
@@ -388,15 +477,39 @@ impl Field {
             self.ask();
             return None;
         }
+        if self.selecting.take().is_some() {
+            self.editor.reset();
+            self.editor.press(Key::Select);
+        }
+        self.selecting = (key == Key::Select).then(Instant::now);
         if self.editor.vim_command(key) {
             self.settle = true;
             self.until(SETTLE);
             return Some(false);
         }
+        // Chromium drops a report that says the same as the last but one, and
+        // then ignores deletions. So let it report a letter before the letter
+        // is erased again.
+        let speaks = self.tells[usize::from(self.edit)];
+        if key == Key::Backspace && self.pending && speaks && self.asked < 3 {
+            self.ask();
+            return None;
+        }
         // Mutter deletes by its own copy of the text, so an edit has to know
         // that copy. Everything else need not wait.
         let before = self.editor.clone();
         let action = self.editor.press(key);
+        let paused = self.last.map_or(true, |last| last.elapsed() >= PAUSE);
+        let letter = matches!(key, Key::Char(_));
+        if (letter || action.count > 0) && paused && !self.pending && !self.fresh && self.silent < 2
+        {
+            self.editor = before;
+            self.fresh = true;
+            self.refreshing = true;
+            self.poke();
+            self.until(REFRESH);
+            return None;
+        }
         if !self.replace(before.left(), action.count, &action.text) {
             self.editor = before;
             return None;
@@ -404,6 +517,7 @@ impl Field {
         if typing {
             self.pending = true;
             self.settle = false;
+            self.edit = !action.forward;
             self.even = action.count > 0 && self.editor.length() == before.length();
         } else {
             self.settle = true;
@@ -421,6 +535,11 @@ impl Field {
                 self.queue.push_front(press);
                 return;
             };
+            let modifier = (0xffe1..=0xffee).contains(&press.sym);
+            if press.state & 0x4000_0000 == 0 && !modifier {
+                self.last = Some(Instant::now());
+                self.fresh = false;
+            }
             if self.bridge && self.typed_out && !taken {
                 let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
                 self.signal(c!("ForwardKeyEvent"), body);
@@ -442,6 +561,11 @@ impl Field {
         self.mute = false;
         self.shy = false;
         self.answers = false;
+        self.tells = [false; 2];
+        self.last = None;
+        self.fresh = false;
+        self.refreshing = false;
+        self.silent = 0;
     }
 }
 
@@ -673,6 +797,14 @@ unsafe fn call(
                 queue: VecDeque::new(),
                 deadline: None,
                 pending: false,
+                early: false,
+                selecting: None,
+                last: None,
+                fresh: false,
+                refreshing: false,
+                silent: 0,
+                tells: [false; 2],
+                edit: false,
                 even: false,
                 blind: false,
                 asked: 0,
