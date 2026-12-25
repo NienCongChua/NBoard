@@ -144,6 +144,12 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
         }
     };
     settle();
+    if latency::wanted() {
+        latency::entry(d, field, &format!("GTK 3 {compositor}"));
+        gtk_widget_destroy(win);
+        XCloseDisplay(d);
+        return;
+    }
     for delay in [0, 1, 10] {
         for (input,want) in [
             ("daauf \x08ds","đấu"),

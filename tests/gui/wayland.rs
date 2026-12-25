@@ -149,6 +149,19 @@ pub(super) unsafe fn kwin(home: &Path) {
     assert!(kwin.0.try_wait().unwrap().is_none());
 }
 
+fn compositor() -> &'static str {
+    let set = |name| env::var_os(name).is_some();
+    if set("NBOARD_TEST_GNOME") {
+        "GNOME"
+    } else if set("NBOARD_TEST_KWIN") {
+        "KWin"
+    } else if set("NBOARD_TEST_SWAY") {
+        "Sway"
+    } else {
+        "Weston"
+    }
+}
+
 pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version: usize) {
     let log = home.join("local-browser.log");
     // Keep the test page path simple even when HOME contains quotes or spaces.
@@ -164,6 +177,12 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     } else {
         ""
     };
+    let extra = if latency::wanted() { "" } else { extra };
+    let measure = if latency::wanted() {
+        latency::SCRIPT
+    } else {
+        ""
+    };
     let url = format!(
         concat!(
             "data:text/html;charset=utf-8,",
@@ -175,9 +194,9 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             "f.addEventListener('input',()=>{{if(f.value==='xin da')setTimeout(()=>{{",
             "f.blur();setTimeout(()=>{{f.focus();console.log(tag+'refocused]')}},1)}},2)}});",
             "if(window.g)g.oninput=()=>console.log(tag+g.value+']');",
-            "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>"
+            "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>{}"
         ),
-        extra
+        extra, measure
     );
     let mut launch = if paired {
         let mut cmd = Command::new(home.join("data/nboard-rust/nboard-wayland"));
@@ -258,6 +277,11 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         })
         .unwrap_or(500);
     sleep(startup_ms);
+    if latency::wanted() {
+        latency::page(d, &log, &format!("Chromium {}", compositor()));
+        XCloseDisplay(d);
+        return;
+    }
     check("daauf ", 30, "dầu ");
     check("\x08d", 0, "đầu");
     check(" cuoi", 10, "đầu cuoi");

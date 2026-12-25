@@ -3,6 +3,7 @@
 //! seat's virtual keyboard, never to another display or through uinput.
 use super::*;
 use crate::browser::{Browser, Reply};
+use nboard::patience::Patience;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -106,6 +107,8 @@ struct Field {
     /// Until when text waits after a key like Left. Firefox reports the new
     /// place some time before it deletes there.
     moved: Option<Instant>,
+    /// A key like Left went out and nothing was reported since.
+    stale: bool,
     disabled: bool,
     serial: u32,
     waiting: Option<Instant>,
@@ -121,6 +124,11 @@ struct Field {
     /// This application reports its text only when asked. Chromium does so
     /// after some starts.
     prompted: bool,
+    /// When the last key went out, and how soon such keys are reported.
+    typed: Option<Instant>,
+    patience: Patience,
+    /// It was asked once whether it reports its text at all.
+    probed: bool,
     /// It confirmed the last keys, so silence means that it is busy.
     steady: bool,
     /// The text between the deletion and the insertion of an edit. Firefox
@@ -205,6 +213,10 @@ impl Field {
             self.seen = None;
             self.pace = Pace::default();
             self.prompted = false;
+            self.typed = None;
+            self.patience = Patience::default();
+            self.probed = false;
+            self.stale = false;
             self.steady = false;
             self.direct = false;
             self.repeat = None;
@@ -225,6 +237,7 @@ impl Field {
                 self.waiting = self.waiting.map(|t| t.min(soon));
             }
             self.seen.clone_from(&change.text);
+            self.stale = false;
         }
         if !listen || self.disabled {
             self.editor.reset();
@@ -260,8 +273,14 @@ impl Field {
                 }
                 return listen;
             }
-            if self.waiting.is_some() && self.asked == 0 && !self.refreshing {
-                self.prompted = false;
+            // An edit is reported by applications that say nothing about a
+            // key. Only a key tells whether this one has to be asked.
+            let plain_key = self.length == usize::MAX && !self.refreshing;
+            if let Some(typed) = self.typed.take().filter(|_| plain_key) {
+                self.prompted = self.asked > 0;
+                if !self.prompted {
+                    self.patience.answered(typed.elapsed());
+                }
             }
             self.steady |= self.waiting.is_some() && !self.refreshing;
             if self.asked > 0 {
@@ -291,6 +310,9 @@ enum Event {
 const TERMINAL: u32 = 13;
 const HOLD: Duration = Duration::from_millis(600);
 const AGAIN: Duration = Duration::from_millis(40);
+/// When to ask for the text after a key, if another one waits for it.
+const ASK_LEAST: Duration = Duration::from_millis(3);
+const ASK_MOST: Duration = Duration::from_millis(25);
 
 /// Editable web pages use no-break spaces at the ends of the text.
 fn plain((text, cursor, anchor): (String, u32, u32)) -> (String, u32, u32) {
@@ -854,6 +876,22 @@ impl Client {
                     self.forward(time, code, down);
                     return;
                 }
+                // Chromium reports its text on some starts and keeps quiet on
+                // others until it is asked. Without a report every correction
+                // would take physical Backspaces, which are slow and flicker.
+                if !self.field.surrounding
+                    && !self.field.terminal
+                    && !self.field.direct
+                    && self.browser.is_none()
+                    && matches!(key, Key::Char(_))
+                    && !std::mem::replace(&mut self.field.probed, true)
+                {
+                    self.queue.push_front(Event::Key(time, code, down));
+                    self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
+                    wl_proxy_marshal(self.method, 0, name!(""));
+                    wl_proxy_marshal(self.method, 3, self.field.serial);
+                    return;
+                }
                 let initial_delete = key == Key::Backspace && self.field.last_key.is_none();
                 // A new browser activation can precede the corresponding ATK
                 // caret by several frames. Query after those updates, not while
@@ -888,7 +926,7 @@ impl Client {
                         return;
                     }
                 }
-                if paused
+                if (paused || self.field.stale)
                     && self.field.surrounding
                     && !self.field.selecting
                     && !self.field.skip_refresh
@@ -912,8 +950,9 @@ impl Client {
                     self.field.editor.press(Key::Select);
                 }
                 self.field.selecting = key == Key::Select;
-                self.field.moved = (!matches!(key, Key::Char(_) | Key::Backspace))
-                    .then(|| Instant::now() + Duration::from_millis(50));
+                let moves = !matches!(key, Key::Char(_) | Key::Backspace);
+                self.field.stale |= moves;
+                self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
                 let left = self.field.editor.left();
                 let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
@@ -946,7 +985,13 @@ impl Client {
                     let slow = self.field.steady && self.field.prompted;
                     let ms = if slow { 600 } else { 100 };
                     self.field.waiting = Some(now + Duration::from_millis(ms));
-                    self.field.ask = self.field.prompted.then(|| now + Duration::from_millis(3));
+                    self.field.typed = Some(now);
+                    let ask = if self.field.prompted {
+                        ASK_LEAST
+                    } else {
+                        self.field.patience.limit(ASK_LEAST * 2, ASK_MOST)
+                    };
+                    self.field.ask = Some(now + ask);
                     if action.bytes != 0 {
                         self.field.expect(action.count, action.bytes, &action.text);
                     }

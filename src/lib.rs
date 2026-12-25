@@ -6,6 +6,7 @@ pub mod compose;
 mod english;
 mod extras;
 pub mod guess;
+pub mod patience;
 pub mod settings;
 mod telex;
 mod vim;
