@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
           mkdir out
           docker run --rm --init -v "$PWD:/src:ro" -v "$PWD/out:/out" \
@@ -34,7 +34,7 @@ jobs:
   cli:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
           targets="x86_64-unknown-linux-musl i686-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf"
           rustup toolchain install stable --profile minimal --no-self-update

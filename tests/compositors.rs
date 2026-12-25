@@ -68,13 +68,16 @@ impl Home {
             "NIRI_SOCKET",
             "XDG_CURRENT_DESKTOP",
         ];
-        Some(
-            env.split(|b| *b == 0)
-                .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
-                .filter(|(name, _)| names.contains(name))
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect(),
-        )
+        let env: Vec<_> = env
+            .split(|b| *b == 0)
+            .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
+            .filter(|(name, _)| names.contains(name))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        // It is empty for a moment while the program starts.
+        env.iter()
+            .any(|(name, _)| name == "WAYLAND_DISPLAY")
+            .then_some(env)
     }
     fn wait(&self, wanted: bool) -> Option<Vec<(String, String)>> {
         let end = Instant::now() + Duration::from_secs(8);
