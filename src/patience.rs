@@ -2,7 +2,7 @@
 //! for most of them and too short for a busy one. This follows the answers of
 //! one field the way TCP follows its round trips (RFC 6298): the average, and
 //! four times the usual deviation from it.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Patience {
@@ -37,6 +37,30 @@ impl Patience {
         }
         let ms = (self.average + 4.0 * self.deviation).clamp(0.0, 60_000.0);
         Duration::from_secs_f32(ms / 1000.0).clamp(least, most.max(least))
+    }
+}
+
+/// Whether the keys come one by one, as from somebody typing, or in bursts.
+/// Holding the first letter of a word for the next key only helps in a burst.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rhythm {
+    last: Option<Instant>,
+    calm: u8,
+}
+/// Two keys closer than this belong to a burst.
+const BURST: Duration = Duration::from_millis(45);
+const CALM: u8 = 6;
+
+impl Rhythm {
+    pub fn key(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            let quick = now.saturating_duration_since(last) < BURST;
+            self.calm = if quick { 0 } else { (self.calm + 1).min(CALM) };
+        }
+    }
+    /// No two of the last few keys were close to each other.
+    pub fn is_calm(&self) -> bool {
+        self.calm == CALM
     }
 }
 
@@ -94,5 +118,19 @@ mod tests {
         assert_eq!(p.limit(LEAST, MOST), MOST);
         p.answered(ms(2));
         assert_eq!(p.limit(LEAST, MOST), MOST);
+    }
+
+    #[test]
+    fn one_quick_pair_ends_a_calm_rhythm() {
+        let (mut r, mut now) = (Rhythm::default(), Instant::now());
+        for _ in 0..CALM {
+            r.key(now);
+            assert!(!r.is_calm());
+            now += ms(120);
+        }
+        r.key(now);
+        assert!(r.is_calm());
+        r.key(now + ms(15));
+        assert!(!r.is_calm());
     }
 }

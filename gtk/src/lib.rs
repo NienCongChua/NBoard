@@ -482,6 +482,9 @@ unsafe fn process(
         return webkit::press(ctx, s, event, sym, flags, enabled);
     }
     let k = Key::from_sym(sym, flags);
+    if matches!(k, Key::Char(_) | Key::Backspace) {
+        accessible::beat();
+    }
     // Only the next printable key may continue a confirmed URL prefix.
     let completion = s.completion.take().filter(|_| matches!(k, Key::Char(_)));
     // Ctrl+A is forwarded to Chromium. Its ATK snapshot can still describe
