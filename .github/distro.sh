@@ -45,7 +45,7 @@ opensuse*)
 alpine)
     # Its Chromium does not start in a container, with or without NBoard.
     apk add -q cargo gcc musl-dev gtk+3.0 libx11 libxtst wayland-libs-client libxkbcommon \
-        ibus-gtk3 dbus xvfb xvfb-run xauth xwininfo xclip font-dejavu coreutils tar sway labwc
+        ibus-gtk3 dbus xvfb xvfb-run xauth xwininfo xclip font-dejavu coreutils tar curl sway labwc
     ;;
 *)
     echo "Unknown distribution: $ID" >&2
@@ -57,6 +57,8 @@ for program in sway labwc niri; do
     file=$(command -v $program) || continue
     cp "$(readlink -f "$file")" /tmp/plain && mv /tmp/plain "$(readlink -f "$file")"
 done
+# This Rust comes with the notices of its library, which belong in a package.
+[ "${1:-}" != package ] || rust=stable
 # The checkout may belong to another user, and builds do not touch it.
 work=$(mktemp -d)
 tar -C /src --exclude=./target --exclude=./dist --exclude=./.git -cf - . | tar -C "$work" -xf -
@@ -66,7 +68,13 @@ cat >"$work/.ci.sh" <<'RUN'
 set -eu
 cd "$(dirname "$0")"
 if [ -n "$1" ]; then
-    curl -fsSL https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init -o rustup-init
+    libc=gnu
+    if [ -e "/lib/ld-musl-$(uname -m).so.1" ]; then
+        libc=musl
+        # A static program cannot load the libraries of the desktop.
+        export RUSTFLAGS="-C target-feature=-crt-static"
+    fi
+    curl -fsSL "https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-$libc/rustup-init" -o rustup-init
     chmod +x rustup-init
     ./rustup-init -qy --profile minimal --default-toolchain "$1"
     . "$HOME/.cargo/env"
@@ -83,7 +91,12 @@ if [ "$2" = package ]; then
     "" | 2.? | 2.[12]? | 2.3[0-4]) echo "Needs glibc ${newest:-none}" ;;
     *) echo "Needs glibc $newest, newer than 2.34" >&2 && exit 1 ;;
     esac
-    exec cargo run --offline --locked --example package -- --native
+    cargo run --offline --locked --example package -- --native
+    tar -tzf dist/nboard-*.tar.gz | grep -q RUST-LIBRARY-NOTICES || {
+        echo "The notices of the Rust library are missing" >&2
+        exit 1
+    }
+    exit 0
 fi
 cargo test --offline --locked --workspace
 cargo build --offline --locked --workspace
