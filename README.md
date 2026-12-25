@@ -84,7 +84,7 @@ Cách nhanh nhất là [lệnh cài một dòng](#cài-đặt-nhanh) ở trên. 
 
 ### Từ gói phát hành
 
-Trang [Releases](https://github.com/NienCongChua/NBoard/releases/latest) có gói đồ họa `x86_64-linux-gnu` cho máy x86-64 có glibc 2.34 trở lên, như Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và các bản mới hơn. Gói có đuôi `-cli` chỉ chứa chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, AArch64 và ARMv7. Từ bản phát hành sau 0.2.29, workflow phát hành dựng thêm gói đồ họa `aarch64-linux-gnu` và gói `linux-musl` cho Alpine trên x86-64 và ARM64. Với các máy khác, lệnh cài một dòng tự biên dịch từ mã nguồn khi đã có Rust.
+Trang [Releases](https://github.com/NienCongChua/NBoard/releases/latest) có gói đồ họa `linux-gnu` cho máy x86-64 và ARM64 có glibc 2.34 trở lên, như Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và các bản mới hơn. Gói có đuôi `-cli` chỉ chứa chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, AArch64 và ARMv7. Alpine dùng gói đồ họa `linux-musl`, có cho cả x86-64 và ARM64. Với các máy khác, lệnh cài một dòng tự biên dịch từ mã nguồn khi đã có Rust.
 
 1. Tải gói hợp với máy và tệp `SHA256SUMS`.
 2. Kiểm tra toàn vẹn bằng `sha256sum -c --ignore-missing SHA256SUMS`.
@@ -229,7 +229,7 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 | GTK 2, 3, 4 (xed, gedit, LibreOffice) | Mô-đun GTK của NBoard | xed, LibreOffice Writer và Calc 24.2 |
 | Chromium, Brave, Edge, Vivaldi, Electron | Mô-đun GTK và giao diện trợ năng ATK | Chromium 152 đến 159 |
 | Firefox, Thunderbird | Mô-đun GTK | Firefox 152 đến 162 |
-| VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125.1 |
+| VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125 đến 1.151 |
 | Terminal VTE (GNOME Terminal, xfce4-terminal) | Mô-đun GTK | xfce4-terminal |
 | WebKitGTK 6 | Mô-đun GTK 4 | WebKitGTK 6 |
 | Qt 5, Qt 6 | `nboard-qt`, máy chủ giao thức IBus riêng | Qt 5.15, Qt 6.12 |
@@ -426,7 +426,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Đoán dấu khi gõ không dấu còn là thử nghiệm và tắt sẵn. Nên xem lại chữ sau khi dùng.
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
-- Bản 0.2.29 chỉ có gói đồ họa cho x86-64 với glibc 2.34 trở lên. Kiến trúc khác, musl và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
+- Gói đồ họa dựng sẵn có cho x86-64 và ARM64, với glibc 2.34 trở lên hoặc musl. ARMv7, i686 và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
 - Chưa thử Snap.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
 - Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin, Sway, labwc, river, niri và cosmic-comp được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập.
