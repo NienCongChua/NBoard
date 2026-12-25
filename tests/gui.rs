@@ -536,7 +536,7 @@ fn main() {
     if compositors.iter().any(|v| env::var_os(v).is_some()) {
         assert!(spawn("xvfb-run".as_ref())
             .args(["-a", "-s", "-screen 0 1280x1024x24"])
-            .args(["dbus-run-session", "--", "timeout", "120"])
+            .args(["dbus-run-session", "--", "timeout", "240"])
             .arg(env::current_exe().unwrap())
             .arg("--wayland")
             .status()
@@ -550,7 +550,7 @@ fn main() {
     if latency::wanted() && env::var_os("NBOARD_TEST_CHROMIUM").is_none() {
         for mode in ["run", "xim"] {
             assert!(spawn("xvfb-run".as_ref())
-                .args(["-a", "dbus-run-session", "--", "timeout", "120"])
+                .args(["-a", "dbus-run-session", "--", "timeout", "240"])
                 .arg(&bin)
                 .arg(mode)
                 .arg(env::current_exe().unwrap())
@@ -606,7 +606,7 @@ fn main() {
     .find(|(variable, _)| env::var_os(variable).is_some());
     if let Some((_, child)) = app {
         assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "dbus-run-session", "--", "timeout", "120"])
+            .args(["-a", "dbus-run-session", "--", "timeout", "240"])
             .arg(&bin)
             .arg("run")
             .arg(env::current_exe().unwrap())

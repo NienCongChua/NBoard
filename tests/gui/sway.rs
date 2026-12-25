@@ -267,14 +267,15 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
 unsafe fn firefox(home: &Path, window: usize, display: &str) {
     let page = home.join("sway.html");
     let text = r#"<!doctype html><meta charset=utf-8>
-    <textarea id=f autofocus style="width:90%;height:80%"></textarea>
+    <textarea id=f autofocus style="width:90%;height:60%"></textarea><input id=p type=password>
     <script>
-    const f = document.getElementById('f'); let slow = 0, seed = 1;
-    const tell = () => document.title = `NB${slow}:${f.value}!`;
-    f.oninput = () => { const uneven = seed = seed * 5 % 163;
+    const [f, p] = document.querySelectorAll('#f, #p'); let slow = 0, seed = 1;
+    const tell = () => document.title = `NB${slow}:${f.value}|${p.value}!`;
+    const busy = () => { const uneven = seed = seed * 5 % 163;
         const t = performance.now() + (slow === 120 ? uneven : slow); while (performance.now() < t); tell(); };
-    f.onkeydown = e => {
-        if (e.key === 'Enter') { e.preventDefault(); f.value = ''; slow = (slow + 30) % 150; tell(); }
+    f.oninput = p.oninput = p.onfocus = busy;
+    onkeydown = e => {
+        if (e.key === 'Enter') { e.preventDefault(); f.value = p.value = ''; f.focus(); slow = (slow + 30) % 150; tell(); }
     };
     onload = () => { f.focus(); tell(); };
     </script>"#;
@@ -315,17 +316,17 @@ unsafe fn firefox(home: &Path, window: usize, display: &str) {
         let (_, rest) = tree.split_once("\"name\": \"NB")?;
         Some(rest.split_once('!')?.0.to_owned())
     };
-    wait_for("Firefox", || title().filter(|t| t == "0:"));
+    wait_for("Firefox", || title().filter(|t| t == "0:|"));
     let d = XOpenDisplay(ptr::null());
     XSetInputFocus(d, window, 2, 0);
     XSync(d, 0);
     thread::sleep(Duration::from_millis(1500));
     let mut failures = Vec::new();
-    let want = "xin chào việt nam, được rồi. tiếng ";
+    let want = "xin chào việt nam, được rồi. tiếng|matjkhaaur";
     for delay in [120, 60, 25] {
         for slow in [0, 30, 60, 90, 120] {
-            for c in "xin chaof vieetj nam, dduowcj roofi. tieengs ".chars() {
-                key(d, c as usize, false);
+            for c in "xin chaof vieetj nam, dduowcj roofi. tieengs\tmatjkhaaur".chars() {
+                key(d, if c == '\t' { 0xff09 } else { c as usize }, false);
                 thread::sleep(Duration::from_millis(delay));
             }
             let end = Instant::now() + Duration::from_secs(15);
