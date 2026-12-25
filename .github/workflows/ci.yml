@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - run: make check
+  test:
+    name: ${{ matrix.image }}${{ matrix.arm && ' (ARM64)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - fedora:latest
+          - archlinux:latest
+          - opensuse/tumbleweed:latest
+          - alpine:latest
+        arm: [false]
+        include:
+          - { image: "debian:13", arm: true }
+          - { image: "alpine:latest", arm: true }
+    runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # Chromium in the containers needs its sandbox.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: >
+          docker run --rm --init --shm-size=1g
+          --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+          -v "$PWD:/src:ro" "${{ matrix.image }}" sh /src/.github/distro.sh

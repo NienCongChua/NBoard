@@ -58,6 +58,9 @@ libc=gnu
 glibc_ok=1
 if ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl; then
     libc=musl
+    # Every Alpine desktop has it, a bare system does not.
+    [ -e /usr/lib/libgcc_s.so.1 ] || [ -e /lib/libgcc_s.so.1 ] ||
+        die "Thiếu thư viện libgcc. Cài bằng: apk add libgcc (hoặc gói tương đương), rồi chạy lại."
 else
     version=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
     if [ -n "$version" ]; then

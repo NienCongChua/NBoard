@@ -45,7 +45,7 @@ opensuse*)
 alpine)
     # Its Chromium does not start in a container, with or without NBoard.
     apk add -q cargo gcc musl-dev gtk+3.0 libx11 libxtst wayland-libs-client libxkbcommon \
-        ibus-gtk3 dbus xvfb xvfb-run xauth xwininfo xclip font-dejavu coreutils sway labwc
+        ibus-gtk3 dbus xvfb xvfb-run xauth xwininfo xclip font-dejavu coreutils tar sway labwc
     ;;
 *)
     echo "Unknown distribution: $ID" >&2

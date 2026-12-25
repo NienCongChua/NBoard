@@ -157,6 +157,64 @@ const DESKTOP: &[&str] = &[
     "nboard-wayland",
 ];
 
+/// One package in `dist`, from the programs in `from`.
+fn single(
+    name: &str,
+    from: &Path,
+    bins: &[&str],
+    expected: &elf::Abi,
+    loader: Option<&[u8]>,
+) -> io::Result<()> {
+    let dist = Path::new("dist");
+    fs::create_dir_all(dist)?;
+    let dir = dist.join(format!(".stage-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let stage = Stage(dir);
+    let out = stage.0.join(name);
+    fs::create_dir(&out)?;
+    collect(from, &out, bins, expected, loader)?;
+    // The Rust of a distribution keeps these elsewhere or not at all.
+    let notices = notices()?;
+    if notices.is_file() {
+        fs::copy(notices, out.join("RUST-LIBRARY-NOTICES.html"))?;
+    }
+    archive(&stage.0, name)?;
+    let file = format!("{name}.tar.gz");
+    fs::rename(stage.0.join(&file), dist.join(&file))
+}
+
+fn notices() -> io::Result<PathBuf> {
+    let sdk = run(Command::new("rustc").args(["--print", "sysroot"]))?;
+    let sys = String::from_utf8_lossy(&sdk);
+    Ok(Path::new(sys.trim()).join("share/doc/rust/COPYRIGHT-library.html"))
+}
+
+/// The static program for text, which needs nothing of the system.
+fn cli(target: &str) -> io::Result<()> {
+    let known = |t: &&(&str, u8, usize, &str, &str, &str)| {
+        target.starts_with(&format!("{}-unknown-linux-musl", t.0))
+    };
+    let &(cpu, class, machine, ..) = TARGETS
+        .iter()
+        .find(known)
+        .ok_or_else(|| io::Error::other(format!("No packages for {target}")))?;
+    let arm = cpu == "armv7";
+    let expected = elf::Abi {
+        class,
+        endian: 1,
+        machine,
+        arm_float: if arm { 0x400 } else { 0 },
+        libc: None,
+    };
+    let name = format!(
+        "nboard-{}-{cpu}-linux-musl{}-cli",
+        env!("CARGO_PKG_VERSION"),
+        if arm { "eabihf" } else { "" }
+    );
+    let from = Path::new("target").join(target).join("release");
+    single(&name, &from, &DESKTOP[..1], &expected, None)
+}
+
 /// The build in `target/release`, made on the system it is for.
 fn native() -> io::Result<()> {
     let cpu = match std::env::consts::ARCH {
@@ -188,18 +246,8 @@ fn native() -> io::Result<()> {
         "nboard-{}-{cpu}-linux-{libc}{abi}",
         env!("CARGO_PKG_VERSION")
     );
-    let dist = Path::new("dist");
-    fs::create_dir_all(dist)?;
-    let dir = dist.join(format!(".stage-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let stage = Stage(dir);
-    let out = stage.0.join(&name);
-    fs::create_dir(&out)?;
     let from = Path::new("target/release");
-    collect(from, &out, DESKTOP, &expected, Some(loader))?;
-    archive(&stage.0, &name)?;
-    let file = format!("{name}.tar.gz");
-    fs::rename(stage.0.join(&file), dist.join(&file))
+    single(&name, from, DESKTOP, &expected, Some(loader))
 }
 
 fn main() -> io::Result<()> {
@@ -207,10 +255,14 @@ fn main() -> io::Result<()> {
     match args.as_slice() {
         [] => {}
         [cmd] if cmd == "--native" => return native(),
+        [cmd, target] if cmd == "--cli" => {
+            let target = target.to_str().unwrap_or_default();
+            return cli(target);
+        }
         [cmd, root] if cmd == "--alpine" => return alpine(Path::new(root)),
         _ => {
             return Err(io::Error::other(
-                "Usage: package [--native | --alpine SYSROOTS]",
+                "Usage: package [--native | --cli TARGET | --alpine SYSROOTS]",
             ))
         }
     }
@@ -221,9 +273,7 @@ fn main() -> io::Result<()> {
     fs::create_dir(&dir)?;
     let stage = Stage(dir);
     let root = &stage.0;
-    let sdk = run(Command::new("rustc").args(["--print", "sysroot"]))?;
-    let sys = String::from_utf8_lossy(&sdk);
-    let notices = Path::new(sys.trim()).join("share/doc/rust/COPYRIGHT-library.html");
+    let notices = notices()?;
     for &(cpu, class, machine, gnu_ld, musl_ld, alpine) in TARGETS {
         for (libc, suffix, build) in [
             ("gnu", "", "portable"),
