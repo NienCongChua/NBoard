@@ -275,8 +275,15 @@ impl Field {
         let halfway =
             self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
         let listen = self.active && self.allowed;
+        let news = change.text.is_some() && change.text != self.seen;
+        // It is slow, but works through the keys that went ahead.
+        let behind = self.outrun
+            && change
+                .text
+                .as_ref()
+                .is_some_and(|(text, at, anchor)| self.editor.echoes(text, *at, *anchor));
         if change.text.is_some() {
-            if self.steady && change.text != self.seen {
+            if self.steady && news && !behind {
                 // Not busy, whatever the text is.
                 let soon = Instant::now() + Duration::from_millis(100);
                 self.waiting = self.waiting.map(|t| t.min(soon));
@@ -308,15 +315,16 @@ impl Field {
             self.surrounding = true;
             if self.waiting.is_some()
                 && !self.refreshing
-                && (halfway
-                    || !change.external
-                    || self.outrun && self.editor.echoes(&text, cursor, anchor))
+                && (halfway || !change.external || behind)
                 && !self.editor.confirmed(&text, cursor, anchor)
             {
                 // Replacement may echo the deletion before the insertion.
                 if self.even() {
                     self.waiting = None;
                     self.outdated = true;
+                } else if news && behind {
+                    let soon = Instant::now() + EXTRA * 3;
+                    self.waiting = self.waiting.map(|t| t.max(soon));
                 }
                 return listen;
             }
@@ -361,6 +369,8 @@ enum Event {
 const TERMINAL: u32 = 13;
 /// So many edits in a row may stay unconfirmed.
 const STRIKES: u8 = 3;
+/// A terminal has drawn a picture after that, if the computer is not slow.
+const FRAME: Duration = Duration::from_millis(25);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
 const HOLD: Duration = Duration::from_millis(600);
@@ -390,6 +400,8 @@ fn plain((text, cursor, anchor): (String, u32, u32)) -> (String, u32, u32) {
 #[derive(Default)]
 struct Pace {
     owed: u32,
+    /// The compositor has passed on the last key.
+    arrived: bool,
     /// Committed texts, which are answered too.
     texts: u32,
     sent: Option<Instant>,
@@ -400,10 +412,13 @@ struct Pace {
     /// A terminal answers once per frame, and foot drops text that crosses
     /// its answer on the way. So wait for more than one frame.
     frames: bool,
+    /// About the longest that such an answer took lately.
+    lag: Duration,
 }
 impl Pace {
     fn send(&mut self) {
         self.owed += 1;
+        self.arrived = false;
         self.sent = Some(Instant::now());
     }
     fn reply(&mut self, now: Instant) {
@@ -412,20 +427,29 @@ impl Pace {
             self.shared = Some(now);
             return;
         }
+        if let Some(sent) = self.sent.filter(|_| self.owed > 0) {
+            let lag = now.saturating_duration_since(sent);
+            self.lag = lag.max(self.lag * 3 / 4).min(FRAME * 10);
+        }
         self.replies |= self.owed > 0;
         self.owed = self.owed.saturating_sub(1);
         self.heard = Some(now);
     }
-    /// Until when text has to wait.
-    fn busy(&mut self, now: Instant) -> Option<Instant> {
+    /// Until when text has to wait, unless there is a reply before.
+    fn until(&self) -> Option<Instant> {
         let sent = self.sent.filter(|_| self.owed > 0)?;
-        let until = match self.heard.filter(|heard| *heard > sent) {
+        Some(match self.heard.filter(|heard| *heard > sent) {
             // One reply for several keys: this was probably the last.
-            Some(heard) => heard + Duration::from_millis(if self.frames { 25 } else { 15 }),
+            Some(heard) if self.frames => heard + self.lag.max(FRAME),
+            Some(heard) => heard + Duration::from_millis(15),
             None if self.shared.is_some_and(|t| t > sent) => sent + Duration::from_millis(60),
             // It says nothing at all, like Chromium.
             None => sent + Duration::from_millis(if self.replies { 600 } else { 20 }),
-        };
+        })
+    }
+    /// The same, but giving up on the replies after that.
+    fn busy(&mut self, now: Instant) -> Option<Instant> {
+        let (sent, until) = (self.sent?, self.until()?);
         if now < until {
             return Some(until);
         }
@@ -589,7 +613,15 @@ impl Client {
         self.start(0, text, CString::new(step.show).ok());
     }
     unsafe fn try_launch(&mut self) {
-        if self.field.surrounding || self.field.pace.busy(Instant::now()).is_none() {
+        let now = Instant::now();
+        let over = self.field.pace.until().is_some_and(|t| now >= t);
+        if !self.field.surrounding && over && !self.field.pace.arrived {
+            if self.pulse.is_null() {
+                self.ping();
+            }
+            return;
+        }
+        if self.field.surrounding || self.field.pace.busy(now).is_none() {
             self.launch();
         }
     }
@@ -682,11 +714,19 @@ impl Client {
     /// until now, the application could not answer.
     fn answered(&mut self, sent: Instant) {
         let now = Instant::now();
+        let pace = &mut self.field.pace;
+        if !pace.arrived && pace.sent.is_some_and(|t| t <= sent) {
+            // The last key has only reached the application now.
+            pace.arrived = true;
+            pace.sent = pace.sent.map(|t| if now - t < BUSY { t } else { now });
+        }
         if now - sent < BUSY {
             self.awake = Some(sent);
-        } else if let Some(until) = self.field.waiting.filter(|_| self.extras < EXTRAS) {
+        } else if self.extras < EXTRAS {
             self.extras += 1;
-            self.field.waiting = Some(until.max(now + EXTRA));
+            if let Some(until) = &mut self.field.waiting {
+                *until = (*until).max(now + EXTRA);
+            }
         }
     }
     /// Only committed text has to wait for the keys before it. A key that is
@@ -805,7 +845,8 @@ impl Client {
         }
         if self.flight.as_ref().is_some_and(|f| f.held) {
             let now = Instant::now();
-            return Some(self.field.pace.busy(now).unwrap_or(now));
+            let until = self.field.pace.until().unwrap_or(now);
+            return (now < until || self.pulse.is_null()).then_some(until);
         }
         let reading = self.flight.as_ref().is_some_and(|f| !f.sync.is_null());
         let waiting = self.field.waiting.filter(|_| !reading)?;
