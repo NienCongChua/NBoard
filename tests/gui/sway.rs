@@ -80,6 +80,7 @@ pub unsafe fn run(home: &Path) {
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
     gtk_test(window, "Sway");
+    stubborn(window, "Sway");
     assert!(im.0.try_wait().unwrap().is_none());
 }
 
@@ -212,4 +213,150 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     println!(
         "PASS GTK 3 on {compositor} with bursts, click after emoji, password and focus changes"
     );
+}
+
+/// The text of a program that inserts text but does not delete any.
+struct Stubborn {
+    text: String,
+    preedit: String,
+}
+unsafe extern "C" fn stubborn_commit(_: P, text: *const std::ffi::c_char, s: *mut Stubborn) {
+    (*s).text.push_str(CStr::from_ptr(text).to_str().unwrap());
+}
+unsafe extern "C" fn stubborn_preedit(ctx: P, s: *mut Stubborn) {
+    #[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+    extern "C" {
+        fn g_free(p: P);
+    }
+    extern "C" {
+        fn gtk_im_context_get_preedit_string(ctx: P, text: *mut P, attrs: *mut P, at: *mut i32);
+    }
+    let (mut text, mut at) = (ptr::null_mut(), 0);
+    gtk_im_context_get_preedit_string(ctx, &mut text, ptr::null_mut(), &mut at);
+    (*s).preedit = CStr::from_ptr(text.cast()).to_str().unwrap().to_owned();
+    g_free(text);
+}
+unsafe extern "C" fn stubborn_surrounding(ctx: P, s: *mut Stubborn) -> i32 {
+    extern "C" {
+        fn gtk_im_context_set_surrounding(ctx: P, text: P, len: i32, cursor: i32);
+    }
+    let text = &mut (*s).text;
+    let n = text.len() as i32;
+    gtk_im_context_set_surrounding(ctx, text.as_mut_ptr().cast(), n, n);
+    1
+}
+unsafe extern "C" fn stubborn_delete(_: P, _: i32, _: i32, _: *mut Stubborn) -> i32 {
+    1
+}
+unsafe extern "C" fn stubborn_key(_: P, event: P, data: *mut (P, *mut Stubborn)) -> i32 {
+    extern "C" {
+        fn gtk_im_context_filter_keypress(ctx: P, event: P) -> i32;
+        fn gdk_event_get_keyval(event: P, keyval: *mut u32) -> i32;
+        fn gdk_keyval_to_unicode(keyval: u32) -> u32;
+    }
+    let (ctx, s) = *data;
+    if gtk_im_context_filter_keypress(ctx, event) == 0 {
+        let mut sym = 0;
+        gdk_event_get_keyval(event, &mut sym);
+        match (sym, char::from_u32(gdk_keyval_to_unicode(sym))) {
+            (0xff08, _) => drop((*s).text.pop()),
+            (_, Some(c)) if c >= ' ' => (*s).text.push(c),
+            _ => {}
+        }
+    }
+    1
+}
+
+/// Editing cannot work in such a program. After a few words NBoard has to
+/// notice and to compose the rest instead.
+pub(super) unsafe fn stubborn(window: usize, compositor: &str) {
+    #[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+    extern "C" {
+        fn g_signal_connect_data(
+            object: P,
+            name: *const std::ffi::c_char,
+            call: P,
+            data: P,
+            destroy: P,
+            flags: i32,
+        ) -> usize;
+    }
+    extern "C" {
+        fn gtk_im_multicontext_new() -> P;
+        fn gtk_im_context_set_client_window(ctx: P, window: P);
+        fn gtk_im_context_focus_in(ctx: P);
+        fn gtk_widget_get_window(widget: P) -> P;
+        fn gtk_widget_realize(widget: P);
+    }
+    let win = gtk_window_new(0);
+    let mut state = Box::new(Stubborn {
+        text: String::new(),
+        preedit: String::new(),
+    });
+    let s: *mut Stubborn = &mut *state;
+    let ctx = gtk_im_multicontext_new();
+    let mut both = Box::new((ctx, s));
+    let signals: [(&[u8], P); 4] = [
+        (b"commit\0", stubborn_commit as P),
+        (b"preedit-changed\0", stubborn_preedit as P),
+        (b"retrieve-surrounding\0", stubborn_surrounding as P),
+        (b"delete-surrounding\0", stubborn_delete as P),
+    ];
+    for (name, call) in signals {
+        g_signal_connect_data(
+            ctx,
+            name.as_ptr().cast(),
+            call,
+            s.cast(),
+            ptr::null_mut(),
+            0,
+        );
+    }
+    let data: *mut (P, *mut Stubborn) = &mut *both;
+    let name = b"key-press-event\0".as_ptr().cast();
+    let call = stubborn_key as P;
+    g_signal_connect_data(win, name, call, data.cast(), ptr::null_mut(), 0);
+    // Sway only tells a context about the focus that existed before.
+    gtk_widget_realize(win);
+    gtk_im_context_set_client_window(ctx, gtk_widget_get_window(win));
+    gtk_widget_show_all(win);
+    gtk_window_present(win);
+    for _ in 0..5 {
+        pump();
+    }
+    gtk_im_context_focus_in(ctx);
+    let d = XOpenDisplay(ptr::null());
+    let window = if window == 0 {
+        gdk_x11_window_get_xid(gtk_widget_get_window(win))
+    } else {
+        window
+    };
+    XSetInputFocus(d, window, 2, 0);
+    for _ in 0..5 {
+        pump();
+    }
+    let want = "tiếng Việt đầu tiên ";
+    for c in "tieengs Vieetj ddaauf tieen tieengs Vieetj ddaauf tieen ".chars() {
+        key(d, c as usize, false);
+        let until = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < until {
+            pump();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        pump();
+        let shown = format!("{}{}", state.text, state.preedit);
+        if shown.ends_with(want) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{compositor}: a program without deletion shows {shown:?}"
+        );
+    }
+    gtk_widget_destroy(win);
+    pump();
+    XCloseDisplay(d);
+    println!("PASS {compositor} composes words where deletions are ignored");
 }

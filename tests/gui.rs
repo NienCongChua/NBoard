@@ -473,6 +473,9 @@ fn main() {
         assert!(env::var_os("XAUTHORITY").is_some());
         unsafe {
             test_field();
+            if !latency::wanted() && env::var("GTK_IM_MODULE").unwrap() == "nboard" {
+                sway::stubborn(0, "GTK 3 on X11");
+            }
         }
         return;
     }

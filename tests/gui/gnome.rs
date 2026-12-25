@@ -67,6 +67,7 @@ pub unsafe fn run(home: &Path) {
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
     gtk_test(window, "GNOME");
+    super::sway::stubborn(window, "GNOME");
     assert!(im.0.try_wait().unwrap().is_none());
     assert!(shell.0.try_wait().unwrap().is_none());
 }

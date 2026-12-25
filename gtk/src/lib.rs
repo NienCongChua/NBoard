@@ -154,6 +154,10 @@ struct State {
     inline: Cell<i32>,
     terminal: accessible::Terminal,
     preedit: preedit::Preedit,
+    // The text before the caret if the program ignores the last deletion,
+    // and how many deletions in a row it ignored or refused.
+    ignored: RefCell<Option<String>>,
+    strikes: Cell<u8>,
     office: office::Queue,
     // When this context last swallowed a key, see accessible::settling.
     swallowed: Cell<Option<std::time::Instant>>,
@@ -179,6 +183,8 @@ impl Default for State {
             missed: Cell::new(None),
             breaking: Cell::new(false),
             deferred: RefCell::default(),
+            ignored: RefCell::default(),
+            strikes: Cell::new(0),
             web_edit: Cell::new(None),
             webkit: webkit::Commands::default(),
             select_all_until: Cell::new(None),
@@ -585,6 +591,9 @@ unsafe fn process(
         s.moz_local.set(None);
     }
     let edits = undo || matches!(k, Key::Char(_) | Key::Break);
+    if downgrade(ctx, s, k) {
+        return s.preedit.filter(ctx, s, sym, flags);
+    }
     let known = !continuing && !local && edits && sync(ctx, s);
     let field = if !known && s.widget.get().is_null() && edits {
         accessible::focused(s)
@@ -700,6 +709,46 @@ unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
     }
 }
 
+// Delete `n` characters before the caret and remember how to tell later that
+// nothing was deleted.
+unsafe fn delete(ctx: Ptr, s: &State, n: i32, text: &str) -> bool {
+    let mut before = None;
+    surrounding(ctx, |left, _, selected| {
+        before = (!selected).then(|| left.to_owned());
+    });
+    let done = gtk_im_context_delete_surrounding(ctx, -n, n) != 0;
+    if done {
+        *s.ignored.borrow_mut() = before.map(|left| left + text);
+    } else {
+        s.strikes.set(s.strikes.get().saturating_add(1));
+    }
+    done
+}
+
+// A program can report its text and still not delete any of it. After two
+// such edits compose the words instead, from the next one on.
+unsafe fn downgrade(ctx: Ptr, s: &State, key: Key) -> bool {
+    const STRIKES: u8 = 2;
+    let ignored = s.ignored.take();
+    if ignored.is_none() && s.strikes.get() < STRIKES || accessible::code_profile() {
+        return false;
+    }
+    let mut between = false;
+    surrounding(ctx, |left, _, _| {
+        between = !left.ends_with(char::is_alphanumeric);
+        if let Some(text) = ignored {
+            let strikes = s.strikes.get().saturating_add(1);
+            s.strikes.set(if left == text { strikes } else { 0 });
+        }
+    });
+    if s.strikes.get() < STRIKES || !between || !matches!(key, Key::Char(_)) {
+        return false;
+    }
+    s.input.borrow_mut().clear();
+    s.preedit.enable();
+    true
+}
+
 // Returns whether the key was consumed.
 unsafe fn apply(
     ctx: Ptr,
@@ -729,7 +778,7 @@ unsafe fn apply(
             }
             done
         } else {
-            known && gtk_im_context_delete_surrounding(ctx, -n, n) != 0
+            known && delete(ctx, s, n, &edit.text)
         };
         if !deleted {
             s.input.borrow_mut().clear();

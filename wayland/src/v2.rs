@@ -3,6 +3,7 @@
 //! seat's virtual keyboard, never to another display or through uinput.
 use super::*;
 use crate::browser::{Browser, Reply};
+use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
@@ -142,6 +143,12 @@ struct Field {
     aside: Aside,
     /// Convert what was typed while off from memory at this time.
     blind: Option<Instant>,
+    /// The text as it is if the application inserts and does not delete.
+    ignored: Option<(String, u32, u32)>,
+    /// How many edits in a row were never confirmed, and how the words are
+    /// written after too many of them: as preedit text.
+    strikes: u8,
+    composer: Option<Composer>,
     /// Konsole handles text before the keys that came first. So all letters
     /// and Backspace go there as text.
     direct: bool,
@@ -158,6 +165,12 @@ impl Field {
             s.replace_range(start..at as usize, "");
             (at == anchor).then_some((s, start as u32, start as u32))
         });
+        self.ignored = self.seen.clone().and_then(|(mut s, at, anchor)| {
+            s.get(..at as usize)?;
+            s.insert_str(at as usize, text);
+            let end = at + text.len() as u32;
+            (at == anchor).then_some((s, end, end))
+        });
         let left = self
             .seen
             .as_ref()
@@ -167,6 +180,29 @@ impl Field {
         self.asked = 0;
         self.ask = Some(Instant::now() + Duration::from_millis(12));
         self.waiting = Some(Instant::now() + Duration::from_millis(300));
+    }
+    /// No report confirmed the last key in time.
+    fn missed(&mut self) {
+        if self.length != usize::MAX {
+            let ignored = self.ignored.is_some() && self.seen == self.ignored;
+            self.strikes = if ignored { STRIKES } else { self.strikes + 1 };
+        }
+        self.editor.reset();
+        self.steady = false;
+    }
+    /// Edits go wrong here. Compose from the next word on.
+    fn downgrade(&mut self, key: Key) {
+        let left = self.seen.as_ref();
+        let left = left.and_then(|(s, at, _)| s.get(..*at as usize));
+        let inside = left.map_or(true, |s| s.ends_with(char::is_alphanumeric));
+        if self.strikes >= STRIKES
+            && self.composer.is_none()
+            && self.surrounding
+            && !inside
+            && matches!(key, Key::Char(_))
+        {
+            self.composer = Some(Composer::default());
+        }
     }
     /// Applications count the bytes to delete in the text they reported.
     fn bytes(&self, action: &Action) -> usize {
@@ -216,6 +252,9 @@ impl Field {
             self.typed = None;
             self.patience = Patience::default();
             self.probed = false;
+            self.ignored = None;
+            self.strikes = 0;
+            self.composer = None;
             self.stale = false;
             self.steady = false;
             self.direct = false;
@@ -283,6 +322,9 @@ impl Field {
                 }
             }
             self.steady |= self.waiting.is_some() && !self.refreshing;
+            if self.waiting.is_some() && self.length != usize::MAX {
+                self.strikes = 0;
+            }
             if self.asked > 0 {
                 // It does answer, even if it was too busy at first.
                 self.skip_refresh = false;
@@ -308,6 +350,8 @@ enum Event {
 }
 
 const TERMINAL: u32 = 13;
+/// So many edits in a row may stay unconfirmed.
+const STRIKES: u8 = 3;
 const HOLD: Duration = Duration::from_millis(600);
 const AGAIN: Duration = Duration::from_millis(40);
 /// When to ask for the text after a key, if another one waits for it.
@@ -385,6 +429,8 @@ impl Pace {
 struct Flight {
     bytes: u32,
     text: CString,
+    /// The word being composed, once the field is written that way.
+    preedit: Option<CString>,
     before: Option<(String, u32, u32)>,
     /// Not sent before the application has handled earlier keys.
     held: bool,
@@ -488,10 +534,14 @@ impl Client {
         }
     }
     unsafe fn edit(&mut self, bytes: u32, text: CString) {
+        self.start(bytes, text, None);
+    }
+    unsafe fn start(&mut self, bytes: u32, text: CString, preedit: Option<CString>) {
         self.land();
         self.flight = Some(Flight {
             bytes,
             text,
+            preedit,
             before: self.field.seen.clone(),
             held: true,
             sync: null_mut(),
@@ -500,6 +550,13 @@ impl Client {
             key: None,
         });
         self.try_launch();
+    }
+    /// Show the word being composed, and write what is finished.
+    unsafe fn compose(&mut self, step: Step) {
+        let text = CString::new(step.commit).unwrap_or_default();
+        self.field.waiting = None;
+        self.field.ask = None;
+        self.start(0, text, CString::new(step.show).ok());
     }
     unsafe fn try_launch(&mut self) {
         if self.field.surrounding || self.field.pace.busy(Instant::now()).is_none() {
@@ -514,6 +571,10 @@ impl Client {
         }
         if !f.text.as_bytes().is_empty() {
             wl_proxy_marshal(self.method, 0, f.text.as_ptr());
+        }
+        if let Some(word) = &f.preedit {
+            let end = word.as_bytes().len() as i32;
+            wl_proxy_marshal(self.method, 1, word.as_ptr(), end, end);
         }
         wl_proxy_marshal(self.method, 3, self.field.serial);
         f.held = false;
@@ -793,8 +854,7 @@ impl Client {
                     self.field.skip_refresh = true;
                     self.field.refreshing = false;
                 } else if self.field.surrounding {
-                    self.field.editor.reset();
-                    self.field.steady = false;
+                    self.field.missed();
                 }
                 self.field.waiting = None;
             }
@@ -842,6 +902,16 @@ impl Client {
             if sym == 32 && flags == 4 {
                 self.field.disabled = !self.field.disabled;
                 self.eaten.insert(code);
+                if let Some(composer) = self.field.composer.as_mut().filter(|c| !c.idle()) {
+                    let step = Step {
+                        commit: composer.take(),
+                        show: String::new(),
+                        consumed: true,
+                    };
+                    self.field.editor.reset();
+                    self.compose(step);
+                    return;
+                }
                 let field = &mut self.field;
                 field.editor.reset();
                 field.blind = None;
@@ -874,6 +944,23 @@ impl Client {
                 let key = Key::from_sym(sym, flags);
                 if self.field.editor.vim_command(key) {
                     self.forward(time, code, down);
+                    return;
+                }
+                self.field.downgrade(key);
+                if let Some(composer) = &mut self.field.composer {
+                    let idle = composer.idle();
+                    let step = composer.key(key);
+                    if step.consumed {
+                        self.eaten.insert(code);
+                    } else if idle {
+                        self.forward(time, code, down);
+                        return;
+                    }
+                    let key = (!step.consumed).then_some((time, code));
+                    self.compose(step);
+                    if let Some(f) = &mut self.flight {
+                        f.key = key;
+                    }
                     return;
                 }
                 // Chromium reports its text on some starts and keeps quiet on

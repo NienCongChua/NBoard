@@ -57,6 +57,9 @@ const REFRESH: Duration = Duration::from_millis(15);
 /// How long the reports after Ctrl+A may belong to it.
 const SELECT: Duration = Duration::from_millis(150);
 
+/// So many edits in a row may go wrong before the words are composed.
+const STRIKES: u8 = 2;
+
 struct Press {
     msg: P,
     sym: u32,
@@ -101,6 +104,10 @@ struct Field {
     fresh: bool,
     refreshing: bool,
     silent: u32,
+    /// The text as it is if the application inserts and does not delete, and
+    /// how many edits in a row went that way.
+    ignored: Option<(String, u32)>,
+    strikes: u8,
     /// Whether it reports plain keys, and edits, before it is asked.
     tells: [bool; 2],
     /// The last key was an edit.
@@ -324,6 +331,19 @@ impl Field {
         if std::mem::take(&mut self.refreshing) {
             self.silent = 0;
         }
+        if self.edit && self.ignored.is_some() {
+            if self
+                .ignored
+                .as_ref()
+                .is_some_and(|(t, at)| *t == text && *at == cursor)
+            {
+                self.strikes += 1;
+                self.ignored = None;
+            } else if known {
+                self.strikes = 0;
+                self.ignored = None;
+            }
+        }
         let at_end = cursor as usize == text.len();
         let report = Some((text.clone(), cursor, anchor));
         let new = self.text != report;
@@ -389,6 +409,11 @@ impl Field {
         // Mutter sends a key on only after the answer to it, so text can
         // overtake the key before.
         let overtakes = !self.edit && !text.is_empty();
+        self.ignored = self.text.clone().and_then(|(mut old, at, end)| {
+            old.get(..at as usize)?;
+            old.insert_str(at as usize, text);
+            (count > 0 && at == end).then_some((old, at + text.len() as u32))
+        });
         if !self.pending || count == 0 && !overtakes {
             self.delete(count);
             self.commit(text);
@@ -417,6 +442,23 @@ impl Field {
         }
         self.ask();
         false
+    }
+    /// Edits go wrong here: compose from the next word on, and no longer
+    /// listen to the reports.
+    fn downgrade(&mut self, key: Key) {
+        let inside = |left: &str| left.ends_with(char::is_alphanumeric);
+        let seen = self.text.as_ref();
+        let seen = seen.and_then(|(text, at, _)| text.get(..*at as usize));
+        if self.strikes >= STRIKES
+            && self.surrounding
+            && matches!(key, Key::Char(_))
+            && !inside(self.editor.left())
+            && !seen.map_or(true, inside)
+        {
+            self.mute = true;
+            self.surrounding = false;
+            self.forget();
+        }
     }
     /// Returns whether the key was consumed, or `None` if it has to wait.
     unsafe fn press(&mut self, sym: u32, state: u32, off: &mut bool) -> Option<bool> {
@@ -455,6 +497,7 @@ impl Field {
             self.editor.press_plain();
             return Some(false);
         }
+        self.downgrade(key);
         if !self.surrounding {
             if self.composer.vim_command(key) {
                 return Some(false);
@@ -562,6 +605,8 @@ impl Field {
         self.shy = false;
         self.answers = false;
         self.tells = [false; 2];
+        self.ignored = None;
+        self.strikes = 0;
         self.last = None;
         self.fresh = false;
         self.refreshing = false;
@@ -803,6 +848,8 @@ unsafe fn call(
                 fresh: false,
                 refreshing: false,
                 silent: 0,
+                ignored: None,
+                strikes: 0,
                 tells: [false; 2],
                 edit: false,
                 even: false,

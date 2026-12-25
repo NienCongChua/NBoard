@@ -146,6 +146,7 @@ pub(super) unsafe fn kwin(home: &Path) {
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
     sway::gtk_test(window, "KWin");
+    sway::stubborn(window, "KWin");
     assert!(kwin.0.try_wait().unwrap().is_none());
 }
 
