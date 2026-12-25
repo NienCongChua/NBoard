@@ -230,9 +230,15 @@ impl Layout {
             .find(exists)
             .or_else(|| files.clone().find(new))
         else {
-            // The compositor writes its first configuration itself, or the
-            // user does. Start from there.
-            if let Some(file) = c.files.last() {
+            // With any file there, these would not write their own, and the
+            // user would find no terminal and no shortcuts.
+            if ["Hyprland", "niri"].contains(&c.name) {
+                eprintln!(
+                    "{0}: no configuration yet. Log in to {0} once, it then writes one. \
+                     After that run: nboard default",
+                    c.name
+                );
+            } else if let Some(file) = c.files.last() {
                 self.advise(c, file, "no configuration yet");
             }
             return Ok(false);

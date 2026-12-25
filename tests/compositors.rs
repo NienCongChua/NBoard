@@ -204,3 +204,20 @@ fn niri_with_a_configuration() {
 fn labwc_without_one() {
     compositor("labwc", "labwc", "labwc/autostart", None);
 }
+/// They write a first configuration with all the shortcuts, unless a file is
+/// there. One with nothing but NBoard would leave the user without any.
+#[test]
+fn no_first_configuration_for_those_that_write_their_own() {
+    for (name, program, folder) in [("niri", "niri", "niri"), ("Hyprland", "Hyprland", "hypr")] {
+        if !installed(program) {
+            println!("SKIP {name} is not installed");
+            continue;
+        }
+        let home = Home::new(&format!("{program}-first"));
+        home.nboard("install", &[]);
+        let said = home.nboard("default", &[]);
+        assert!(said.contains(&format!("Log in to {name} once")), "{said}");
+        assert!(!home.0.join(".config").join(folder).exists());
+        println!("PASS {name} writes its own first configuration");
+    }
+}

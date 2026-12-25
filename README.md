@@ -394,7 +394,7 @@ NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. 
 | river | `~/.config/river/init` |
 | COSMIC | `~/.config/autostart` |
 
-Hyprland, niri và river chỉ được cấu hình khi tài khoản đã có tệp của chúng. Nếu tệp là liên kết tượng trưng, như khi quản lý dotfile bằng kho riêng, hoặc đường dẫn có dấu cách, NBoard không sửa mà in ra dòng cần thêm. Với trình quản lý cửa sổ khác có giao thức `zwp_input_method_manager_v2`, cho nó chạy lệnh sau lúc khởi động:
+Hyprland, niri và river chỉ được cấu hình khi tài khoản đã có tệp của chúng. Hyprland và niri tự viết tệp này ở lần đăng nhập đầu tiên, nên hãy đăng nhập một lần rồi chạy `nboard default`. Nếu tệp là liên kết tượng trưng, như khi quản lý dotfile bằng kho riêng, hoặc đường dẫn có dấu cách, NBoard không sửa mà in ra dòng cần thêm. Với trình quản lý cửa sổ khác có giao thức `zwp_input_method_manager_v2`, cho nó chạy lệnh sau lúc khởi động:
 
 ~~~
 ~/.local/share/nboard-rust/nboard-wayland
