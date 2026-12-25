@@ -23,7 +23,7 @@ const QT_TEXT: &str = "[Unit]\n\
     WantedBy=gnome-session-pre.target\n";
 const MANAGED: &str = "# X-NBoard-Managed=true\n";
 
-fn found(program: &str) -> bool {
+pub(super) fn found(program: &str) -> bool {
     env::var_os("PATH")
         .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
@@ -36,7 +36,7 @@ fn quiet(program: &str, args: &[&str]) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
-fn running(desktop: &str) -> bool {
+pub(super) fn running(desktop: &str) -> bool {
     env::var("XDG_CURRENT_DESKTOP").is_ok_and(|names| {
         names
             .split(':')
@@ -73,7 +73,7 @@ impl Layout {
     fn kwin_before(&self) -> PathBuf {
         self.base.join("kwin-before")
     }
-    fn own(path: &Path) -> bool {
+    pub(super) fn own(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| text.contains("X-NBoard-Managed=true\n"))
     }
 
@@ -256,10 +256,12 @@ impl Layout {
         if self.set_kwin()? {
             println!("KDE Plasma (Wayland): NBoard is the virtual keyboard.");
         }
+        self.set_compositors();
         Ok(())
     }
     pub(super) fn unset_desktops(&self) -> io::Result<()> {
         self.unset_gnome()?;
+        self.unset_compositors()?;
         self.unset_kwin()
     }
     pub(super) fn desktops(&self) -> Vec<&'static str> {
@@ -272,6 +274,7 @@ impl Layout {
                 all.push("KDE Plasma");
             }
         }
+        all.extend(self.compositors());
         all
     }
 }

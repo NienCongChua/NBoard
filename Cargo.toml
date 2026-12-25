@@ -29,6 +29,10 @@ harness = false
 required-features = ["gui-tests"]
 
 [[test]]
+name = "compositors"
+required-features = ["gui-tests"]
+
+[[test]]
 name = "webkit"
 path = "tests/gui/webkit.rs"
 harness = false

@@ -23,7 +23,7 @@ fn bad(what: impl Into<String>, advice: impl Into<String>) -> Finding {
 }
 
 /// The names of the programs this user can see running.
-fn processes() -> Vec<String> {
+pub(super) fn processes() -> Vec<String> {
     let all = fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter_map(|p| fs::read_to_string(p.path().join("comm")).ok())
         .map(|name| name.trim().to_owned())
@@ -94,6 +94,25 @@ pub fn examine() -> Vec<Finding> {
     } else if wayland {
         all.push(if runs("nboard-wayland") {
             good("NBoard đang nhận phím qua Wayland")
+        } else if let Some(c) = compositors::current() {
+            if l.desktops().contains(&c.name) {
+                bad(
+                    format!(
+                        "{} đã được đặt để chạy NBoard nhưng NBoard chưa chạy",
+                        c.name
+                    ),
+                    format!(
+                        "Tắt bộ gõ khác nếu có. {again}{}",
+                        if c.name == "labwc" {
+                            ". Cần labwc 0.7.2 trở lên"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+            } else {
+                bad(format!("{} chưa chạy NBoard", c.name), choose)
+            }
         } else {
             bad(
                 "Màn hình Wayland này chưa chạy NBoard",
