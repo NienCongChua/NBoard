@@ -578,6 +578,19 @@ fn main() {
             .unwrap()
             .success());
         println!("PASS GTK 3 through the IBus portal");
+        // GTK takes its IBus module where the one it was told to use is
+        // missing, and then finds the service meant for Qt.
+        assert!(spawn("xvfb-run".as_ref())
+            .args(["-a", "dbus-run-session", "--", "timeout", "60"])
+            .arg(&bin)
+            .arg("qt")
+            .arg(env::current_exe().unwrap())
+            .arg("--child")
+            .env("GTK_IM_MODULE", "ibus")
+            .status()
+            .unwrap()
+            .success());
+        println!("PASS GTK 3 through the service for Qt");
         cli("uninstall");
         assert!(!service.exists());
         assert!(!home.join("config/autostart/nboard-portal.desktop").exists());

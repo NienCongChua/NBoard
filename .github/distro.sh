@@ -1,0 +1,108 @@
+#!/bin/sh
+# Build and test NBoard inside a fresh container of a distribution, as root:
+#
+#   docker run --rm --init --shm-size=1g --security-opt seccomp=unconfined \
+#       -v "$PWD:/src:ro" debian:13 sh /src/.github/distro.sh
+#
+# Chromium needs its sandbox, which the default seccomp profile forbids.
+#
+# "package DIR" builds the release package of this machine into DIR instead.
+set -eu
+. /etc/os-release
+export DEBIAN_FRONTEND=noninteractive
+# Xlib drops accented text in the C locale.
+export LANG=C.UTF-8
+rust=
+case "$ID" in
+debian | ubuntu)
+    apt-get update -qq
+    apt-get install -qqy --no-install-recommends ca-certificates curl gcc libc6-dev \
+        libgtk-3-0 libx11-6 libxtst6 libwayland-client0 libxkbcommon0 ibus-gtk3 dbus \
+        xvfb xauth x11-utils xclip fontconfig fonts-dejavu-core sway >/dev/null
+    # Ubuntu has Chromium only as a snap.
+    [ "$ID" = ubuntu ] || apt-get install -qqy --no-install-recommends chromium >/dev/null
+    # The Rust of these is older than 1.74.
+    case "$VERSION_ID" in
+    12 | 22.04) rust=1.74.0 ;;
+    *) apt-get install -qqy cargo >/dev/null ;;
+    esac
+    ;;
+fedora)
+    dnf install -qy --setopt=install_weak_deps=False cargo gcc gtk3 libX11 libXtst libwayland-client libxkbcommon ibus-gtk3 gtk3-immodule-xim \
+        dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth xwininfo xclip dejavu-sans-fonts \
+        util-linux procps-ng sway labwc chromium >/dev/null
+    ;;
+arch)
+    pacman -Syu --noconfirm --needed rust gcc gtk3 libxtst wayland libxkbcommon ibus dbus \
+        xorg-server-xvfb xorg-xauth xorg-xwininfo xclip ttf-dejavu \
+        sway labwc niri chromium >/dev/null
+    ;;
+opensuse*)
+    zypper -nq install cargo gcc libgtk-3-0 libX11-6 libXtst6 libwayland-client0 \
+        libxkbcommon0 ibus-gtk3 gtk3-immodule-xim dbus-1-daemon xorg-x11-server-Xvfb xvfb-run xauth xwininfo \
+        xclip dejavu-fonts util-linux gawk sway labwc chromium >/dev/null
+    ;;
+alpine)
+    # Its Chromium does not start in a container, with or without NBoard.
+    apk add -q cargo gcc musl-dev gtk+3.0 libx11 libxtst wayland-libs-client libxkbcommon \
+        ibus-gtk3 dbus xvfb xvfb-run xauth xwininfo xclip font-dejavu coreutils sway labwc
+    ;;
+*)
+    echo "Unknown distribution: $ID" >&2
+    exit 1
+    ;;
+esac
+# A container may not start programs with file capabilities. A copy has none.
+for program in sway labwc niri; do
+    file=$(command -v $program) || continue
+    cp "$(readlink -f "$file")" /tmp/plain && mv /tmp/plain "$(readlink -f "$file")"
+done
+# The checkout may belong to another user, and builds do not touch it.
+work=$(mktemp -d)
+tar -C /src --exclude=./target --exclude=./dist --exclude=./.git -cf - . | tar -C "$work" -xf -
+id tester >/dev/null 2>&1 || useradd -m tester 2>/dev/null || adduser -D tester
+chown -R tester "$work"
+cat >"$work/.ci.sh" <<'RUN'
+set -eu
+cd "$(dirname "$0")"
+if [ -n "$1" ]; then
+    curl -fsSL https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init -o rustup-init
+    chmod +x rustup-init
+    ./rustup-init -qy --profile minimal --default-toolchain "$1"
+    . "$HOME/.cargo/env"
+fi
+rustc --version
+if [ "$2" = package ]; then
+    cargo build --offline --locked --workspace --release
+    cd target/release
+    newest=$(objdump -T nboard nboard-qt nboard-xim nboard-wayland libnboard_gtk.so |
+        sed -n 's/.*GLIBC_\([0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -n 1)
+    cd ../..
+    # install.sh offers the packages from this version on.
+    case "$newest" in
+    "" | 2.? | 2.[12]? | 2.3[0-4]) echo "Needs glibc ${newest:-none}" ;;
+    *) echo "Needs glibc $newest, newer than 2.34" >&2 && exit 1 ;;
+    esac
+    exec cargo run --offline --locked --example package -- --native
+fi
+cargo test --offline --locked --workspace
+cargo build --offline --locked --workspace
+suites=NBOARD_TEST_NOTHING=1
+# The IBus client of Ubuntu 22.04 never reports the text of a field, so words
+# are composed and the field looks different from what this test expects.
+grep -q '"22.04"' /etc/os-release || suites="$suites NBOARD_TEST_PORTAL=1"
+if command -v chromium >/dev/null; then
+    suites="$suites NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_SWAY=1"
+fi
+for only in $suites; do
+    echo "== gui $only"
+    env "$only" cargo test --offline --locked --features gui-tests --test gui
+done
+echo "== compositors"
+cargo test --offline --locked --features gui-tests --test compositors
+RUN
+su tester -s /bin/sh -c "sh '$work/.ci.sh' '$rust' '${1:-}'"
+if [ "${1:-}" = package ]; then
+    cp "$work"/dist/nboard-*.tar.gz "$2/"
+fi
+echo "NBoard: $PRETTY_NAME passed"

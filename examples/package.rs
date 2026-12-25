@@ -1,4 +1,5 @@
-//! Build Alpine desktop targets or package the prebuilt release matrix offline.
+//! Build Alpine desktop targets, or package the prebuilt release matrix or only
+//! the build of this machine offline.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fs, io};
@@ -126,12 +127,92 @@ fn alpine(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The programs of a desktop package, checked against what it is named after.
+fn collect(
+    from: &Path,
+    out: &Path,
+    bins: &[&str],
+    expected: &elf::Abi,
+    loader: Option<&[u8]>,
+) -> io::Result<()> {
+    for bin in bins {
+        let file = from.join(bin);
+        let bytes = fs::read(&file)?;
+        let wanted = if bin.ends_with(".so") { None } else { loader };
+        if !elf::inspect(&bytes).is_some_and(|e| e.abi == *expected && e.loader == wanted) {
+            return Err(io::Error::other(format!(
+                "Wrong ELF architecture, loader or libc: {file:?}"
+            )));
+        }
+        fs::copy(&file, out.join(bin))?;
+    }
+    Ok(())
+}
+
+const DESKTOP: &[&str] = &[
+    "nboard",
+    "libnboard_gtk.so",
+    "nboard-qt",
+    "nboard-xim",
+    "nboard-wayland",
+];
+
+/// The build in `target/release`, made on the system it is for.
+fn native() -> io::Result<()> {
+    let cpu = match std::env::consts::ARCH {
+        "x86" => "i686",
+        "arm" => "armv7",
+        other => other,
+    };
+    let &(cpu, class, machine, gnu_ld, musl_ld, alpine) = TARGETS
+        .iter()
+        .find(|t| t.0 == cpu)
+        .ok_or_else(|| io::Error::other(format!("No packages for {cpu}")))?;
+    let musl = cfg!(target_env = "musl");
+    let musl_lib = format!("libc.musl-{alpine}.so.1");
+    let interpreter = format!("/lib/ld-musl-{musl_ld}.so.1");
+    let (libc, needed, loader) = if musl {
+        ("musl", musl_lib.as_bytes(), interpreter.as_bytes())
+    } else {
+        ("gnu", b"libc.so.6".as_slice(), gnu_ld.as_bytes())
+    };
+    let expected = elf::Abi {
+        class,
+        endian: 1,
+        machine,
+        arm_float: if cpu == "armv7" { 0x400 } else { 0 },
+        libc: Some(needed),
+    };
+    let abi = if cpu == "armv7" { "eabihf" } else { "" };
+    let name = format!(
+        "nboard-{}-{cpu}-linux-{libc}{abi}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let dist = Path::new("dist");
+    fs::create_dir_all(dist)?;
+    let dir = dist.join(format!(".stage-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let stage = Stage(dir);
+    let out = stage.0.join(&name);
+    fs::create_dir(&out)?;
+    let from = Path::new("target/release");
+    collect(from, &out, DESKTOP, &expected, Some(loader))?;
+    archive(&stage.0, &name)?;
+    let file = format!("{name}.tar.gz");
+    fs::rename(stage.0.join(&file), dist.join(&file))
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {}
+        [cmd] if cmd == "--native" => return native(),
         [cmd, root] if cmd == "--alpine" => return alpine(Path::new(root)),
-        _ => return Err(io::Error::other("Usage: package [--alpine SYSROOTS]")),
+        _ => {
+            return Err(io::Error::other(
+                "Usage: package [--native | --alpine SYSROOTS]",
+            ))
+        }
     }
     let base = concat!("nboard-", env!("CARGO_PKG_VERSION"));
     let dist = Path::new("dist");
@@ -168,26 +249,12 @@ fn main() -> io::Result<()> {
             let out = root.join(&name);
             fs::create_dir(&out)?;
             let dir = format!("target/{build}/{cpu}-unknown-linux-{libc}{abi}/release");
-            for bin in [
-                "nboard",
-                "libnboard_gtk.so",
-                "nboard-qt",
-                "nboard-xim",
-                "nboard-wayland",
-            ] {
-                let file = Path::new(&dir).join(bin);
-                let bytes = fs::read(&file)?;
-                let wanted = if bin.ends_with(".so") { None } else { loader };
-                if !elf::inspect(&bytes).is_some_and(|e| e.abi == expected && e.loader == wanted) {
-                    return Err(io::Error::other(format!(
-                        "Wrong ELF architecture, loader or libc: {file:?}"
-                    )));
-                }
-                fs::copy(&file, out.join(bin))?;
-                if suffix == "-cli" {
-                    break;
-                }
-            }
+            let bins = if suffix == "-cli" {
+                &DESKTOP[..1]
+            } else {
+                DESKTOP
+            };
+            collect(Path::new(&dir), &out, bins, &expected, loader)?;
             fs::copy(&notices, out.join("RUST-LIBRARY-NOTICES.html"))?;
             archive(root, &name)?;
         }

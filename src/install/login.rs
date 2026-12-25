@@ -432,7 +432,7 @@ mod tests {
         }
     }
 
-    // Source the real login block in dash and bash, with errexit like
+    // Source the real login block in the shells there are, with errexit like
     // Xsession, and compare with the Rust reading of the same file.
     #[test]
     fn login_block_steps_aside_for_another_framework() {
@@ -443,7 +443,7 @@ mod tests {
         fs::write(modules.join("libim-nboard.so"), b"").unwrap();
         fs::write(l.base.join("immodules.cache"), b"").unwrap();
         fs::write(root.join("rc"), l.block()).unwrap();
-        let shells: Vec<_> = ["dash", "bash"]
+        let shells: Vec<_> = ["sh", "dash", "bash"]
             .into_iter()
             .filter(|s| Command::new(s).arg("-c").arg(":").status().is_ok())
             .collect();

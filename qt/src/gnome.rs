@@ -904,6 +904,9 @@ unsafe fn call(
         "RegisterComponent" | "Exit" | "PreloadEngines" => return Ok(Some(nil())),
         _ => {}
     }
+    if asks(member) {
+        return Ok(None);
+    }
     let off = &mut all.off;
     let Some(field) = all.fields.get_mut(path).filter(|f| f.owner == id) else {
         return Ok(None);
