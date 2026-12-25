@@ -494,7 +494,7 @@ docker run --rm --init --shm-size=1g --security-opt seccomp=unconfined \
 <summary><b>Dựng gói phát hành</b></summary>
 
 
-Đẩy một thẻ như `v0.3.0` lên GitHub để `.github/workflows/release.yml` dựng gói cho x86-64 và ARM64, cả glibc và musl, cùng các gói `-cli` và `SHA256SUMS`. Workflow tạo bản phát hành **nháp**, chỉ công khai sau khi được bấm xuất bản. Thẻ phải trùng số phiên bản trong `Cargo.toml`. Workflow dừng nếu gói cần glibc mới hơn 2.34.
+Viết ghi chú vào `.github/release.md`, rồi bấm **Actions → Release → Run workflow** trên nhánh `main` hoặc đẩy một thẻ như `v0.3.0` để `.github/workflows/release.yml` dựng gói cho x86-64 và ARM64, cả glibc và musl, cùng các gói `-cli` và `SHA256SUMS`. Workflow tạo bản phát hành **nháp**, chỉ công khai sau khi được bấm xuất bản. Thẻ phải trùng số phiên bản trong `Cargo.toml`. Workflow dừng nếu gói cần glibc mới hơn 2.34.
 
 Để dựng một gói ngay trên máy, chạy `make all` rồi `cargo run --offline --locked --example package -- --native`.
 

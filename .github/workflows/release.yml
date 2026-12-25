@@ -1,5 +1,7 @@
-# A tag such as v0.3.0 makes a draft release with packages for x86-64 and
-# ARM64, glibc and musl. Nothing is public before the draft is published.
+# "Run workflow" on the page of this workflow, or a tag such as v0.3.0, makes a
+# draft release of the version in Cargo.toml: packages for x86-64 and ARM64,
+# glibc and musl, with the notes in release.md. Nothing is public, and there is
+# no tag, before the draft is published.
 name: Release
 on:
   push:
@@ -54,24 +56,31 @@ jobs:
           if-no-files-found: error
   draft:
     needs: [package, cli]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          tag=v$version
+          if [ -n "$REF" ] && [ "$REF" != "$tag" ]; then
+              echo "The tag $REF is not the version $version" >&2
+              exit 1
+          fi
+          # The notes are written for one version.
+          grep -q "nboard-$version-" .github/release.md
           cd dist
-          # The version in the names must be the tag.
-          ls "nboard-${TAG#v}-x86_64-linux-gnu.tar.gz"
-          sha256sum nboard-*.tar.gz >SHA256SUMS
+          sha256sum nboard-"$version"-*.tar.gz >SHA256SUMS
           # The tag may come from a release that was made by hand.
-          gh release view "$TAG" >/dev/null 2>&1 ||
-              gh release create "$TAG" --draft --title "NBoard ${TAG#v}" --notes "" nboard-*.tar.gz SHA256SUMS
+          gh release view "$tag" >/dev/null 2>&1 ||
+              gh release create "$tag" --draft --target "$GITHUB_SHA" --title "NBoard $version" \
+                  --notes-file ../.github/release.md nboard-*.tar.gz SHA256SUMS
