@@ -653,6 +653,10 @@ fn main() -> io::Result<()> {
         let _ = API.set(unsafe { Api::load()? });
         return gnome::run();
     }
+    if program == "--portal" {
+        let _ = API.set(unsafe { Api::load()? });
+        return gnome::portal();
+    }
     let session = if program == "--login" || program == "--session" {
         let pid = args
             .next()

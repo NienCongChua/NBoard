@@ -331,13 +331,11 @@ NBoard chỉ biết phần chữ đã gõ qua nó trong terminal. Bộ gõ khôn
 <summary><b>Flatpak</b></summary>
 
 
-Ứng dụng Flatpak chạy trong sandbox và không thấy mô-đun GTK của NBoard, nên giữ nguyên phím Telex. Ứng dụng GTK 3 trong Flatpak gõ được qua XIM của NBoard sau lệnh sau. Lệnh chỉ áp dụng cho ứng dụng Flatpak của tài khoản hiện tại.
+Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
 
-~~~sh
-flatpak override --user --env=GTK_IM_MODULE=xim
-~~~
+Đã thử gõ trong Flatpak thật trên X11 với GNOME Text Editor (GTK 4), Mousepad (GTK 3) và KWrite (Qt 6). Khi một bộ gõ khác đang giữ cổng này, NBoard nhường cho tới lần đăng nhập sau. GTK 3 không báo vùng chọn qua cổng này, nên khi gõ đè lên chữ đang chọn, phím dấu có thể sửa nhầm từ đó.
 
-Gỡ bằng `flatpak override --user --unset-env=GTK_IM_MODULE`. Ứng dụng Qt và GTK 4 trong Flatpak chưa được hỗ trợ.
+Nếu trước đây đã đặt `flatpak override --user --env=GTK_IM_MODULE=xim`, gỡ bằng `flatpak override --user --unset-env=GTK_IM_MODULE`.
 
 </details>
 
@@ -408,7 +406,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
 - Gói dựng sẵn hiện có cho x86-64 với glibc 2.34 trở lên. Kiến trúc khác, musl và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
-- Ứng dụng Flatpak cần cấu hình riêng như trên. Chưa thử Snap.
+- Chưa thử Snap.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
 - Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin và Sway được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập. Lõi và dòng lệnh được thử trong Docker với Alpine 3.21, Debian 12 và Debian 13. Các bản trước đã được thử trên ARM qua QEMU. Chưa thử trên máy ARM hoặc i686 thật.
 

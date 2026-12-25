@@ -21,6 +21,7 @@ const QT_TEXT: &str = "[Unit]\n\
     ExecStop=/usr/bin/env systemctl --user unset-environment QT_IM_MODULE QT_IM_MODULES\n\n\
     [Install]\n\
     WantedBy=gnome-session-pre.target\n";
+const PORTAL: &str = "org.freedesktop.portal.IBus.service";
 const MANAGED: &str = "# X-NBoard-Managed=true\n";
 
 pub(super) fn found(program: &str) -> bool {
@@ -69,6 +70,71 @@ impl Layout {
     }
     fn autostart(&self) -> PathBuf {
         self.config().join("autostart/nboard-gnome.desktop")
+    }
+    /// The session bus starts this service when a program in a Flatpak
+    /// sandbox asks for IBus. The folder of the user counts first.
+    fn portal(&self) -> PathBuf {
+        let data = self.base.parent().unwrap_or(&self.home);
+        data.join("dbus-1/services").join(PORTAL)
+    }
+    fn set_portal(&self) -> io::Result<()> {
+        let program = self.base.join("nboard-qt");
+        let file = self.portal();
+        if !program.is_file() || file.symlink_metadata().is_ok() && !Self::own(&file) {
+            return Ok(());
+        }
+        let text = format!(
+            "{MANAGED}[D-BUS Service]\nName=org.freedesktop.portal.IBus\nExec=\"{}\" --portal\n",
+            program.display()
+        );
+        write(&file, text.as_bytes(), 0o644)?;
+        if !found("flatpak") {
+            return Ok(());
+        }
+        // GTK lets the bus start the service. Qt only looks whether it runs.
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=NBoard Telex (Flatpak)\n\
+             Exec=\"{}\" --portal\nNoDisplay=true\nX-NBoard-Managed=true\n",
+            program.display().to_string().replace('%', "%%")
+        );
+        write(&self.portal_start(), entry.as_bytes(), 0o644)?;
+        self.stop_portal();
+        if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            // It leaves at once where another service has the name.
+            let null = std::process::Stdio::null;
+            let _ = Command::new(program)
+                .arg("--portal")
+                .stdin(null())
+                .stdout(null())
+                .stderr(null())
+                .process_group(0)
+                .spawn();
+        }
+        Ok(())
+    }
+    fn portal_start(&self) -> PathBuf {
+        self.config().join("autostart/nboard-portal.desktop")
+    }
+    fn stop_portal(&self) {
+        let program = self.base.join("nboard-qt").display().to_string();
+        let command = format!("{program}\0--portal\0");
+        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let same = fs::read(process.path().join("cmdline"));
+            if same.is_ok_and(|line| line == command.as_bytes()) {
+                if let Some(pid) = process.file_name().to_str() {
+                    quiet("kill", &[pid]);
+                }
+            }
+        }
+    }
+    fn unset_portal(&self) -> io::Result<()> {
+        for file in [self.portal(), self.portal_start()] {
+            if Self::own(&file) {
+                fs::remove_file(file)?;
+            }
+        }
+        self.stop_portal();
+        Ok(())
     }
     fn kwin_before(&self) -> PathBuf {
         self.base.join("kwin-before")
@@ -257,11 +323,13 @@ impl Layout {
             println!("KDE Plasma (Wayland): NBoard is the virtual keyboard.");
         }
         self.set_compositors();
+        self.set_portal()?;
         Ok(())
     }
     pub(super) fn unset_desktops(&self) -> io::Result<()> {
         self.unset_gnome()?;
         self.unset_compositors()?;
+        self.unset_portal()?;
         self.unset_kwin()
     }
     pub(super) fn desktops(&self) -> Vec<&'static str> {

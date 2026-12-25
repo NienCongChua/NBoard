@@ -2,6 +2,11 @@
 //! of every Wayland application to the bus named in `~/.config/ibus/bus`, and
 //! this process is that bus: no IBus daemon, engine or library takes part.
 //!
+//! Programs in a Flatpak sandbox cannot reach that bus. They ask the name
+//! `org.freedesktop.portal.IBus` on the session bus, in every desktop. The same
+//! service answers there, started by the bus itself (`--portal`) or as part of
+//! the GNOME session.
+//!
 //! Mutter turns "delete n characters" into bytes with its own copy of the
 //! field, so an edit must not start before the application has confirmed the
 //! last one. Keys wait in a queue meanwhile, a few milliseconds each.
@@ -24,6 +29,8 @@ system_api! {
     g_dbus_message_new_signal: unsafe extern "C" fn(Str,Str,Str)->P,
     g_dbus_message_new_method_error_literal: unsafe extern "C" fn(P,Str,Str)->P,
     g_dbus_message_set_sender: unsafe extern "C" fn(P,Str),
+    g_dbus_message_set_destination: unsafe extern "C" fn(P,Str),
+    g_dbus_connection_signal_subscribe: unsafe extern "C" fn(P,Str,Str,Str,Str,Str,i32,P,P,P)->u32,
     g_dbus_message_get_interface: unsafe extern "C" fn(P)->Str,
     g_signal_connect_data: unsafe extern "C" fn(P,Str,P,P,P,i32)->usize,
     g_object_ref: unsafe extern "C" fn(P)->P,
@@ -69,6 +76,8 @@ struct Press {
 struct Field {
     owner: u64,
     bus: P,
+    /// The name of a client on the session bus, which others use as well.
+    peer: Option<CString>,
     path: CString,
     /// GNOME Shell and GTK count characters, Qt counts UTF-16 units.
     utf16: bool,
@@ -133,6 +142,8 @@ struct Field {
 struct Service {
     next: u64,
     names: HashMap<String, u64>,
+    /// The clients on the session bus.
+    guests: HashMap<String, u64>,
     fields: HashMap<String, Field>,
     engine: String,
     off: bool,
@@ -145,7 +156,9 @@ fn service() -> MutexGuard<'static, Option<Service>> {
 }
 
 unsafe fn send(bus: P, msg: P, sender: Str) {
-    (gio().g_dbus_message_set_sender)(msg, sender);
+    if !sender.is_null() {
+        (gio().g_dbus_message_set_sender)(msg, sender);
+    }
     (api().g_dbus_connection_send_message)(bus, msg, 0, nil(), nil());
     (api().g_object_unref)(msg);
 }
@@ -202,7 +215,16 @@ impl Field {
         if !body.is_null() {
             (api().g_dbus_message_set_body)(msg, body);
         }
-        send(self.bus, msg, OWN.as_ptr());
+        if let Some(peer) = &self.peer {
+            (gio().g_dbus_message_set_destination)(msg, peer.as_ptr());
+        }
+        send(self.bus, msg, self.sender());
+    }
+    /// The session bus names the sender itself.
+    fn sender(&self) -> Str {
+        self.peer
+            .as_ref()
+            .map_or(OWN.as_ptr(), |_| std::ptr::null())
     }
     unsafe fn commit(&self, text: &str) {
         if let Some(value) = ibus_text(text).filter(|_| !text.is_empty()) {
@@ -229,7 +251,7 @@ impl Field {
     }
     unsafe fn answer(&self, press: Press, taken: bool) {
         let body = (api().g_variant_new)(c!("(b)"), i32::from(taken));
-        reply(self.bus, press.msg, OWN.as_ptr(), body);
+        reply(self.bus, press.msg, self.sender(), body);
         (api().g_object_unref)(press.msg);
     }
     fn forget(&mut self) {
@@ -816,6 +838,7 @@ unsafe fn call(
     msg: P,
     path: &str,
     member: &str,
+    peer: Option<CString>,
 ) -> Result<Option<P>, ()> {
     let args = (api().g_dbus_message_get_body)(msg);
     let has = |ty: Str| !args.is_null() && (api().g_variant_is_of_type)(args, ty) != 0;
@@ -827,6 +850,7 @@ unsafe fn call(
             let field = Field {
                 owner: id,
                 bus,
+                peer,
                 path: CString::new(path.as_str()).unwrap_or_default(),
                 utf16: client.starts_with('Q'),
                 shell: client == "gnome-shell",
@@ -930,10 +954,46 @@ unsafe fn call(
     Ok(Some(nil()))
 }
 
+/// The client and the signals of the session bus.
+unsafe fn guest(all: &mut Service, msg: P) -> Option<(u64, CString)> {
+    let sender = (api().g_dbus_message_get_sender)(msg);
+    if sender.is_null() {
+        return None;
+    }
+    let peer = CStr::from_ptr(sender).to_owned();
+    let name = peer.to_string_lossy().into_owned();
+    let next = &mut all.next;
+    let id = *all.guests.entry(name).or_insert_with(|| {
+        *next += 1;
+        *next
+    });
+    Some((id, peer))
+}
+unsafe fn leave(all: &mut Service, id: u64) {
+    all.fields.retain(|_, f| {
+        if f.owner == id {
+            for press in f.queue.drain(..) {
+                (api().g_object_unref)(press.msg);
+            }
+        }
+        f.owner != id
+    });
+}
+unsafe extern "C" fn renamed(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
+    if let [name, _, new] = strings(args).as_slice() {
+        if let Some(all) = service().as_mut().filter(|_| new.is_empty()) {
+            if let Some(id) = all.guests.remove(name) {
+                leave(all, id);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
     if incoming == 0 || (api().g_dbus_message_get_message_type)(msg) != 1 {
         return msg;
     }
+    let shared = data.is_null();
     let text = |p: Str| {
         if p.is_null() {
             String::new()
@@ -944,21 +1004,41 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
     let path = text((api().g_dbus_message_get_path)(msg));
     let interface = text((gio().g_dbus_message_get_interface)(msg));
     let member = text((api().g_dbus_message_get_member)(msg));
-    let id = data as u64;
+    if shared
+        && !interface.starts_with("org.freedesktop.IBus")
+        && !(interface == "org.freedesktop.DBus.Properties"
+            && path.starts_with("/org/freedesktop/IBus/InputContext_"))
+    {
+        // GIO answers the rest.
+        return msg;
+    }
     let mut guard = service();
     let Some(all) = guard.as_mut() else {
         return msg;
     };
+    let (id, peer) = if shared {
+        let Some((id, peer)) = guest(all, msg) else {
+            return msg;
+        };
+        (id, Some(peer))
+    } else {
+        (data as u64, None)
+    };
     let args = (api().g_dbus_message_get_body)(msg);
+    let own = if shared {
+        std::ptr::null()
+    } else {
+        OWN.as_ptr()
+    };
     let (sender, result) = if interface == "org.freedesktop.DBus" {
         (
             c!("org.freedesktop.DBus"),
             Ok(bus_call(all, id, &member, args)),
         )
     } else if interface == "org.freedesktop.DBus.Properties" {
-        (OWN.as_ptr(), Ok(properties(all, id, &path, &member, args)))
+        (own, Ok(properties(all, id, &path, &member, args)))
     } else {
-        (OWN.as_ptr(), call(all, bus, id, msg, &path, &member))
+        (own, call(all, bus, id, msg, &path, &member, peer))
     };
     match result {
         Ok(Some(body)) => reply(bus, msg, sender, body),
@@ -981,14 +1061,7 @@ unsafe extern "C" fn nothing(_: P) {}
 unsafe extern "C" fn closed(bus: P, _: i32, _: P, data: P) {
     let id = data as u64;
     if let Some(all) = service().as_mut() {
-        all.fields.retain(|_, f| {
-            if f.owner == id {
-                for press in f.queue.drain(..) {
-                    (api().g_object_unref)(press.msg);
-                }
-            }
-            f.owner != id
-        });
+        leave(all, id);
         all.names.retain(|_, owner| *owner != id);
     }
     (api().g_object_unref)(bus);
@@ -1075,6 +1148,92 @@ fn replace_daemon(file: &std::path::Path) {
     }
 }
 
+/// Take a name on the session bus, also from whoever has it if `replace`, and
+/// leave it to a newer copy of NBoard.
+unsafe fn take_name(session: P, name: Str, replace: bool) -> bool {
+    let flags = if replace { 7u32 } else { 5 };
+    let answer = (api().g_dbus_connection_call_sync)(
+        session,
+        c!("org.freedesktop.DBus"),
+        c!("/org/freedesktop/DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("RequestName"),
+        (api().g_variant_new)(c!("(su)"), name, flags),
+        std::ptr::null(),
+        0,
+        5000,
+        nil(),
+        nil(),
+    );
+    if answer.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    (api().g_variant_get)(answer, c!("(u)"), &mut code);
+    (api().g_variant_unref)(answer);
+    matches!(code, 1 | 4)
+}
+/// Another copy has the name now. As a service of its own this one is done.
+unsafe extern "C" fn lost(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
+    if strings(args)
+        .first()
+        .is_some_and(|name| name == PORTAL_NAME)
+    {
+        std::process::exit(0);
+    }
+}
+const PORTAL_NAME: &str = "org.freedesktop.portal.IBus";
+unsafe fn open_portal(session: P, replace: bool) -> bool {
+    (api().g_dbus_connection_add_filter)(session, filter, nil(), nothing);
+    (gio().g_dbus_connection_signal_subscribe)(
+        session,
+        c!("org.freedesktop.DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("NameOwnerChanged"),
+        c!("/org/freedesktop/DBus"),
+        std::ptr::null(),
+        0,
+        renamed as P,
+        nil(),
+        nil(),
+    );
+    take_name(session, c!("org.freedesktop.portal.IBus"), replace)
+}
+/// Only the portal, for a desktop that has other ways for its own programs.
+pub fn portal() -> io::Result<()> {
+    unsafe {
+        let _ = GIO.set(Api::load()?);
+        nboard::settings::watch("");
+        *service() = Some(Service {
+            off: !nboard::settings::starts_vietnamese(""),
+            ..Service::default()
+        });
+        let session = (gio().g_bus_get_sync)(2, nil(), nil());
+        if session.is_null() {
+            return Err(io::Error::other("No session bus"));
+        }
+        if !open_portal(session, false) {
+            // The service of GNOME, or another input method, has it.
+            return Ok(());
+        }
+        (gio().g_dbus_connection_signal_subscribe)(
+            session,
+            c!("org.freedesktop.DBus"),
+            c!("org.freedesktop.DBus"),
+            c!("NameLost"),
+            c!("/org/freedesktop/DBus"),
+            std::ptr::null(),
+            0,
+            lost as P,
+            nil(),
+            nil(),
+        );
+        // The process ends together with the bus.
+        (gio().g_main_loop_run)((gio().g_main_loop_new)(nil(), 0));
+    }
+    Ok(())
+}
+
 pub fn run() -> io::Result<()> {
     unsafe {
         let _ = GIO.set(Api::load()?);
@@ -1128,23 +1287,8 @@ pub fn run() -> io::Result<()> {
         // it is taken: replace the owner, and let a newer NBoard replace this.
         let session = (gio().g_bus_get_sync)(2, nil(), nil());
         if !session.is_null() {
-            let name = (api().g_variant_new)(c!("(su)"), c!("org.freedesktop.IBus"), 7u32);
-            let answer = (api().g_dbus_connection_call_sync)(
-                session,
-                c!("org.freedesktop.DBus"),
-                c!("/org/freedesktop/DBus"),
-                c!("org.freedesktop.DBus"),
-                c!("RequestName"),
-                name,
-                std::ptr::null(),
-                0,
-                5000,
-                nil(),
-                nil(),
-            );
-            if !answer.is_null() {
-                (api().g_variant_unref)(answer);
-            }
+            open_portal(session, true);
+            take_name(session, c!("org.freedesktop.IBus"), true);
         }
         (gio().g_main_loop_run)((gio().g_main_loop_new)(nil(), 0));
     }
