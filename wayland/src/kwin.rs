@@ -87,6 +87,13 @@ struct Search {
     rounds: u32,
 }
 
+fn held(event: Event) -> [u32; 4] {
+    match event {
+        Event::Modifiers(_, down, latched, locked, group) => [down, latched, locked, group],
+        _ => [0; 4],
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     /// The last report, whether it was believed or not.
@@ -118,13 +125,21 @@ pub(super) struct Queue {
     held_backspace: Option<u32>,
     last_key: Option<Instant>,
     selecting: bool,
-    pending_mods: Option<Event>,
+    /// The mask of the next key in the queue.
+    mask: Option<Event>,
+    /// The mask of the keyboard, ahead of the queue.
+    real: Option<Event>,
+    /// The mask that KWin was told last.
+    sent: [u32; 4],
     /// A terminal is still busy with a key that is not text.
     settle: Option<Instant>,
 }
 
 impl Queue {
     pub(super) fn push(&mut self, event: Event) {
+        if let Event::Modifiers(..) = event {
+            self.real = Some(event);
+        }
         self.events.push_back(event);
     }
 
@@ -141,22 +156,55 @@ impl Queue {
         self.events.remove(index)
     }
 
-    // KWin feeds forwarded masks back into the keyboard grab. A stale
-    // Shift mask can hide the following physical press. Only publish a
-    // depressed mask if the client will receive a matching raw key.
+    // KWin takes every forwarded mask as the state of the real keyboard. A
+    // stale Shift can hide the next physical press, and a stale Ctrl turns
+    // all the letters that follow into shortcuts. So a mask is only sent
+    // around a raw key that needs it, and undone at once.
+
+    /// A mask came up in the queue. True if nobody has to be told now.
     pub(super) fn defer_mask(&mut self, event: Event) -> bool {
-        self.pending_mods = match event {
-            Event::Modifiers(_, down, ..) if down != 0 => Some(event),
-            _ => None,
-        };
-        self.pending_mods.is_some()
+        self.mask = Some(event);
+        let new = held(event);
+        let same = new == self.sent;
+        if new[0] == 0 && !same {
+            self.sent = new;
+        }
+        new[0] != 0 || same
     }
 
+    /// The mask to send before this key.
     pub(super) fn before_forward(&mut self, key: Option<(u32, u32)>) -> Option<Event> {
         if key.is_some_and(|(sym, _)| (0xffe1..=0xffee).contains(&sym)) {
             return None;
         }
-        self.pending_mods.take()
+        let mask = self.mask?;
+        let real = self.real.map_or(held(mask), held);
+        if held(mask) == self.sent && held(mask) == real {
+            return None;
+        }
+        self.sent = held(mask);
+        Some(mask)
+    }
+
+    /// The mask to send after a key: that of the keyboard as it is by now.
+    pub(super) fn after_forward(&mut self) -> Option<Event> {
+        let real = self.real.filter(|real| held(*real) != self.sent)?;
+        // A mask that was never sent does not have to be taken back.
+        if self.sent[0] == 0 && self.mask.map(held) != Some(self.sent) {
+            return None;
+        }
+        self.sent = held(real);
+        Some(real)
+    }
+
+    /// A modifier was released while keys are still waiting here.
+    pub(super) fn released(&mut self) -> Option<Event> {
+        let real = self.real?;
+        if self.sent[0] & !held(real)[0] == 0 {
+            return None;
+        }
+        self.sent = held(real);
+        Some(real)
     }
 
     pub(super) fn reset(&mut self) {
@@ -830,7 +878,7 @@ mod tests {
         assert!(e.press(Key::Char('d')).forward);
         assert!(q.defer_mask(Event::Modifiers(2, 1, 0, 0, 0)));
         assert!(q.before_forward(Some((0xffe1, 1))).is_none());
-        assert!(!q.defer_mask(Event::Modifiers(3, 0, 0, 0, 0)));
+        assert!(q.defer_mask(Event::Modifiers(3, 0, 0, 0, 0)));
         assert!(q.before_forward(Some((97, 0))).is_none());
         assert!(q.defer_mask(Event::Modifiers(4, 4, 0, 0, 0)));
         assert!(matches!(
@@ -838,6 +886,36 @@ mod tests {
             Some(Event::Modifiers(4, 4, ..))
         ));
         assert!(q.before_forward(Some((97, 4))).is_none());
+    }
+
+    #[test]
+    fn a_mask_does_not_outlive_its_key() {
+        let mut q = Queue::default();
+        let down = Event::Modifiers(1, 4, 0, 0, 0);
+        let up = Event::Modifiers(2, 0, 0, 0, 0);
+        q.push(down);
+        assert!(q.released().is_none());
+        assert!(q.defer_mask(down));
+        assert!(q.before_forward(Some((97, 4))).is_some());
+        assert!(q.after_forward().is_none());
+        // Ctrl goes up while the letters after it still wait for a report.
+        q.push(up);
+        assert_eq!(q.released().map(held), Some([0; 4]));
+        assert!(q.released().is_none());
+        // Another shortcut from before the release gets its Ctrl back.
+        assert_eq!(
+            q.before_forward(Some((99, 4))).map(held),
+            Some([4, 0, 0, 0])
+        );
+        assert_eq!(q.after_forward().map(held), Some([0; 4]));
+        assert!(q.defer_mask(up));
+        assert!(q.before_forward(Some((97, 0))).is_none());
+        // Ctrl is already down again, but this letter was typed before.
+        q.push(down);
+        assert_eq!(q.before_forward(Some((97, 0))).map(held), Some([0; 4]));
+        assert_eq!(q.after_forward().map(held), Some([4, 0, 0, 0]));
+        // Caps Lock is told at once.
+        assert!(!q.defer_mask(Event::Modifiers(3, 0, 0, 2, 0)));
     }
 
     #[test]
@@ -851,6 +929,6 @@ mod tests {
         // No Wayland objects have been created in this test.
         unsafe { im.close() };
         let q = im.kwin.unwrap();
-        assert!(q.events.is_empty() && q.text.is_none() && q.pending_mods.is_none());
+        assert!(q.events.is_empty() && q.text.is_none() && q.mask.is_none());
     }
 }

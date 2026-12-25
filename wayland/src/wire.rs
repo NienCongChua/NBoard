@@ -314,13 +314,12 @@ impl Input {
                     return;
                 }
                 if let Some(q) = &mut self.kwin {
-                    if let Some(Event::Modifiers(s, down, latched, locked, group)) =
-                        q.before_forward(self.layout.key(code))
-                    {
-                        wl_proxy_marshal(self.context, 11, s, down, latched, locked, group);
-                    }
+                    let mask = q.before_forward(self.layout.key(code));
+                    self.tell(mask);
                 }
                 wl_proxy_marshal(self.context, 10, serial, time, code, pressed);
+                let mask = self.kwin.as_mut().and_then(|q| q.after_forward());
+                self.tell(mask);
             }
             Event::Modifiers(serial, down, latched, locked, group) => {
                 self.layout.modifiers(down, latched, locked, group);
@@ -329,6 +328,12 @@ impl Input {
                 }
                 wl_proxy_marshal(self.context, 11, serial, down, latched, locked, group);
             }
+        }
+    }
+
+    unsafe fn tell(&self, mask: Option<Event>) {
+        if let Some(Event::Modifiers(s, down, latched, locked, group)) = mask {
+            wl_proxy_marshal(self.context, 11, s, down, latched, locked, group);
         }
     }
 
@@ -703,6 +708,8 @@ unsafe extern "C" fn keyboard(
     };
     if let Some(q) = &mut im.kwin {
         q.push(event);
+        let mask = q.released();
+        im.tell(mask);
         im.drain();
     } else {
         im.deliver(event);

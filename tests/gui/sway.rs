@@ -94,6 +94,7 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     #[link(name = "libpango-1.0.so.0", kind = "dylib", modifiers = "+verbatim")]
     extern "C" {
         fn pango_layout_index_to_pos(layout: P, index: i32, rect: *mut i32);
+        fn pango_layout_get_text(layout: P) -> *const std::ffi::c_char;
     }
     gtk_init(ptr::null_mut(), ptr::null_mut());
     let win = gtk_window_new(0);
@@ -134,7 +135,9 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
         loop {
             pump();
             let value = CStr::from_ptr(gtk_entry_get_text(entry)).to_str().unwrap();
-            if value == expected {
+            // What is on the screen, with a word that is still composed.
+            let shown = CStr::from_ptr(pango_layout_get_text(gtk_entry_get_layout(entry)));
+            if value == expected || shown.to_str() == Ok(expected) {
                 break;
             }
             assert!(
@@ -166,9 +169,17 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     key(d, 'a' as usize, true);
     pump();
     check(field, "thuow \x08r", "thuở", 2);
+    // GTK does not tell when the program or a click ends a composed word, so
+    // KWin's input method cannot know. End the word before.
+    let end = || {
+        key(d, 0xff57, false);
+        settle();
+    };
+    end();
     gtk_entry_set_text(field, b"\0".as_ptr().cast());
     settle();
     check(field, "Masssachusetts", "Massachusetts", 1);
+    end();
     let original = CString::new("🙂 dầu cuối").unwrap();
     gtk_entry_set_text(field, original.as_ptr());
     gtk_editable_set_position(field, -1);
