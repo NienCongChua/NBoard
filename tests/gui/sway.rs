@@ -101,6 +101,12 @@ pub unsafe fn run(home: &Path) {
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
     gtk_test(window, place);
+    if latency::wanted() {
+        return;
+    }
+    for (stop, go) in [(150, 1), (400, 3)] {
+        stalled(window, place, sway.0.id(), stop, go);
+    }
     stubborn(window, place);
     assert!(im.0.try_wait().unwrap().is_none());
 }
@@ -234,6 +240,57 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     println!(
         "PASS GTK 3 on {compositor} with bursts, click after emoji, password and focus changes"
     );
+}
+
+/// A compositor without a graphics card, or on a busy computer, can take a
+/// second for one picture. Until then nothing reaches the application, and
+/// that it does not answer means nothing.
+unsafe fn stalled(window: usize, compositor: &str, pid: u32, stop: u64, go: u64) {
+    let win = gtk_window_new(0);
+    let field = gtk_entry_new();
+    gtk_container_add(win, field);
+    gtk_widget_show_all(win);
+    gtk_window_present(win);
+    gtk_widget_grab_focus(field);
+    let d = XOpenDisplay(ptr::null());
+    XSetInputFocus(d, window, 2, 0);
+    for _ in 0..10 {
+        pump();
+    }
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const CONT: i32 = 18;
+    const STOP: i32 = 19;
+    let stalls = thread::spawn(move || {
+        while wait.recv_timeout(Duration::from_millis(go)).is_err() {
+            assert_eq!(kill(pid as i32, STOP), 0);
+            thread::sleep(Duration::from_millis(stop));
+            assert_eq!(kill(pid as i32, CONT), 0);
+        }
+    });
+    let want = "Đây là đài tiếng nói Việt Nam, được rồi thuở đầu";
+    for c in "Ddaay laf ddaif tieengs nois Vieetj Nam, dduowcj roofi thuowr ddaauf".chars() {
+        key(d, c as usize, false);
+        let until = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < until {
+            pump();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let text = || CStr::from_ptr(gtk_entry_get_text(field)).to_str().unwrap();
+    while text() != want && Instant::now() < deadline {
+        pump();
+    }
+    let got = text().to_owned();
+    done.send(()).unwrap();
+    stalls.join().unwrap();
+    assert_eq!(got, want, "{compositor}, {stop} ms stalls");
+    gtk_widget_destroy(win);
+    pump();
+    XCloseDisplay(d);
+    println!("PASS {compositor} standing still for {stop} ms at a time");
 }
 
 /// The text of a program that inserts text but does not delete any.
