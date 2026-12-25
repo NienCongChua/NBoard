@@ -569,6 +569,7 @@ pub unsafe fn run(home: &std::path::Path) {
             </script>"#
     );
     let startup = env::var_os("NBOARD_TEST_STARTUP").is_some();
+    let twice = env::var("NBOARD_TEST_STARTUP").is_ok_and(|v| v == "twice");
     let typing = env::var_os("NBOARD_TEST_TYPING").is_some();
     let suggest = env::var_os("NBOARD_TEST_SUGGEST").is_some();
     let plain = env::var_os("NBOARD_TEST_PLAIN").is_some();
@@ -578,6 +579,19 @@ pub unsafe fn run(home: &std::path::Path) {
         TYPING_PAGE
     } else if suggest {
         SUGGEST_PAGE
+    } else if twice {
+        // A busy page shows each word a little late.
+        r#"<!doctype html><meta charset=utf-8>
+            <title>NBoard regression</title><input id=first autofocus>
+            <script>
+            const title=s=>document.title='NBoard regression '+s;
+            const ready=()=>{if(document.hasFocus()) title('ready')};
+            window.onfocus=window.onload=ready;
+            document.oninput=()=>{
+                const end=performance.now()+20; while(performance.now()<end);
+                title('value-'+first.value.replaceAll(' ','_')+'!');
+            };
+            </script>"#
     } else if startup {
         // A page can advance focus on the first input event. No part
         // of the initial burst should be replayed into the next field.
@@ -612,7 +626,7 @@ pub unsafe fn run(home: &std::path::Path) {
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
     let mut browser = Browser(
-        Command::new("chromium")
+        Command::new(env::var_os("NBOARD_TEST_BROWSER").unwrap_or_else(|| "chromium".into()))
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -669,6 +683,18 @@ pub unsafe fn run(home: &std::path::Path) {
         XSetInputFocus(d, w, 2, 0);
         XSync(d, 0);
         wait_field(w, "ready");
+        if twice {
+            // The word before must not stand in for the same word after it.
+            for c in "ddaauf ".repeat(12).chars() {
+                key(d, c as usize, false);
+                sleep(35);
+            }
+            wait_value(w, &"đầu ".repeat(12));
+            key(d, 'q' as usize, true);
+            XCloseDisplay(d);
+            println!("PASS the same word again and again in a new Chromium");
+            return;
+        }
         key(d, 'a' as usize, true);
         wait_field(w, "selected");
         for c in "xin daauf \u{8}ds".chars() {

@@ -2,6 +2,7 @@
 //! its editable node through ATK. Compose only the current burst locally.
 //! Never request a selection or remove text from an unidentified field.
 use super::*;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const INTER_KEY: Duration = Duration::from_millis(30);
@@ -79,9 +80,44 @@ unsafe fn commit(ctx: Ptr, input: Session) {
 struct Pending {
     burst: Burst,
     anchor: Option<accessible::Anchor>,
+    /// The field as it was before the last commit. The same word can stand
+    /// there twice in a row: unchanged, it does not show this one yet.
+    before: Option<accessible::Anchor>,
     expected: String,
     left: Option<Instant>,
     deadline: Instant,
+}
+
+/// Chromium and the browsers made from it share the address bar and the way
+/// they start. Programs on Electron or CEF have the same engine only.
+fn is_browser(program: &Path) -> bool {
+    let name = program.file_name().and_then(|v| v.to_str());
+    if matches!(
+        name,
+        Some("chromium" | "chromium-browser" | "chrome" | "brave" | "msedge")
+            | Some("vivaldi-bin" | "opera" | "thorium" | "yandex_browser")
+    ) {
+        return true;
+    }
+    let Some(dir) = program.parent() else {
+        return false;
+    };
+    let has = |file: &str| dir.join(file).exists();
+    let apps = ["app", "app.asar", "default_app.asar", "electron.asar"];
+    has("chrome_100_percent.pak")
+        && has("resources.pak")
+        && !has("libcef.so")
+        && !apps
+            .iter()
+            .any(|app| dir.join("resources").join(app).exists())
+}
+
+impl Pending {
+    unsafe fn find(&mut self, s: &State) {
+        if self.anchor.is_none() && !self.before.as_ref().is_some_and(|f| f.unchanged()) {
+            self.anchor = accessible::Anchor::capture(s, &self.expected);
+        }
+    }
 }
 
 pub(super) struct Startup {
@@ -93,14 +129,7 @@ pub(super) struct Startup {
 impl Startup {
     pub(super) fn chromium() -> bool {
         static CHROMIUM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CHROMIUM.get_or_init(|| {
-            std::env::current_exe().ok().is_some_and(|p| {
-                matches!(
-                    p.file_name().and_then(|v| v.to_str()),
-                    Some("chromium" | "chromium-browser" | "chrome")
-                )
-            })
-        })
+        *CHROMIUM.get_or_init(|| std::env::current_exe().is_ok_and(|p| is_browser(&p)))
     }
 
     pub(super) fn new() -> Self {
@@ -135,8 +164,8 @@ impl Startup {
             }
             // Never bind to a newly focused field merely because it is
             // available at focus-out. Require a prior commit in that case.
-            if p.anchor.is_none() && !p.expected.is_empty() {
-                p.anchor = accessible::Anchor::capture(state(ctx), &p.expected);
+            if !p.expected.is_empty() {
+                p.find(state(ctx));
             }
             if p.anchor.as_ref().is_some_and(|f| f.unchanged()) {
                 p.left = Some(Instant::now());
@@ -196,6 +225,7 @@ impl Startup {
         self.pending.set(Some(Box::new(Pending {
             burst,
             anchor: None,
+            before: None,
             expected: String::new(),
             left: None,
             deadline,
@@ -216,7 +246,10 @@ impl Startup {
                     p.burst.input.press(key);
                     commit(ctx, p.burst.input);
                 } else if let Some(completed) = p.burst.push(key, now) {
-                    p.anchor = None;
+                    p.before = p
+                        .anchor
+                        .take()
+                        .or_else(|| accessible::Anchor::capture(state(ctx), ""));
                     p.expected.clear();
                     p.expected.push_str(completed.prefix());
                     self.pending.set(Some(p));
@@ -244,9 +277,7 @@ impl Startup {
             if !ENABLED.load(Relaxed) || !s.widget.get().is_null() || sensitive(ctx, nil()) {
                 self.close();
             } else if let Some(delay) = p.burst.delay(Instant::now()) {
-                if p.anchor.is_none() {
-                    p.anchor = accessible::Anchor::capture(s, &p.expected);
-                }
+                p.find(s);
                 self.pending.set(Some(p));
                 accessible::schedule(ctx, s, delay);
             } else {
@@ -277,6 +308,25 @@ mod tests {
         }
         out.push_str(burst.input.prefix());
         out
+    }
+
+    #[test]
+    fn a_browser_is_known_by_name_or_by_its_files() {
+        for name in ["/opt/brave.com/brave/brave", "/opt/google/chrome/chrome"] {
+            assert!(is_browser(Path::new(name)));
+        }
+        assert!(!is_browser(Path::new("/usr/share/code/code")));
+        let root = std::env::temp_dir().join(format!("nboard-engine-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("resources")).unwrap();
+        let program = root.join("another");
+        assert!(!is_browser(&program));
+        for file in ["chrome_100_percent.pak", "resources.pak"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        assert!(is_browser(&program));
+        std::fs::write(root.join("resources/app.asar"), "").unwrap();
+        assert!(!is_browser(&program));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
