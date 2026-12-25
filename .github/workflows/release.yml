@@ -72,4 +72,6 @@ jobs:
           # The version in the names must be the tag.
           ls "nboard-${TAG#v}-x86_64-linux-gnu.tar.gz"
           sha256sum nboard-*.tar.gz >SHA256SUMS
-          gh release create "$TAG" --draft --title "NBoard ${TAG#v}" --notes "" nboard-*.tar.gz SHA256SUMS
+          # The tag may come from a release that was made by hand.
+          gh release view "$TAG" >/dev/null 2>&1 ||
+              gh release create "$TAG" --draft --title "NBoard ${TAG#v}" --notes "" nboard-*.tar.gz SHA256SUMS
