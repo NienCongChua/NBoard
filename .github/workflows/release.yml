@@ -4,6 +4,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # Only builds the packages, to see that they can be built.
+    branches: ["**"]
+    paths: [".github/distro.sh", ".github/workflows/release.yml", "examples/package.rs"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +38,7 @@ jobs:
       - run: |
           targets="x86_64-unknown-linux-musl i686-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf"
           rustup toolchain install stable --profile minimal --no-self-update
+          # shellcheck disable=SC2086
           rustup target add $targets
           mkdir out
           for target in $targets; do

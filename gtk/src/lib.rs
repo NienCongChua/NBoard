@@ -169,6 +169,9 @@ struct State {
     // Firefox reports a stale caret after our synthetic BackSpace: CLICKS
     // at that edit. Until a click or a caret key, trust the local field.
     moz_local: Cell<Option<usize>>,
+    // Firefox: the text before the caret after the last letter, the text
+    // behind it before that letter, and CLICKS. See `completed`.
+    moz_typed: RefCell<Option<(String, String, usize)>>,
 }
 
 impl Default for State {
@@ -200,6 +203,7 @@ impl Default for State {
             ticked: Cell::new(None),
             splits: Cell::new(nil()),
             moz_local: Cell::new(None),
+            moz_typed: RefCell::default(),
         }
     }
 }
@@ -303,6 +307,7 @@ unsafe extern "C" fn leave(ctx: Ptr) {
     state(ctx).deferred.borrow_mut().clear();
     state(ctx).select_all_until.set(None);
     state(ctx).completion.set(None);
+    state(ctx).moz_typed.take();
     state(ctx).input.borrow_mut().clear();
 }
 
@@ -577,6 +582,9 @@ unsafe fn process(
     if moz && !matches!(k, Key::Char(_) | Key::Backspace | Key::Break) {
         s.moz_local.set(None);
     }
+    if !matches!(k, Key::Char(_)) {
+        s.moz_typed.take();
+    }
     // After our synthetic BackSpace Firefox can report the right text with
     // its caret too far right, for as long as nothing else moves it. A
     // tone key in a clicked word ("đâ|y", f, z) then deleted the wrong
@@ -652,7 +660,28 @@ unsafe fn process(
             return false;
         }
     }
-    apply(ctx, event, s, edit, known, web)
+    let typed = match k {
+        Key::Char(c) if moz => typed_text(ctx, &edit, c),
+        _ => None,
+    };
+    let consumed = apply(ctx, event, s, edit, known, web);
+    s.moz_typed.replace(typed);
+    consumed
+}
+
+// What `completed` compares the next report with.
+unsafe fn typed_text(ctx: Ptr, edit: &nboard::Edit, c: char) -> Option<(String, String, usize)> {
+    let mut typed = None;
+    surrounding(ctx, |left, right, _| {
+        let kept = left.chars().count().saturating_sub(edit.remove);
+        let mut now: String = left.chars().take(kept).collect();
+        now.push_str(&edit.text);
+        if edit.forward {
+            now.push(c);
+        }
+        typed = Some((now, right.to_owned(), CLICKS.load(Relaxed)));
+    });
+    typed
 }
 
 // `left` ends with `typed`, which does not go on with an older word.
@@ -769,7 +798,7 @@ unsafe fn apply(
         // is still busy, so it gets BackSpace like WebKitGTK. See moz_local.
         let deleted = if web {
             let done = if moz {
-                moz_delete(ctx, w, event, n)
+                moz_delete(ctx, s, w, event, n)
             } else {
                 web_delete(w, event, n)
             };
@@ -1110,9 +1139,9 @@ unsafe fn terminal(w: Ptr, edit: &nboard::Edit) -> bool {
 
 // Firefox's address bar completes a typed prefix and selects the rest. A
 // BackSpace removes only that rest, so "do" + w became "doơ". The bar runs in
-// this process and reports at once whether the letter before the caret is
-// still there. A page answers later and never matches this pattern.
-unsafe fn moz_delete(ctx: Ptr, w: Ptr, event: Ptr, n: i32) -> bool {
+// this process. Before Firefox 162 it reports at once whether the letter before
+// the caret is still there. A page answers later and never matches this pattern.
+unsafe fn moz_delete(ctx: Ptr, s: &State, w: Ptr, event: Ptr, n: i32) -> bool {
     let report = || {
         let mut found = None;
         surrounding(ctx, |left, right, _| {
@@ -1121,6 +1150,12 @@ unsafe fn moz_delete(ctx: Ptr, w: Ptr, event: Ptr, n: i32) -> bool {
         found
     };
     let before = report();
+    let typed = s.moz_typed.take();
+    if let (Some(typed), Some((left, right))) = (&typed, &before) {
+        if completed(typed, left, right, CLICKS.load(Relaxed)) {
+            return web_delete(w, event, n + 1);
+        }
+    }
     if !web_delete(w, event, 1) {
         return false;
     }
@@ -1133,6 +1168,13 @@ unsafe fn moz_delete(ctx: Ptr, w: Ptr, event: Ptr, n: i32) -> bool {
         _ => n - 1,
     };
     rest == 0 || web_delete(w, event, rest)
+}
+
+// Text behind the caret stays the same while letters are typed before it. A
+// completion is used up letter by letter, or was not there before.
+fn completed(typed: &(String, String, usize), left: &str, right: &str, clicks: usize) -> bool {
+    let (expected, behind, clicked) = typed;
+    !right.is_empty() && right != behind && left == expected && clicks == *clicked
 }
 
 // WebKitGTK versions that don't implement delete-surrounding still accept
@@ -1175,7 +1217,22 @@ unsafe fn web_delete(w: Ptr, event: Ptr, n: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::restore_spaces;
+    use super::{completed, restore_spaces};
+
+    #[test]
+    fn only_a_completion_changes_behind_the_caret() {
+        let typed = |left: &str, right: &str| (left.to_owned(), right.to_owned(), 1);
+        assert!(completed(&typed("d", ""), "d", "ocs.vn/", 1));
+        assert!(completed(&typed("do", "ocs.vn/"), "do", "cs.vn/", 1));
+        // Letters typed inside a word or between brackets.
+        assert!(!completed(&typed("đâ", "y"), "đâ", "y", 1));
+        assert!(!completed(&typed("(a", ")"), "(a", ")", 1));
+        // The caret moved meanwhile, or the report is late.
+        assert!(!completed(&typed("đây", ""), "đâ", "y", 1));
+        assert!(!completed(&typed("d", ""), "d", "ocs.vn/", 2));
+        assert!(!completed(&typed("do", "ocs.vn/"), "d", "ocs.vn/", 1));
+        assert!(!completed(&typed("do", ""), "do", "", 1));
+    }
 
     #[test]
     fn spaces_left_out_before_the_caret_are_kept() {

@@ -228,7 +228,7 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 | --- | --- | --- |
 | GTK 2, 3, 4 (xed, gedit, LibreOffice) | Mô-đun GTK của NBoard | xed, LibreOffice Writer và Calc 24.2 |
 | Chromium, Brave, Edge, Vivaldi, Electron | Mô-đun GTK và giao diện trợ năng ATK | Chromium 152 đến 159 |
-| Firefox, Thunderbird | Mô-đun GTK | Firefox 152 |
+| Firefox, Thunderbird | Mô-đun GTK | Firefox 152 đến 162 |
 | VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125.1 |
 | Terminal VTE (GNOME Terminal, xfce4-terminal) | Mô-đun GTK | xfce4-terminal |
 | WebKitGTK 6 | Mô-đun GTK 4 | WebKitGTK 6 |
