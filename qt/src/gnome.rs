@@ -1,0 +1,961 @@
+//! The input-method service of a GNOME session. GNOME Shell passes every key
+//! of every Wayland application to the bus named in `~/.config/ibus/bus`, and
+//! this process is that bus: no IBus daemon, engine or library takes part.
+//!
+//! Mutter turns "delete n characters" into bytes with its own copy of the
+//! field, so an edit must not start before the application has confirmed the
+//! last one. Keys wait in a queue meanwhile, a few milliseconds each.
+use super::*;
+use editing::Editor;
+use nboard::compose::{Composer, Step};
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::MutexGuard;
+
+#[allow(dead_code)]
+#[path = "../../wayland/src/editing.rs"]
+mod editing;
+
+system_api! {
+    g_dbus_server_new_sync: unsafe extern "C" fn(Str,i32,Str,P,P,P)->P,
+    g_dbus_server_start: unsafe extern "C" fn(P),
+    g_bus_get_sync: unsafe extern "C" fn(i32,P,P)->P,
+    g_dbus_generate_guid: unsafe extern "C" fn()->Str,
+    g_dbus_message_new_signal: unsafe extern "C" fn(Str,Str,Str)->P,
+    g_dbus_message_new_method_error_literal: unsafe extern "C" fn(P,Str,Str)->P,
+    g_dbus_message_set_sender: unsafe extern "C" fn(P,Str),
+    g_dbus_message_get_interface: unsafe extern "C" fn(P)->Str,
+    g_signal_connect_data: unsafe extern "C" fn(P,Str,P,P,P,i32)->usize,
+    g_object_ref: unsafe extern "C" fn(P)->P,
+    g_variant_get_variant: unsafe extern "C" fn(P)->P,
+    g_variant_parse: unsafe extern "C" fn(P,Str,P,P,P)->P,
+    g_timeout_add: unsafe extern "C" fn(u32,unsafe extern "C" fn(P)->i32,P)->u32,
+    g_main_loop_new: unsafe extern "C" fn(P,i32)->P,
+    g_main_loop_run: unsafe extern "C" fn(P),
+}
+static GIO: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+fn gio() -> &'static Api {
+    GIO.get().expect("GIO initialized before dispatch")
+}
+
+/// How long an application may take to report the effect of a key that cannot
+/// be predicted, such as Enter.
+const SETTLE: Duration = Duration::from_millis(60);
+
+/// Firefox reports the old text right after an edit and the new one only with
+/// the next text it gets. When an edit waits, an empty text asks for it.
+const ASK: Duration = Duration::from_millis(5);
+
+struct Press {
+    msg: P,
+    sym: u32,
+    code: u32,
+    state: u32,
+}
+struct Field {
+    owner: u64,
+    bus: P,
+    path: CString,
+    /// GNOME Shell and GTK count characters, Qt counts UTF-16 units.
+    utf16: bool,
+    shell: bool,
+    /// The bridge to X11 programs passes a key on before the text ahead of it.
+    bridge: bool,
+    editor: Editor,
+    /// Typed while Vietnamese was off.
+    typed: Session,
+    composer: Composer,
+    /// The key just handled ended a composed word.
+    typed_out: bool,
+    /// The field reports its text.
+    surrounding: bool,
+    text: Option<(String, u32, u32)>,
+    protected: bool,
+    queue: VecDeque<Press>,
+    deadline: Option<Instant>,
+    /// The application has not reported the predicted text yet.
+    pending: bool,
+    /// The last edit kept the length of the text. Firefox does not notice
+    /// such an edit and goes on reporting the text before it.
+    even: bool,
+    /// The next edit goes by the bytes of the text reported last.
+    blind: bool,
+    /// How often it was asked for its text, and whether it said anything.
+    asked: u32,
+    heard: bool,
+    /// It reported its text when asked for it.
+    answers: bool,
+    /// It says nothing at all about such an edit, as Qt 6 does.
+    shy: bool,
+    /// It reported its text once and then never again.
+    mute: bool,
+    /// The last key did something unpredictable: any new report counts.
+    settle: bool,
+}
+#[derive(Default)]
+struct Service {
+    next: u64,
+    names: HashMap<String, u64>,
+    fields: HashMap<String, Field>,
+    engine: String,
+    off: bool,
+}
+// GIO objects may be used from any thread.
+unsafe impl Send for Field {}
+static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
+fn service() -> MutexGuard<'static, Option<Service>> {
+    SERVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn send(bus: P, msg: P, sender: Str) {
+    (gio().g_dbus_message_set_sender)(msg, sender);
+    (api().g_dbus_connection_send_message)(bus, msg, 0, nil(), nil());
+    (api().g_object_unref)(msg);
+}
+unsafe fn reply(bus: P, msg: P, sender: Str, body: P) {
+    let answer = (api().g_dbus_message_new_method_reply)(msg);
+    if !body.is_null() {
+        (api().g_dbus_message_set_body)(answer, body);
+    }
+    send(bus, answer, sender);
+}
+const OWN: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b":1.0\0") };
+
+unsafe fn ibus_text(text: &str) -> Option<P> {
+    let text = CString::new(text).ok()?;
+    let attrs = (api().g_variant_new)(c!("(sa{sv}av)"), c!("IBusAttrList"), nil(), nil());
+    Some((api().g_variant_new)(
+        c!("(sa{sv}sv)"),
+        c!("IBusText"),
+        nil(),
+        text.as_ptr(),
+        attrs,
+    ))
+}
+
+/// A byte offset in `text` for a position the client counts its own way.
+fn offset(text: &str, position: u32, utf16: bool) -> Option<u32> {
+    let index = if utf16 {
+        utf16_index(text, position)?
+    } else {
+        let mut ends = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+        ends.nth(position as usize)?
+    };
+    u32::try_from(index).ok()
+}
+
+/// Mutter still has the text `old` while `real` stands before the caret: how
+/// many characters of `old` have as many bytes as the last `count` of `real`,
+/// or as a few more, which are then typed again.
+fn align(old: &str, real: &str, count: usize) -> Option<(usize, String)> {
+    let mut ends = real.char_indices().rev().map(|(i, _)| i);
+    let start = ends.clone().nth(count.checked_sub(1)?)?;
+    let left = ends.find(|&left| {
+        let cut = old.len().checked_sub(real.len() - left);
+        left <= start && cut.is_some_and(|cut| old.is_char_boundary(cut))
+    })?;
+    let cut = old.len() - (real.len() - left);
+    Some((old[cut..].chars().count(), real[left..start].to_owned()))
+}
+
+impl Field {
+    unsafe fn signal(&self, name: Str, body: P) {
+        let interface = c!("org.freedesktop.IBus.InputContext");
+        let msg = (gio().g_dbus_message_new_signal)(self.path.as_ptr(), interface, name);
+        if !body.is_null() {
+            (api().g_dbus_message_set_body)(msg, body);
+        }
+        send(self.bus, msg, OWN.as_ptr());
+    }
+    unsafe fn commit(&self, text: &str) {
+        if let Some(value) = ibus_text(text).filter(|_| !text.is_empty()) {
+            self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
+        }
+    }
+    unsafe fn delete(&self, count: usize) {
+        if count > 0 {
+            let body = (api().g_variant_new)(c!("(iu)"), -(count as i32), count as u32);
+            self.signal(c!("DeleteSurroundingText"), body);
+        }
+    }
+    unsafe fn preedit(&self, text: &str) {
+        let Some(value) = ibus_text(text) else { return };
+        let (end, shown) = (text.chars().count() as u32, i32::from(!text.is_empty()));
+        // The client commits what is left when the field loses the keyboard.
+        let body = (api().g_variant_new)(c!("(vubu)"), value, end, shown, 1u32);
+        self.signal(c!("UpdatePreeditTextWithMode"), body);
+        if !self.shell {
+            let Some(value) = ibus_text(text) else { return };
+            let body = (api().g_variant_new)(c!("(vub)"), value, end, shown);
+            self.signal(c!("UpdatePreeditText"), body);
+        }
+    }
+    unsafe fn answer(&self, press: Press, taken: bool) {
+        let body = (api().g_variant_new)(c!("(b)"), i32::from(taken));
+        reply(self.bus, press.msg, OWN.as_ptr(), body);
+        (api().g_object_unref)(press.msg);
+    }
+    fn forget(&mut self) {
+        self.editor.reset();
+        self.composer.forget();
+        self.typed.clear();
+        self.deadline = None;
+        self.pending = false;
+        self.settle = false;
+        self.asked = 0;
+        self.heard = false;
+        self.even = false;
+        self.blind = false;
+    }
+    /// The time to wait for a report is over.
+    unsafe fn expire(&mut self) {
+        self.deadline = None;
+        if self.settle || !self.pending {
+            return;
+        }
+        if self.heard {
+            if self.even && self.asked > 2 {
+                // What it still counts by has as many characters.
+                self.pending = false;
+                self.asked = 0;
+                self.heard = false;
+            } else if self.asked > 10 {
+                self.give_up();
+            }
+        } else if self.asked > 12 {
+            self.mute = true;
+            self.surrounding = false;
+            self.forget();
+        } else {
+            let patience = match (self.shy, self.even) {
+                (true, true) => 0,
+                (true, false) => 3,
+                _ => 6,
+            };
+            // One that ever answered is only slow now.
+            self.blind = !self.answers && self.asked > patience;
+        }
+    }
+    unsafe fn until(&mut self, limit: Duration) {
+        self.deadline = Some(Instant::now() + limit);
+        (gio().g_timeout_add)(limit.as_millis() as u32 + 1, tick, nil());
+    }
+    /// An edit waits for the application to confirm the previous one.
+    unsafe fn ask(&mut self) {
+        if self.asked > 0 {
+            if let Some(value) = ibus_text("") {
+                self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
+            }
+        }
+        self.asked += 1;
+        self.until(ASK * (1 << (self.asked - 1).min(5)));
+    }
+    /// The field changed. Returns whether queued keys may go on.
+    fn report(&mut self, text: String, cursor: u32, anchor: u32) -> bool {
+        // An address bar completes the typed prefix and selects the rest.
+        let completed = cursor != anchor
+            && cursor.max(anchor) as usize == text.len()
+            && cursor.min(anchor) > 0
+            && self
+                .editor
+                .confirmed(&text, cursor.min(anchor), cursor.min(anchor));
+        let (cursor, anchor) = if completed {
+            (cursor.min(anchor), cursor.min(anchor))
+        } else {
+            (cursor, anchor)
+        };
+        let known = self.editor.confirmed(&text, cursor, anchor);
+        let late = self.editor.echoes(&text, cursor, anchor);
+        let report = Some((text, cursor, anchor));
+        let new = self.text != report;
+        self.heard = self.asked > 1;
+        self.answers |= self.heard && !self.shy;
+        if new && self.pending {
+            // It is catching up. Start counting again.
+            self.asked = self.asked.min(1);
+        }
+        self.blind = false;
+        self.shy &= !self.even;
+        self.even &= !new;
+        self.text = report;
+        if self.settle && !new {
+            return self.deadline.is_none();
+        }
+        // Neither expected nor said before: something else changed the text.
+        if known || !self.pending || (new && !late) {
+            self.give_up();
+        }
+        self.deadline.is_none()
+    }
+    /// What the application last said counts, predicted or not.
+    fn give_up(&mut self) {
+        self.deadline = None;
+        self.pending = false;
+        self.settle = false;
+        self.asked = 0;
+        self.heard = false;
+        self.even = false;
+        self.blind = false;
+        if let Some((text, cursor, anchor)) = &self.text {
+            self.editor.press_plain();
+            self.editor.sync(text, *cursor, *anchor);
+        } else {
+            self.editor.reset();
+        }
+    }
+    /// Returns `false` if the application must report its text first.
+    unsafe fn replace(&mut self, real: &str, count: usize, text: &str) -> bool {
+        if !self.pending || count == 0 {
+            self.delete(count);
+            self.commit(text);
+            return true;
+        }
+        if self.blind {
+            let old = self.text.as_ref();
+            let old = old.and_then(|(text, caret, _)| text.get(..*caret as usize));
+            if let Some((count, again)) = old.and_then(|old| align(old, real, count)) {
+                self.delete(count);
+                self.commit(&(again + text));
+                self.shy = true;
+                self.blind = false;
+                self.asked = 0;
+                return true;
+            }
+            // A caret that moves for a moment makes Qt report.
+            self.preedit(" ");
+            self.preedit("");
+        }
+        self.ask();
+        false
+    }
+    /// Returns whether the key was consumed, or `None` if it has to wait.
+    unsafe fn press(&mut self, sym: u32, state: u32, off: &mut bool) -> Option<bool> {
+        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || self.protected {
+            return Some(false);
+        }
+        if sym == 32 && state & 13 == 4 {
+            *off = !*off;
+            let step = self.composer.take();
+            self.preedit("");
+            self.commit(&step);
+            let mut typed = std::mem::take(&mut self.typed);
+            if !*off && self.surrounding {
+                let (before, words) = (self.editor.clone(), typed.clone());
+                if let Some(action) = self.editor.rescue(&mut typed) {
+                    if !self.replace(before.left(), action.count, &action.text) {
+                        self.editor = before;
+                        self.typed = words;
+                        *off = true;
+                        return None;
+                    }
+                    self.pending = true;
+                }
+            }
+            nboard::settings::toggled("", !*off);
+            return Some(true);
+        }
+        let key = Key::from_sym(sym, state);
+        if *off {
+            self.typed.observe(key);
+            self.editor.press_plain();
+            return Some(false);
+        }
+        if !self.surrounding {
+            if self.composer.vim_command(key) {
+                return Some(false);
+            }
+            let Step {
+                commit,
+                show,
+                consumed,
+            } = self.composer.key(key);
+            if !commit.is_empty() {
+                self.typed_out = true;
+                self.preedit("");
+                self.commit(&commit);
+            }
+            self.preedit(&show);
+            return Some(consumed);
+        }
+        let typing = matches!(key, Key::Char(_) | Key::Backspace);
+        if !typing && self.pending && !self.blind {
+            self.ask();
+            return None;
+        }
+        if self.editor.vim_command(key) {
+            self.settle = true;
+            self.until(SETTLE);
+            return Some(false);
+        }
+        // Mutter deletes by its own copy of the text, so an edit has to know
+        // that copy. Everything else need not wait.
+        let before = self.editor.clone();
+        let action = self.editor.press(key);
+        if !self.replace(before.left(), action.count, &action.text) {
+            self.editor = before;
+            return None;
+        }
+        if typing {
+            self.pending = true;
+            self.settle = false;
+            self.even = action.count > 0 && self.editor.length() == before.length();
+        } else {
+            self.settle = true;
+            self.until(SETTLE);
+        }
+        Some(!action.forward)
+    }
+    unsafe fn drain(&mut self, off: &mut bool) {
+        while self.deadline.is_none() {
+            let Some(press) = self.queue.pop_front() else {
+                return;
+            };
+            self.typed_out = false;
+            let Some(mut taken) = self.press(press.sym, press.state, off) else {
+                self.queue.push_front(press);
+                return;
+            };
+            if self.bridge && self.typed_out && !taken {
+                let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
+                self.signal(c!("ForwardKeyEvent"), body);
+                taken = true;
+            }
+            self.answer(press, taken);
+        }
+    }
+    /// The keyboard leaves this field: let the queued keys go untouched.
+    unsafe fn flush(&mut self) {
+        while let Some(press) = self.queue.pop_front() {
+            self.answer(press, false);
+        }
+        self.forget();
+        self.text = None;
+        self.surrounding = false;
+        self.mute = false;
+        self.shy = false;
+        self.answers = false;
+    }
+}
+
+unsafe extern "C" fn tick(_: P) -> i32 {
+    if let Some(all) = service().as_mut() {
+        let now = Instant::now();
+        for field in all.fields.values_mut() {
+            if field.deadline.is_some_and(|d| d <= now) {
+                field.expire();
+                field.drain(&mut all.off);
+            }
+        }
+    }
+    0
+}
+
+unsafe fn string(value: P) -> String {
+    CStr::from_ptr((api().g_variant_get_string)(value, nil()))
+        .to_string_lossy()
+        .into_owned()
+}
+/// The strings at the start of the arguments of a call.
+unsafe fn strings(args: P) -> Vec<String> {
+    let count = if args.is_null() {
+        0
+    } else {
+        (api().g_variant_n_children)(args)
+    };
+    let mut all = Vec::new();
+    for i in 0..count {
+        let child = (api().g_variant_get_child_value)(args, i);
+        let text = (api().g_variant_is_of_type)(child, c!("s")) != 0;
+        if text {
+            all.push(string(child));
+        }
+        (api().g_variant_unref)(child);
+        if !text {
+            break;
+        }
+    }
+    all
+}
+unsafe fn parse(text: &str) -> P {
+    CString::new(text).map_or(nil(), |t| {
+        (gio().g_variant_parse)(nil(), t.as_ptr(), nil(), nil(), nil())
+    })
+}
+
+/// What the message bus itself answers. `None` is an unknown name.
+unsafe fn bus_call(all: &mut Service, id: u64, member: &str, args: P) -> Option<P> {
+    let name = strings(args).into_iter().next().unwrap_or_default();
+    let number = |n: u32| (api().g_variant_new)(c!("(u)"), n);
+    let owner = |all: &Service| {
+        if name == "org.freedesktop.IBus" {
+            Some(":1.0".to_owned())
+        } else if name == "org.freedesktop.DBus" || name.starts_with(':') {
+            Some(name.clone())
+        } else {
+            all.names.get(&name).map(|id| format!(":1.{id}"))
+        }
+    };
+    Some(match member {
+        "Hello" => parse(&format!("(':1.{id}',)")),
+        "RequestName" => {
+            all.names.insert(name, id);
+            number(1)
+        }
+        "ReleaseName" => {
+            all.names.remove(&name);
+            number(1)
+        }
+        "GetNameOwner" => parse(&format!("('{}',)", owner(all)?)),
+        "NameHasOwner" => (api().g_variant_new)(c!("(b)"), i32::from(owner(all).is_some())),
+        "StartServiceByName" => {
+            owner(all)?;
+            number(2)
+        }
+        "ListNames" => parse("(['org.freedesktop.DBus', 'org.freedesktop.IBus', ':1.0'],)"),
+        "GetId" => parse("('0123456789abcdef0123456789abcdef',)"),
+        "AddMatch" | "RemoveMatch" => nil(),
+        _ => return None,
+    })
+}
+
+fn engine(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || ":_-.".contains(*c))
+        .collect();
+    let layout = name.split(':').nth(1).unwrap_or("us");
+    format!(
+        "<('IBusEngineDesc', @a{{sv}} {{}}, '{name}', 'NBoard', 'NBoard', 'vi', 'MITNC', 'NBoard', \
+         'input-keyboard', '{layout}', uint32 50, '', '', '', '', '', '', '', '')>"
+    )
+}
+fn property(all: &Service, name: &str) -> Option<String> {
+    let current = if all.engine.is_empty() {
+        "xkb:us::eng"
+    } else {
+        &all.engine
+    };
+    Some(match name {
+        "Engines" => format!("<[{}]>", engine("xkb:us::eng")),
+        "ActiveEngines" => "<@av []>".into(),
+        "GlobalEngine" => format!("<{}>", engine(current)),
+        "EmbedPreeditText" => "<true>".into(),
+        "PostProcessKeyEvent" => "<@a(yv) []>".into(),
+        _ => return None,
+    })
+}
+
+unsafe fn properties(all: &mut Service, id: u64, path: &str, member: &str, args: P) -> Option<P> {
+    let names = strings(args);
+    let context = path.contains("InputContext");
+    match (member, names.get(1).map(String::as_str)) {
+        ("Get", Some(name)) => Some(parse(&format!("({},)", property(all, name)?))),
+        ("GetAll", _) => {
+            let list: &[&str] = if context {
+                &["PostProcessKeyEvent"]
+            } else {
+                &[
+                    "Engines",
+                    "ActiveEngines",
+                    "GlobalEngine",
+                    "EmbedPreeditText",
+                ]
+            };
+            let mut text = String::new();
+            for name in list {
+                let _ = write!(text, "'{name}': {}, ", property(all, name)?);
+            }
+            Some(parse(&format!("({{{text}}},)")))
+        }
+        ("Set", Some(name)) => {
+            let boxed = (api().g_variant_get_child_value)(args, 2);
+            let value = (gio().g_variant_get_variant)(boxed);
+            if name == "GlobalEngine" && (api().g_variant_is_of_type)(value, c!("s")) != 0 {
+                all.engine = string(value);
+            } else if name == "ContentType" && (api().g_variant_is_of_type)(value, c!("(uu)")) != 0
+            {
+                if let Some(field) = all.fields.get_mut(path).filter(|f| f.owner == id) {
+                    let (mut purpose, mut hints) = (0u32, 0u32);
+                    (api().g_variant_get)(value, c!("(uu)"), &mut purpose, &mut hints);
+                    protect(field, purpose, hints);
+                }
+            }
+            (api().g_variant_unref)(value);
+            (api().g_variant_unref)(boxed);
+            Some(nil())
+        }
+        _ => None,
+    }
+}
+fn protect(field: &mut Field, purpose: u32, hints: u32) {
+    // Digits, numbers, telephone numbers, passwords and PINs; private text.
+    let protected = matches!(purpose, 2..=4 | 8 | 9) || hints & 2048 != 0;
+    if protected && !field.protected {
+        field.forget();
+        field.text = None;
+    }
+    field.protected = protected;
+}
+
+unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
+    let (mut value, mut cursor, mut anchor) = (nil(), 0u32, 0u32);
+    (api().g_variant_get)(args, c!("(vuu)"), &mut value, &mut cursor, &mut anchor);
+    let mut text = None;
+    if (api().g_variant_is_container)(value) != 0 && (api().g_variant_n_children)(value) >= 3 {
+        let child = (api().g_variant_get_child_value)(value, 2);
+        if (api().g_variant_is_of_type)(child, c!("s")) != 0 {
+            text = Some(string(child));
+        }
+        (api().g_variant_unref)(child);
+    }
+    (api().g_variant_unref)(value);
+    let text = text.filter(|_| !field.protected && !field.mute)?;
+    // Editable web pages end a line with a no-break space.
+    let text = text.replace('\u{a0}', " ");
+    let cursor = offset(&text, cursor, field.utf16)?;
+    let anchor = offset(&text, anchor, field.utf16)?;
+    if !field.surrounding {
+        field.surrounding = true;
+        let rest = field.composer.take();
+        if !rest.is_empty() {
+            field.preedit("");
+            field.commit(&rest);
+        }
+    }
+    Some(field.report(text, cursor, anchor))
+}
+
+/// `Err(())` keeps the call open: a queued key is answered later.
+unsafe fn call(
+    all: &mut Service,
+    bus: P,
+    id: u64,
+    msg: P,
+    path: &str,
+    member: &str,
+) -> Result<Option<P>, ()> {
+    let args = (api().g_dbus_message_get_body)(msg);
+    let has = |ty: Str| !args.is_null() && (api().g_variant_is_of_type)(args, ty) != 0;
+    match member {
+        "CreateInputContext" => {
+            all.next += 1;
+            let path = format!("/org/freedesktop/IBus/InputContext_{}", all.next);
+            let client = strings(args).into_iter().next().unwrap_or_default();
+            let field = Field {
+                owner: id,
+                bus,
+                path: CString::new(path.as_str()).unwrap_or_default(),
+                utf16: client.starts_with('Q'),
+                shell: client == "gnome-shell",
+                bridge: client == "xim",
+                editor: Editor::default(),
+                typed: Session::default(),
+                composer: Composer::default(),
+                typed_out: false,
+                surrounding: false,
+                text: None,
+                protected: false,
+                queue: VecDeque::new(),
+                deadline: None,
+                pending: false,
+                even: false,
+                blind: false,
+                asked: 0,
+                heard: false,
+                answers: false,
+                shy: false,
+                mute: false,
+                settle: false,
+            };
+            let body = parse(&format!("(objectpath '{path}',)"));
+            all.fields.insert(path, field);
+            return Ok(Some(body));
+        }
+        "GetAddress" => return Ok(Some(parse("('',)"))),
+        "GetGlobalEngine" => return Ok(Some(parse(&format!("({},)", engine(&all.engine))))),
+        "SetGlobalEngine" => {
+            all.engine = strings(args).into_iter().next().unwrap_or_default();
+            return Ok(Some(nil()));
+        }
+        "ListEngines" | "ListActiveEngines" | "GetEnginesByNames" => {
+            return Ok(Some(parse(&format!("([{}],)", engine("xkb:us::eng")))))
+        }
+        "GetUseSysLayout" | "GetUseGlobalEngine" | "IsGlobalEngineEnabled" => {
+            return Ok(Some(parse("(true,)")))
+        }
+        "RegisterComponent" | "Exit" | "PreloadEngines" => return Ok(Some(nil())),
+        _ => {}
+    }
+    let off = &mut all.off;
+    let Some(field) = all.fields.get_mut(path).filter(|f| f.owner == id) else {
+        return Ok(None);
+    };
+    match member {
+        "ProcessKeyEvent" if has(c!("(uuu)")) => {
+            let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
+            (api().g_variant_get)(args, c!("(uuu)"), &mut sym, &mut code, &mut state);
+            field.queue.push_back(Press {
+                msg: (gio().g_object_ref)(msg),
+                sym,
+                code,
+                state,
+            });
+            field.drain(off);
+            return Err(());
+        }
+        "SetSurroundingText" if has(c!("(vuu)")) => {
+            if surrounding(field, args) == Some(true) {
+                field.drain(off);
+            }
+        }
+        "SetContentType" if has(c!("(uu)")) => {
+            let (mut purpose, mut hints) = (0u32, 0u32);
+            (api().g_variant_get)(args, c!("(uu)"), &mut purpose, &mut hints);
+            protect(field, purpose, hints);
+        }
+        // Also after a daemon was replaced, when the focus does not change.
+        "SetCapabilities" if !field.surrounding => {
+            field.signal(c!("RequireSurroundingText"), nil());
+        }
+        "FocusIn" | "FocusInId" => {
+            field.flush();
+            field.editor.focus();
+            field.signal(c!("RequireSurroundingText"), nil());
+        }
+        "FocusOut" => field.flush(),
+        "Reset" if !field.surrounding => {
+            // The client commits the preedit text itself.
+            field.composer.forget();
+        }
+        "Destroy" => {
+            field.flush();
+            all.fields.remove(path);
+        }
+        _ => {}
+    }
+    Ok(Some(nil()))
+}
+
+unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
+    if incoming == 0 || (api().g_dbus_message_get_message_type)(msg) != 1 {
+        return msg;
+    }
+    let text = |p: Str| {
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    };
+    let path = text((api().g_dbus_message_get_path)(msg));
+    let interface = text((gio().g_dbus_message_get_interface)(msg));
+    let member = text((api().g_dbus_message_get_member)(msg));
+    let id = data as u64;
+    let mut guard = service();
+    let Some(all) = guard.as_mut() else {
+        return msg;
+    };
+    let args = (api().g_dbus_message_get_body)(msg);
+    let (sender, result) = if interface == "org.freedesktop.DBus" {
+        (
+            c!("org.freedesktop.DBus"),
+            Ok(bus_call(all, id, &member, args)),
+        )
+    } else if interface == "org.freedesktop.DBus.Properties" {
+        (OWN.as_ptr(), Ok(properties(all, id, &path, &member, args)))
+    } else {
+        (OWN.as_ptr(), call(all, bus, id, msg, &path, &member))
+    };
+    match result {
+        Ok(Some(body)) => reply(bus, msg, sender, body),
+        Ok(None) => {
+            let error = (gio().g_dbus_message_new_method_error_literal)(
+                msg,
+                c!("org.freedesktop.DBus.Error.NameHasNoOwner"),
+                c!("Unknown"),
+            );
+            send(bus, error, sender);
+        }
+        Err(()) => {}
+    }
+    drop(guard);
+    (api().g_object_unref)(msg);
+    nil()
+}
+unsafe extern "C" fn nothing(_: P) {}
+
+unsafe extern "C" fn closed(bus: P, _: i32, _: P, data: P) {
+    let id = data as u64;
+    if let Some(all) = service().as_mut() {
+        all.fields.retain(|_, f| {
+            if f.owner == id {
+                for press in f.queue.drain(..) {
+                    (api().g_object_unref)(press.msg);
+                }
+            }
+            f.owner != id
+        });
+        all.names.retain(|_, owner| *owner != id);
+    }
+    (api().g_object_unref)(bus);
+}
+unsafe extern "C" fn connected(_: P, bus: P, _: P) -> i32 {
+    let Some(id) = service().as_mut().map(|all| {
+        all.next += 1;
+        all.next
+    }) else {
+        return 0;
+    };
+    (gio().g_object_ref)(bus);
+    (api().g_dbus_connection_add_filter)(bus, filter, id as P, nothing);
+    (gio().g_signal_connect_data)(bus, c!("closed"), closed as P, id as P, nil(), 0);
+    1
+}
+
+/// Where clients of this session look for the address: one file for each
+/// display, named as libibus names them.
+fn address_files() -> Vec<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let Some(dir) = absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".config")))
+        .map(|d| d.join("ibus/bus"))
+    else {
+        return Vec::new();
+    };
+    let machine = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|f| fs::read_to_string(f).ok())
+        .unwrap_or_default();
+    let machine = machine.trim();
+    let wayland = env::var("WAYLAND_DISPLAY").ok();
+    let x11 = env::var("DISPLAY").ok().and_then(|d| {
+        let (_, number) = d.rsplit_once(':')?;
+        Some(number.split('.').next()?.to_owned())
+    });
+    [wayland, x11]
+        .into_iter()
+        .flatten()
+        .filter(|d| !d.is_empty() && !d.contains('/'))
+        .map(|d| dir.join(format!("{machine}-unix-{d}")))
+        .collect()
+}
+
+/// Ask the daemon that served this session until now to leave, as
+/// `ibus-daemon --replace` does. Only a process of that name is stopped.
+fn replace_daemon(file: &std::path::Path) {
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let pid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 1);
+    let Some(pid) = pid else { return };
+    let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if name.trim() == "ibus-daemon" {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    unsafe {
+        let _ = GIO.set(Api::load()?);
+        let files = address_files();
+        if files.is_empty() {
+            return Err(io::Error::other("No display"));
+        }
+        nboard::settings::watch("");
+        *service() = Some(Service {
+            off: !nboard::settings::starts_vietnamese(""),
+            ..Service::default()
+        });
+        let id = std::process::id();
+        let dir = directory(id, instance());
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let _guard = Private {
+            dir: dir.clone(),
+            bus: None,
+        };
+        let address = CString::new(format!("unix:path={}/bus", dir.display()))
+            .map_err(|_| io::Error::other("Invalid bus address"))?;
+        let guid = (gio().g_dbus_generate_guid)();
+        let server = (gio().g_dbus_server_new_sync)(address.as_ptr(), 0, guid, nil(), nil(), nil());
+        if server.is_null() {
+            return Err(io::Error::other("Cannot open the input bus"));
+        }
+        (gio().g_signal_connect_data)(
+            server,
+            c!("new-connection"),
+            connected as P,
+            nil(),
+            nil(),
+            0,
+        );
+        (gio().g_dbus_server_start)(server);
+        let text = format!(
+            "# NBoard serves the input method of this session.\nIBUS_ADDRESS={},guid={}\nIBUS_DAEMON_PID={id}\n",
+            address.to_string_lossy(),
+            CStr::from_ptr(guid).to_string_lossy()
+        );
+        for file in &files {
+            replace_daemon(file);
+            if let Some(dir) = file.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let new = file.with_extension(format!("new{id}"));
+            fs::write(&new, &text)?;
+            fs::rename(new, file)?;
+        }
+        // The desktop waits for this name, and no other daemon starts while
+        // it is taken: replace the owner, and let a newer NBoard replace this.
+        let session = (gio().g_bus_get_sync)(2, nil(), nil());
+        if !session.is_null() {
+            let name = (api().g_variant_new)(c!("(su)"), c!("org.freedesktop.IBus"), 7u32);
+            let answer = (api().g_dbus_connection_call_sync)(
+                session,
+                c!("org.freedesktop.DBus"),
+                c!("/org/freedesktop/DBus"),
+                c!("org.freedesktop.DBus"),
+                c!("RequestName"),
+                name,
+                std::ptr::null(),
+                0,
+                5000,
+                nil(),
+                nil(),
+            );
+            if !answer.is_null() {
+                (api().g_variant_unref)(answer);
+            }
+        }
+        (gio().g_main_loop_run)((gio().g_main_loop_new)(nil(), 0));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_copy_still_deletes_the_right_bytes() {
+        assert_eq!(align("hin", "hinh", 3), Some((3, String::new())));
+        assert_eq!(align("một da", "một dâ", 1), Some((2, String::new())));
+        assert_eq!(align("aơ", "aưn", 1), Some((2, "ư".into())));
+        assert_eq!(align("chữ tu", "chữ tư", 1), Some((2, String::new())));
+        assert_eq!(align("u", "ư", 1), None);
+        assert_eq!(align("dầu", "đầu", 2), Some((2, String::new())));
+    }
+
+    #[test]
+    fn positions_are_counted_as_the_client_counts() {
+        assert_eq!(offset("đầu", 2, false), Some("đầ".len() as u32));
+        assert_eq!(offset("🙂a", 1, false), Some(4));
+        assert_eq!(offset("🙂a", 2, true), Some(4));
+        assert_eq!(offset("a", 1, false), Some(1));
+        assert_eq!(offset("a", 2, false), None);
+    }
+}

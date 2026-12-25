@@ -919,6 +919,30 @@ pub unsafe fn run(home: &std::path::Path) {
         assert_eq!(selected_text(d), "đấu", "omnibox delay {delay} ms");
     }
     println!("PASS Chromium omnibox Backspace plus s at 30 and 120 ms");
+    for delay in [60, 5, 0] {
+        let typing = |keys: &str| {
+            for c in keys.chars() {
+                key(d, if c == '\x08' { 0xff08 } else { c as usize }, false);
+                sleep(delay);
+            }
+        };
+        key(d, 'l' as usize, true);
+        sleep(100);
+        typing("coongty \x08");
+        sleep(400);
+        assert_eq!(selected_text(d), "coongty", "undo, {delay} ms");
+        key(d, 'l' as usize, true);
+        sleep(100);
+        key(d, 0x20, true);
+        typing("tieengs vieetj");
+        sleep(400);
+        key(d, 0x20, true);
+        sleep(200);
+        typing(" nhes");
+        sleep(400);
+        assert_eq!(selected_text(d), "tiếng việt nhé", "rescue, {delay} ms");
+    }
+    println!("PASS Chromium undo and rescue");
     history_completion(d, w);
     key(d, 'q' as usize, true);
     XCloseDisplay(d);

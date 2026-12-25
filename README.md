@@ -5,7 +5,7 @@
 <h1 align="center">NBoard</h1>
 
 <p align="center">
-  <b>Bộ gõ tiếng Việt Telex cho Linux, viết bằng Rust</b><br>
+  <b>Bộ gõ tiếng Việt Telex và VNI cho Linux, viết bằng Rust</b><br>
   Gõ thẳng vào ô nhập, sửa được từ đã gõ, cài bằng một lệnh, không cần sudo.
 </p>
 
@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#cài-đặt">Cài đặt</a> ·
   <a href="#cách-gõ">Cách gõ</a> ·
+  <a href="#cài-đặt-kiểu-gõ-và-gõ-tắt">Tùy chỉnh</a> ·
   <a href="#ứng-dụng-được-hỗ-trợ">Ứng dụng</a> ·
   <a href="#đổi-qua-lại-với-ibus-hoặc-fcitx-5">IBus và Fcitx</a> ·
   <a href="#giới-hạn-đã-biết">Giới hạn</a> ·
@@ -38,7 +39,7 @@ Mở terminal và chạy lệnh sau bằng tài khoản thường, không dùng 
 curl -fsSL https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh
 ```
 
-Lệnh tự chọn gói hợp với máy, kiểm tra SHA-256, cài vào `~/.local` và đặt NBoard làm bộ gõ mặc định. Sau đó **đăng xuất rồi đăng nhập lại** là có thể gõ tiếng Việt. Máy không có `curl` có thể dùng lệnh sau:
+Lệnh tự chọn gói hợp với máy, kiểm tra SHA-256, cài vào `~/.local` và đặt NBoard làm bộ gõ mặc định. Trên GNOME (Fedora, Ubuntu, Debian…) với Wayland, gõ được tiếng Việt **ngay trong các ứng dụng đang mở**. Trên KDE Plasma và X11, **đăng xuất rồi đăng nhập lại**. Nếu chưa gõ được, chạy `~/.local/bin/nboard doctor` để biết lý do. Máy không có `curl` có thể dùng lệnh sau:
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh
@@ -50,18 +51,26 @@ wget -qO- https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh 
 <summary><b>English summary</b></summary>
 <br>
 
-NBoard is a Vietnamese Telex input method for Linux, written in Rust with no third-party crates. It commits text directly into the field as you type, and it can re-edit an existing word when the application reports the surrounding text. It supports GTK 2/3/4, Qt 5/6, Chromium and Electron, Firefox, VS Code, XIM applications such as Zed, and the Wayland input method protocols of KWin, Sway and Weston. Install it for the current user with the command above; it needs no root access and can be rolled back with `~/.local/bin/nboard rollback`.
+NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust with no third-party crates. It commits text directly into the field as you type, and it can re-edit an existing word when the application reports the surrounding text. It supports GTK 2/3/4, Qt 5/6, Chromium and Electron, Firefox, VS Code, XIM applications such as Zed, GNOME Shell on Wayland, and the Wayland input method protocols of KWin, Sway and Weston. It serves GNOME directly and needs neither the IBus daemon nor Fcitx. Install it for the current user with the command above; it needs no root access and can be rolled back with `~/.local/bin/nboard rollback`.
 
 </details>
 
 ## Tính năng
 
-- Telex đầy đủ: dấu thanh, dấu mũ, dấu râu, chữ đ, chữ hoa và các từ viết tắt như HĐQT.
+- Telex và VNI đầy đủ: dấu thanh, dấu mũ, dấu râu, chữ đ, chữ hoa và các từ viết tắt như HĐQT.
 - Ghi chữ thẳng vào ô nhập. Sửa lại từ đã gõ khi ứng dụng báo chữ quanh con trỏ.
-- Giữ chính tả tiếng Anh khi chuỗi phím không phải tiếng Việt hợp lệ, ví dụ `windows`.
+- Nhận ra tiếng Anh bằng danh sách từ và ngữ cảnh: `test case nayf` cho “test case này”, còn `ddi xe bus` và `cho con bus` cho “đi xe bus” và “cho con bú”.
+- Giữ nguyên đường dẫn, URL, email, tùy chọn dòng lệnh và tên biến như `getUserById`.
+- Sửa lỗi gõ khi bấm Space: thừa phím (`dduowjcd`), thiếu `n` (`nhuwg`), dính chữ (`coongty`).
+- Gõ tắt, nhập được tệp của UniKey và EVKey.
+- Cài đặt riêng cho từng ứng dụng, nhớ trạng thái bật tắt, chế độ Vim, và cửa sổ cài đặt.
+- Chuyển mã TCVN3 (.VnTime), VNI Windows và Unicode.
 - Hủy dấu bằng cách gõ lặp phím, sửa lỗi bấm nhầm phím cạnh nhau sau Backspace.
 - Hỗ trợ GTK, Qt, Chromium, Electron, Firefox, VS Code, terminal VTE, LibreOffice, WebKitGTK và ứng dụng X11 dùng XIM.
-- Hỗ trợ Wayland qua KWin, Sway và Weston.
+- Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway và Weston, không cần daemon của IBus hay Fcitx.
+- Bật tiếng Việt muộn vẫn kịp: gõ `tieengs`, bấm Ctrl+Space, chữ vừa gõ thành “tiếng”.
+- Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
+- `nboard doctor` chỉ ra vì sao một máy chưa gõ được.
 - Dùng chung máy với IBus hoặc Fcitx 5, đổi bằng cài đặt Input Method của hệ thống hoặc lệnh `nboard use`.
 - Cài theo tài khoản, không cần sudo, hoàn tác được.
 - Không đọc clipboard, không nghe phím toàn hệ thống, không gửi dữ liệu lên mạng.
@@ -102,13 +111,21 @@ Lệnh `make install` làm hai bước trên trong một lần. Bản tự biên
 
 ### Đặt làm bộ gõ mặc định
 
-Với LightDM và các phiên X11 có đọc `~/.xsessionrc`, chạy lệnh sau rồi đăng xuất và đăng nhập lại.
+Lệnh cài một dòng đã làm bước này. Nếu cài bằng cách khác, chạy lệnh sau.
 
 ~~~sh
 ~/.local/bin/nboard default
 ~~~
 
-Lệnh này sao lưu `~/.xsessionrc` vào `nboard-rust/login-backup` rồi thêm một khối cấu hình có đánh dấu. Sau khi đăng nhập lại, ứng dụng GTK dùng mô-đun NBoard, ứng dụng Qt dùng `nboard-qt` và ứng dụng XIM dùng `nboard-xim`. Trong terminal mới, `echo $GTK_IM_MODULE` sẽ in `nboard`.
+Lệnh tìm các môi trường desktop đang có và chỉ đổi cấu hình của tài khoản này:
+
+| Môi trường | Thay đổi | Có hiệu lực |
+| --- | --- | --- |
+| GNOME | Một dịch vụ người dùng của systemd ở `~/.config/systemd/user` | Ngay lập tức |
+| KDE Plasma (Wayland) | Mục `InputMethod` trong `~/.config/kwinrc`, có lưu lựa chọn cũ | Lần đăng nhập sau |
+| Phiên X11 | Khối có đánh dấu trong `~/.xsessionrc` (Debian, Ubuntu, Mint), `~/.xinputrc` (Fedora) hoặc `~/.xprofile` | Lần đăng nhập sau |
+
+Tệp đăng nhập cũ được sao lưu vào `nboard-rust/login-backup`. Trong phiên X11 sau khi đăng nhập lại, ứng dụng GTK dùng mô-đun NBoard, ứng dụng Qt dùng `nboard-qt` và ứng dụng XIM dùng `nboard-xim`. Trong terminal mới, `echo $GTK_IM_MODULE` sẽ in `nboard`.
 
 Trình cài không sửa `/etc/environment`, không gỡ gói của hệ thống và không cần sudo. Nếu chỉ muốn thử mà không đặt mặc định, mở mục **NBoard Telex** trong menu ứng dụng, hoặc dùng [lệnh mở từng ứng dụng](#mở-từng-ứng-dụng-bằng-nboard).
 
@@ -117,6 +134,7 @@ Trình cài không sửa `/etc/environment`, không gỡ gói của hệ thống
 | Mục đích | Lệnh |
 | --- | --- |
 | Xem trạng thái | `~/.local/bin/nboard status` |
+| Tìm lý do chưa gõ được | `~/.local/bin/nboard doctor` |
 | Tắt NBoard, bỏ cấu hình mặc định và trả lại bộ gõ cũ | `~/.local/bin/nboard rollback` |
 | Bật lại chế độ đã chọn trước đó | `~/.local/bin/nboard enable` |
 | Gỡ chương trình và lối mở | `~/.local/bin/nboard uninstall` |
@@ -130,7 +148,9 @@ Menu ứng dụng cũng có mục **NBoard – Tắt bộ gõ** và **NBoard –
 | <kbd>s</kbd> <kbd>f</kbd> <kbd>r</kbd> <kbd>x</kbd> <kbd>j</kbd> | sắc, huyền, hỏi, ngã, nặng |
 | <kbd>z</kbd> | bỏ dấu thanh |
 | <kbd>a</kbd><kbd>a</kbd> <kbd>a</kbd><kbd>w</kbd> <kbd>e</kbd><kbd>e</kbd> <kbd>o</kbd><kbd>o</kbd> <kbd>o</kbd><kbd>w</kbd> <kbd>u</kbd><kbd>w</kbd> <kbd>d</kbd><kbd>d</kbd> | â ă ê ô ơ ư đ |
-| <kbd>Ctrl</kbd> + <kbd>Space</kbd> | bật hoặc tắt Telex |
+| <kbd>Ctrl</kbd> + <kbd>Space</kbd> | bật hoặc tắt tiếng Việt |
+
+Với kiểu gõ VNI, các phím <kbd>1</kbd> đến <kbd>5</kbd> là sắc, huyền, hỏi, ngã, nặng, <kbd>6</kbd> là dấu mũ, <kbd>7</kbd> là dấu râu, <kbd>8</kbd> là ă, <kbd>9</kbd> là đ và <kbd>0</kbd> bỏ dấu thanh. Số đứng riêng như `2026` không đổi.
 
 Một số ví dụ:
 
@@ -150,9 +170,32 @@ Một số ví dụ:
 
 Space bắt đầu từ mới. Để sửa lại từ vừa gõ, xóa khoảng trắng sau từ hoặc đặt con trỏ sát từ đó.
 
-Khi một phím thanh vừa được dùng để hủy dấu, NBoard không khôi phục phím đó nếu gõ tiếp cùng ký tự. Vì vậy từ tiếng Anh có hai chữ cái giống nhau trùng phím thanh, như `Massachusetts`, có thể mất một chữ khi gõ nguyên văn. Hãy gõ thêm một lần phím đó, hoặc tắt Telex bằng Ctrl+Space.
+Từ vừa là tiếng Anh vừa là cách gõ tiếng Việt được chọn theo câu. Khi NBoard giữ tiếng Anh mà bạn cần chữ Việt, xóa phím cuối rồi gõ lại phím đó: `is`, Backspace, `s` cho “í”. Khi cần chữ Anh, gõ lặp phím dấu như trước.
 
 Backspace xóa một ký tự trên màn hình. Nếu xóa một phím thanh bấm nhầm rồi gõ tiếp, NBoard xét tối đa 12 phím của từ đó để ghép lại, ví dụ `tir`, Backspace, `eengs` cho “tiếng” vì `r` nằm cạnh `e` trên bàn phím QWERTY.
+
+## Cài đặt kiểu gõ và gõ tắt
+
+Mở mục **NBoard – Cài đặt** trong menu ứng dụng, hoặc chạy `nboard settings`. Cửa sổ này cần GTK 3, có ô gõ thử luôn hiện, ví dụ cho từng tùy chọn và trang **Kiểm tra máy**. Mọi thay đổi có hiệu lực ngay từ chữ tiếp theo, không cần mở lại ứng dụng. Các lệnh sau làm cùng việc đó:
+
+~~~sh
+nboard set                          # xem mọi thiết lập
+nboard set method vni               # telex, simple hoặc vni
+nboard set tone new                 # hoà, thuý thay cho hòa, thúy
+nboard set vietnamese off code      # tắt tiếng Việt khi mở VS Code
+nboard set vietnamese default code  # bỏ thiết lập riêng
+nboard set remember on              # nhớ Ctrl+Space của từng ứng dụng
+nboard macro add vn 'Việt Nam'
+nboard macro import UKMacro.txt     # tệp gõ tắt của UniKey hoặc EVKey
+nboard charset tcvn3 unicode cu.txt > moi.txt
+~~~
+
+Tên ứng dụng là tên tệp chạy, ví dụ `code`, `firefox`, `zed-editor`. `method`, `macros`, `vim` và `vietnamese` đặt riêng được cho từng ứng dụng. Thiết lập nằm trong hai tệp văn bản `config` và `macros` ở `~/.config/nboard`.
+
+- Từ gõ tắt chỉ gồm chữ cái không dấu, thay khi bấm Space, Enter hoặc dấu câu, và theo chữ hoa: `vn`, `Ko`, `KO`.
+- `vim`: sau Esc hoặc Ctrl+[, mọi phím được giữ nguyên cho tới một lệnh chèn như `i`, `a`, `o`, `cw`. NBoard suy ra chế độ từ các phím đã bấm, nên phím tắt tự định nghĩa trong Vim có thể làm lệch. Bấm Esc rồi `i` để khớp lại. Nên bật riêng cho ứng dụng cần dùng.
+- TCVN3 dùng phông chữ hoa riêng, nên chữ hoa có dấu thanh chuyển từ TCVN3 sẽ thành chữ thường.
+- Trên Wayland, GNOME, KDE và Sway không cho bộ gõ biết ứng dụng nào đang nhận chữ. Thiết lập riêng theo ứng dụng không có tác dụng ở đó, chỉ dùng thiết lập chung.
 
 ## Đổi qua lại với IBus hoặc Fcitx 5
 
@@ -296,19 +339,20 @@ Gỡ bằng `flatpak override --user --unset-env=GTK_IM_MODULE`. Ứng dụng Qt
 
 ## Wayland
 
-Trên phiên X11, chỉ cần cấu hình mặc định ở trên. Các mục sau dành cho phiên Wayland. Lệnh cài một dòng không đổi cấu hình Wayland.
+GNOME và KDE Plasma được `nboard default` cấu hình sẵn. Các mục sau nói rõ cách hoạt động và cách làm trên các trình quản lý cửa sổ khác.
 
 <details>
 <summary><b>KDE Plasma</b></summary>
 
 
-Khi gói cài có `nboard-wayland`, NBoard thêm mục **NBoard Telex (Wayland)** vào danh sách bàn phím ảo của KDE. Chọn mục này trong **System Settings → Virtual Keyboard**. Để ngừng dùng, chọn lại mục trước đó. Trình cài không sửa `kwinrc`. Đã thử với KWin 5.27.11.
+`nboard default` chọn **NBoard Telex (Wayland)** làm bàn phím ảo của KDE và lưu lựa chọn cũ để `nboard rollback` trả lại. Cũng có thể chọn bằng tay trong **System Settings → Virtual Keyboard**. Đăng nhập lại sau khi đổi.
 
-Ứng dụng cần dùng giao thức nhập liệu Wayland, ví dụ:
+Ứng dụng GTK và Qt sửa chữ ngay trong ô nhập. Firefox và Chromium không báo lại chữ kịp thời cho KWin, nên từ đang gõ hiện gạch chân cho tới khi xong từ. Trong Firefox, thêm dấu vào một từ cũ sau khi di chuyển con trỏ có thể không có tác dụng: phím dấu hiện ra như chữ thường.
+
+Chromium cần được bật giao thức nhập liệu Wayland:
 
 ~~~sh
 chromium --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3
-GTK_IM_MODULE=wayland gtk3-demo
 ~~~
 
 </details>
@@ -317,13 +361,11 @@ GTK_IM_MODULE=wayland gtk3-demo
 <summary><b>GNOME</b></summary>
 
 
-GNOME Shell không cung cấp giao thức bộ gõ mà NBoard dùng. Trong phiên GNOME, mở ứng dụng GTK bằng `nboard run` và ứng dụng Qt bằng `nboard qt`. Chromium có thể chạy qua XWayland:
+GNOME Shell chỉ nói chuyện với bộ gõ bằng giao thức của IBus. `nboard-qt --gnome` tự phục vụ giao thức này, nên không cần daemon của IBus và không cần thêm nguồn nhập trong Settings. Khi NBoard bật, nó thay daemon IBus trong phiên của tài khoản này, vì vậy các bộ gõ IBus khác tạm ngừng. `nboard rollback` trả lại daemon cũ.
 
-~~~sh
-GDK_BACKEND=x11 ~/.local/bin/nboard run chromium --ozone-platform=x11 --gtk-version=3
-~~~
+Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được giao thức nhập liệu của GNOME. `nboard default` thêm một dịch vụ nhỏ đặt `QT_IM_MODULE` cho các ứng dụng này. Riêng chúng cần đăng nhập lại một lần.
 
-Đã thử với GNOME Shell 46 và Mutter 46.2.
+NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như terminal, từ đang gõ hiện gạch chân cho tới khi bấm Space. Ô mật khẩu giữ nguyên phím.
 
 </details>
 
@@ -331,10 +373,10 @@ GDK_BACKEND=x11 ~/.local/bin/nboard run chromium --ozone-platform=x11 --gtk-vers
 <summary><b>Sway</b></summary>
 
 
-Chế độ này cần giao thức `zwp_input_method_manager_v2` và đã được thử với Sway 1.9. Chạy bộ gõ trong một terminal của phiên Sway và giữ tiến trình hoạt động khi gõ. Dừng bằng Ctrl+C.
+Chế độ này cần giao thức `zwp_input_method_manager_v2`. Thêm dòng sau vào `~/.config/sway/config` rồi đăng nhập lại. Các trình quản lý cửa sổ khác có cùng giao thức cũng chạy lệnh này lúc khởi động.
 
-~~~sh
-~/.local/share/nboard-rust/nboard-wayland --v2
+~~~
+exec ~/.local/share/nboard-rust/nboard-wayland
 ~~~
 
 Ứng dụng GTK dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
@@ -356,13 +398,15 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 
 ## Giới hạn đã biết
 
-- Telex là bộ quy tắc, không có từ điển. Một chuỗi tiếng Anh trùng với cách gõ tiếng Việt hợp lệ có thể bị chuyển đổi.
+- Từ tiếng Anh trùng với cách gõ tiếng Việt vẫn có thể bị đoán sai trong câu trộn hai thứ tiếng, ví dụ `file nayf too large` cho “file này tô large”.
+- Chưa có: danh sách gợi ý từ, kiểm tra chính tả bằng từ điển tiếng Việt, bản Windows và gói đồ họa dựng sẵn cho ARM.
+- Đoán dấu khi gõ không dấu còn là thử nghiệm và tắt sẵn. Nên xem lại chữ sau khi dùng.
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
 - Gói dựng sẵn hiện có cho x86-64 với glibc 2.34 trở lên. Kiến trúc khác, musl và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
 - Ứng dụng Flatpak cần cấu hình riêng như trên. Chưa thử Snap.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
-- Giao diện được thử trên X11 với Linux Mint 22 và trong các phiên Wayland lồng. Lõi và dòng lệnh được thử trong Docker với Alpine 3.21, Debian 12 và Debian 13. Các bản trước đã được thử trên ARM qua QEMU. Chưa thử trên máy ARM hoặc i686 thật, cũng như phiên GNOME hoặc KDE Wayland độc lập.
+- Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin và Sway được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập. Lõi và dòng lệnh được thử trong Docker với Alpine 3.21, Debian 12 và Debian 13. Các bản trước đã được thử trên ARM qua QEMU. Chưa thử trên máy ARM hoặc i686 thật.
 
 ## Phát triển
 
@@ -370,13 +414,13 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 
 | Thư mục | Nội dung |
 | --- | --- |
-| `src/` | Lõi Telex (`telex.rs`, `lib.rs`), trình cài đặt và dòng lệnh |
+| `src/` | Lõi gõ (`telex.rs`, `lib.rs`), nhận diện tiếng Anh (`english.rs`), thiết lập, bảng mã, cửa sổ cài đặt, trình cài và dòng lệnh |
 | `gtk/` | Mô-đun GTK, gồm đường ATK cho Chromium và nhánh riêng cho WebKitGTK |
 | `qt/` | `nboard-qt`, máy chủ giao thức IBus cho Qt |
 | `xim/` | `nboard-xim`, máy chủ XIM |
 | `wayland/` | `nboard-wayland` cho KWin, Sway và Weston |
 | `tests/` | Kiểm thử lõi và kiểm thử giao diện trên màn hình ảo |
-| `examples/` | Công cụ đóng gói (`package.rs`) và đo tốc độ (`bench.rs`) |
+| `examples/` | Công cụ đóng gói (`package.rs`), đo tốc độ (`bench.rs`) và lọc danh sách từ tiếng Anh (`lexicon.rs`) |
 | `scripts/` | `vscode.py` cho `make vscode` |
 
 ### Biên dịch và kiểm thử
@@ -443,3 +487,5 @@ Với pull request, xin giữ các nguyên tắc sau:
 ## Giấy phép
 
 Copyright (c) 2026 Richard. NBoard dùng giấy phép [MITNC-1.0](LICENSE), dựa trên mẫu [the-shop/mitnc](https://github.com/the-shop/mitnc). Giấy phép cho phép sử dụng, sửa đổi và phân phối như giấy phép MIT, trừ các bên bị loại trừ nêu tại Mục 2 của tệp [LICENSE](LICENSE). Rust, thư viện hệ thống và phần mềm chạy cùng giữ giấy phép riêng của chúng.
+
+Danh sách từ tiếng Anh lấy từ SCOWL, xem [THIRD-PARTY.md](THIRD-PARTY.md). Một số ý tưởng, như nhận diện tiếng Anh theo ngữ cảnh, sửa phím gõ thừa và chế độ Vim, được gợi ra từ [Ngó Sen](https://github.com/ngosen/ngosen). NBoard tự viết phần này, không dùng mã hay dữ liệu của Ngó Sen.

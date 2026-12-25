@@ -10,6 +10,9 @@ use std::time::Duration;
 const FIRST_REPLY: Duration = Duration::from_millis(100);
 const EDIT_REPLY: Duration = Duration::from_millis(600);
 const REFRESH: Duration = Duration::from_millis(35);
+const ASK: Duration = Duration::from_millis(20);
+const ROUND: Duration = Duration::from_millis(15);
+const STABLE: Duration = Duration::from_millis(40);
 const PAUSE: Duration = Duration::from_millis(120);
 
 // A client can accept commit_string while ignoring the preceding
@@ -21,6 +24,13 @@ struct Insertion {
     cursor: usize,
     end: usize,
     reports: u8,
+    /// When it was reported first. KWin 6 repeats every report at once, also
+    /// those of the moment between the insertion and the deletion.
+    since: Option<Instant>,
+    /// Only the text from before the edit was reported since then. Chromium
+    /// may say so and have inserted the text all the same.
+    same: Option<Instant>,
+    asked: bool,
     can_retry: bool,
 }
 
@@ -28,6 +38,7 @@ impl Insertion {
     fn observe(&mut self, text: &str, cursor: u32, anchor: u32) -> bool {
         if cursor == anchor && cursor as usize == self.end && text == self.text {
             self.reports = self.reports.saturating_add(1);
+            self.since.get_or_insert_with(Instant::now);
             true
         } else {
             // KWin can repeat the original snapshot while a request is in
@@ -37,14 +48,57 @@ impl Insertion {
                 && cursor == anchor
                 && cursor as usize == self.cursor
                 && text.strip_prefix(&self.text[..self.cursor]) == Some(&self.text[self.end..]);
+            if self.can_retry && !self.asked {
+                self.same.get_or_insert_with(Instant::now);
+            }
             self.reports = 0;
+            self.since = None;
             false
         }
     }
 }
 
+/// KWin passes a deletion and the text after it on as two steps, and
+/// Chromium forgets the first when the second follows at once. So the text
+/// waits here until the application shows that the old letters are gone.
+struct Erasure {
+    text: String,
+    left: String,
+    cursor: usize,
+    /// The text and caret from before.
+    original: (String, usize),
+    bytes: usize,
+    done: bool,
+    /// How often the application was asked. It may have deleted the letters
+    /// and say nothing, or like Firefox still report the old text. So never
+    /// delete again unless both the old and the new word are reported.
+    asked: u32,
+    until: Instant,
+}
+
+/// The caret may be elsewhere, after a key like Left or a click. Firefox first
+/// answers with the old place, and Chromium with every place in between.
+#[derive(Default)]
+struct Search {
+    /// The report from before the key. It must have changed.
+    before: Option<(String, u32)>,
+    /// The report at the last question. It must stay the same.
+    heard: Option<(String, u32)>,
+    rounds: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
+    /// The last report, whether it was believed or not.
+    last: Option<(String, u32)>,
+    search: Option<Search>,
+    /// Text that follows Backspace keys.
+    after: Option<(Instant, String)>,
+    /// Ask the application again.
+    again: bool,
+    /// Its reports were wrong or late before.
+    careful: bool,
+    erasure: Option<Erasure>,
     events: VecDeque<Event>,
     text: Option<(String, u32, u32)>,
     confirmed: Option<(String, usize)>,
@@ -52,11 +106,21 @@ pub(super) struct Queue {
     empty_since: Option<Instant>,
     deadline: Option<Instant>,
     refreshing: bool,
+    /// The application reports every change by itself, as Qt does, and says
+    /// nothing when asked. A known caret needs no question then.
+    pub(super) prompt: bool,
+    silent: bool,
+    /// A refresh got no answer for the next key.
+    refreshed: bool,
+    /// The deadline is for a character rather than for Backspace.
+    typing: bool,
     echoes_edits: bool,
     held_backspace: Option<u32>,
     last_key: Option<Instant>,
     selecting: bool,
     pending_mods: Option<Event>,
+    /// A terminal is still busy with a key that is not text.
+    settle: Option<Instant>,
 }
 
 impl Queue {
@@ -97,6 +161,12 @@ impl Queue {
 
     pub(super) fn reset(&mut self) {
         self.text = None;
+        self.silent = false;
+        self.last = None;
+        self.search = None;
+        self.after = None;
+        self.again = false;
+        self.erasure = None;
         self.confirmed = None;
         self.insertion = None;
         self.empty_since = None;
@@ -114,6 +184,35 @@ impl Queue {
             self.insertion = None;
             self.empty_since = None;
         }
+    }
+
+    /// Take over an edit whose deletion can be observed.
+    pub(super) fn erase(&mut self, action: &Action) -> bool {
+        if action.bytes == 0 || action.text.is_empty() || action.forward {
+            return false;
+        }
+        let Some(original) = self.confirmed.take() else {
+            return false;
+        };
+        let (mut left, cursor) = original.clone();
+        let Some(start) = cursor.checked_sub(action.bytes) else {
+            return false;
+        };
+        if !left.is_char_boundary(start) || !left.is_char_boundary(cursor) {
+            return false;
+        }
+        left.replace_range(start..cursor, "");
+        self.erasure = Some(Erasure {
+            text: action.text.clone(),
+            left,
+            cursor: start,
+            original,
+            bytes: action.bytes,
+            done: false,
+            asked: 0,
+            until: Instant::now() + ASK,
+        });
+        true
     }
 
     pub(super) fn replacing(&mut self, bytes: usize, text: &str) {
@@ -135,8 +234,36 @@ impl Queue {
             cursor,
             end: cursor + text.len(),
             reports: 0,
+            since: None,
+            same: None,
+            asked: false,
             can_retry: true,
         });
+    }
+
+    /// Whether to ask the application again what its text is.
+    fn doubtful(&mut self, now: Instant) -> bool {
+        let Some(edit) = self.insertion.as_mut().filter(|i| i.can_retry) else {
+            return false;
+        };
+        if edit.reports > 0 || !edit.same.is_some_and(|t| now >= t + STABLE) {
+            return false;
+        }
+        edit.same = None;
+        edit.asked = true;
+        self.deadline = self.deadline.map(|t| t.max(now + FIRST_REPLY));
+        true
+    }
+
+    /// When `doubtful` or `repair` may have something to do.
+    fn check(&self) -> Option<Instant> {
+        let edit = self.insertion.as_ref().filter(|i| i.can_retry)?;
+        let from = if edit.reports >= 2 {
+            edit.since
+        } else {
+            edit.same.filter(|_| edit.reports == 0)
+        };
+        from.map(|t| t + STABLE)
     }
 
     fn repair(&mut self, now: Instant) -> Option<(u32, CString)> {
@@ -144,7 +271,8 @@ impl Queue {
             return None;
         }
         let insertion = self.insertion.as_mut()?;
-        if !insertion.can_retry || insertion.reports < 2 {
+        let settled = insertion.since.is_some_and(|t| now >= t + STABLE);
+        if !insertion.can_retry || insertion.reports < 2 || !settled {
             return None;
         }
         insertion.can_retry = false;
@@ -156,6 +284,14 @@ impl Queue {
         let Some((text, cursor, anchor)) = self.text.take() else {
             return;
         };
+        self.last = (cursor == anchor).then(|| (text.clone(), cursor));
+        if self.refreshing && self.search.is_some() {
+            return;
+        }
+        if let Some(e) = &mut self.erasure {
+            e.done |= cursor == anchor && cursor as usize == e.cursor && text == e.left;
+            return;
+        }
         if text.is_empty() && cursor == 0 && anchor == 0 {
             self.empty_since.get_or_insert_with(Instant::now);
         } else {
@@ -185,6 +321,7 @@ impl Queue {
             }
             self.last_key = Some(Instant::now());
             self.refreshing = false;
+            self.silent = false;
         }
         self.deadline = None;
         self.insertion = None;
@@ -203,12 +340,31 @@ impl Queue {
             && self
                 .empty_since
                 .is_some_and(|t| now.duration_since(t) >= PAUSE);
-        if paused && !empty && !self.selecting && matches!(key, Key::Char(_)) {
+        let unknown = self.search.is_some()
+            || !std::mem::take(&mut self.refreshed) && self.confirmed.is_none();
+        if (paused || unknown) && !empty && !self.selecting && matches!(key, Key::Char(_)) {
+            if paused && self.careful {
+                self.search.get_or_insert_with(Search::default);
+            }
+            if let Some(search) = &mut self.search {
+                search.heard = self.last.clone();
+                self.refreshing = true;
+                self.deadline = Some(now + ROUND);
+                return true;
+            }
+            if self.prompt && self.silent && self.confirmed.is_some() {
+                return self.expect(editor, key, now);
+            }
             // GTK may still report the caret from before a click.
             self.refreshing = true;
             self.deadline = Some(now + REFRESH);
             return true;
         }
+        self.expect(editor, key, now)
+    }
+
+    /// The key goes to the application now. Always false.
+    fn expect(&mut self, editor: &mut Editor, key: Key, now: Instant) -> bool {
         if self.selecting {
             // Ctrl+A may be reported as two collapsed cursors.
             editor.reset();
@@ -216,8 +372,11 @@ impl Queue {
         }
         self.selecting = key == Key::Select;
         self.empty_since = None;
-        if !matches!(key, Key::Char(_)) {
+        if !matches!(key, Key::Char(_) | Key::Backspace) {
             self.confirmed = None;
+            if self.careful {
+                self.moving();
+            }
         }
         if matches!(key, Key::Char(_) | Key::Backspace) {
             let timeout = if self.echoes_edits {
@@ -226,8 +385,18 @@ impl Queue {
                 FIRST_REPLY
             };
             self.deadline = Some(now + timeout);
+            self.typing = matches!(key, Key::Char(_));
         }
         false
+    }
+
+    /// A key that is not text goes to the application.
+    fn moving(&mut self) {
+        let before = self.last.clone();
+        self.search = Some(Search {
+            before,
+            ..Search::default()
+        });
     }
 
     fn waiting(&mut self, editor: &mut Editor, now: Instant) -> Option<Instant> {
@@ -235,9 +404,33 @@ impl Queue {
         if now < deadline && self.events.len() < 512 {
             return Some(deadline);
         }
-        if self.refreshing {
+        if let Some(mut search) = self.search.take().filter(|_| self.refreshing) {
+            let found = self.last.is_some() && self.last != search.before;
+            if !found || self.last != search.heard {
+                if search.rounds < 6 && self.events.len() < 512 {
+                    search.rounds += 1;
+                    search.heard.clone_from(&self.last);
+                    self.search = Some(search);
+                    self.again = true;
+                    self.deadline = Some(now + ROUND);
+                    return self.deadline;
+                }
+                editor.reset();
+                self.confirmed = None;
+                self.refreshed = true;
+            } else if let Some((text, cursor)) = self.last.clone() {
+                editor.sync(&text, cursor, cursor);
+                self.confirmed = (cursor > 0 && editor.confirmed(&text, cursor, cursor))
+                    .then_some((text, cursor as usize));
+                self.refreshed = true;
+            }
             self.last_key = Some(now);
             self.refreshing = false;
+        } else if self.refreshing {
+            self.silent = true;
+            self.last_key = Some(now);
+            self.refreshing = false;
+            self.refreshed = true;
         } else {
             self.echoes_edits = false;
             self.confirmed = None;
@@ -251,19 +444,139 @@ impl Queue {
 
 impl Input {
     pub(super) unsafe fn drain(&mut self) -> Option<Instant> {
+        let next = self.advance();
+        match (next, self.blind) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    /// Convert the words typed while Vietnamese was off, from memory. Ctrl
+    /// must be up again, or Backspace would delete whole words.
+    unsafe fn convert(&mut self, now: Instant) {
+        if !self.blind.is_some_and(|t| now >= t) {
+            return;
+        }
+        if self
+            .layout
+            .key(57)
+            .is_some_and(|(_, flags)| flags & !1 != 0)
+        {
+            self.blind = Some(now + Duration::from_millis(10));
+            return;
+        }
+        (self.blind, self.late) = (None, None);
+        let action = self.aside.trust(&mut self.editor);
+        self.editor.reset();
+        let Some(action) = action else { return };
+        if self.terminal {
+            self.replace(&action, 0);
+            return;
+        }
+        for i in 0..action.count * 2 {
+            let down = u32::from(i % 2 == 0);
+            wl_proxy_marshal(self.context, 10, self.serial, 0u32, 14u32, down);
+        }
+        if let Some(q) = &mut self.kwin {
+            // Committed text could overtake the keys.
+            q.after = Some((now + Duration::from_millis(40), action.text));
+        }
+    }
+    /// Whether the next event is a key that has to wait for `convert`.
+    /// A shortcut must not: Ctrl would never come up behind it.
+    fn early(&self) -> bool {
+        let next = self.kwin.as_ref().and_then(|q| q.events.front());
+        let Some(Event::Key(_, _, code, 1)) = next else {
+            return false;
+        };
+        let key = self.layout.key(*code);
+        self.blind.is_some()
+            && key.is_some_and(|(sym, flags)| flags & !1 == 0 && !(0xffe1..=0xffee).contains(&sym))
+    }
+    unsafe fn advance(&mut self) -> Option<Instant> {
         loop {
+            self.convert(Instant::now());
+            if self.early() {
+                return self.blind;
+            }
+            if let Some(q) = &mut self.kwin {
+                if let Some((until, text)) = q.after.take() {
+                    if Instant::now() < until {
+                        q.after = Some((until, text));
+                        return Some(until);
+                    }
+                    self.commit(&text);
+                    self.word = text;
+                    self.composed = true;
+                    self.reports = false;
+                }
+            }
+            let direct = self.terminal || self.composing();
             let q = self.kwin.as_mut()?;
             if let Some(release) = q.take_backspace_release() {
                 self.deliver(release);
                 continue;
             }
             let now = Instant::now();
+            if let Some(e) = &mut q.erasure {
+                if !e.done && now < e.until {
+                    return Some(e.until);
+                }
+                if !e.done && e.asked < 4 {
+                    e.asked += 1;
+                    e.until = now + ASK * e.asked;
+                    self.commit("");
+                    continue;
+                }
+                let text = std::mem::take(&mut e.text);
+                if let Some(e) = q.erasure.take().filter(|e| !e.done) {
+                    q.confirmed = Some(e.original);
+                    q.replacing(e.bytes, &text);
+                }
+                q.deadline = Some(now + EDIT_REPLY);
+                self.commit(&text);
+                continue;
+            }
             if let Some((bytes, text)) = q.repair(now) {
                 wl_proxy_marshal(self.context, 5, -(bytes as i32), bytes);
                 wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
             }
+            if direct {
+                // Nothing is reported here, so there is nothing to wait for
+                // except that such keys are handled after committed text.
+                if let Some(until) = q.settle.filter(|t| now < *t) {
+                    return Some(until);
+                }
+                let event = q.events.pop_front()?;
+                let text = |code| match self.layout.key(code) {
+                    Some((0xffe1..=0xffee, _)) => true,
+                    Some((sym, flags)) => matches!(Key::from_sym(sym, flags), Key::Char(_)),
+                    None => false,
+                };
+                if matches!(event, Event::Key(_, _, code, 1) if self.disabled || !text(code)) {
+                    q.settle = Some(now + Duration::from_millis(12));
+                    if !self.terminal {
+                        q.moving();
+                    }
+                }
+                self.deliver(event);
+                continue;
+            }
+            if q.doubtful(now) {
+                wl_proxy_marshal(self.context, 1, self.serial, name!(""));
+            }
+            let edited = q.insertion.is_some() || (q.typing && !q.refreshing);
+            let expected = q.deadline.is_some();
             if let Some(deadline) = q.waiting(&mut self.editor, now) {
-                return Some(deadline);
+                if std::mem::take(&mut q.again) {
+                    wl_proxy_marshal(self.context, 1, self.serial, name!(""));
+                }
+                let check = q.check().map_or(deadline, |t| t.max(now));
+                return Some(deadline.min(check));
+            }
+            if edited && expected && q.deadline.is_none() {
+                q.typing = false;
+                self.distrust();
+                continue;
             }
             let event = q.events.pop_front()?;
             let key = match event {
@@ -274,6 +587,8 @@ impl Input {
                     .map(|(sym, flags)| Key::from_sym(sym, flags)),
                 _ => None,
             };
+            q.careful = self.mute;
+            q.prompt = self.whole;
             if key.is_some_and(|key| q.prepare(&mut self.editor, key, now)) {
                 q.events.push_front(event);
                 wl_proxy_marshal(self.context, 1, self.serial, name!(""));
@@ -382,6 +697,8 @@ mod tests {
         assert!(q.repair(now).is_none());
         q.update("🙂 dầuđầu ăn", 16, 16);
         q.commit(&mut e);
+        assert!(q.repair(now).is_none());
+        let now = now + STABLE * 2;
         let (n, s) = q.repair(now).unwrap();
         assert_eq!(n, "dầuđầu".len() as u32);
         assert_eq!(s.to_str().unwrap(), "đầu");
@@ -392,6 +709,28 @@ mod tests {
         q.commit(&mut e);
         assert_eq!(q.waiting(&mut e, now), None);
         assert_eq!(e.press(Key::Char('s')).text, "ấu");
+    }
+
+    #[test]
+    fn unchanged_text_is_questioned_once() {
+        let mut e = Editor::default();
+        e.sync("dầu", 5, 5);
+        let mut q = Queue {
+            confirmed: Some(("dầu".into(), 5)),
+            deadline: Some(Instant::now() + FIRST_REPLY),
+            ..Queue::default()
+        };
+        q.replacing(5, "đầu");
+        e.press(Key::Char('d'));
+        let now = Instant::now();
+        assert!(!q.doubtful(now + STABLE));
+        q.update("dầu", 5, 5);
+        q.commit(&mut e);
+        assert!(!q.doubtful(now));
+        assert!(q.doubtful(now + STABLE * 2));
+        q.update("dầu", 5, 5);
+        q.commit(&mut e);
+        assert!(!q.doubtful(now + STABLE * 4));
     }
 
     #[test]

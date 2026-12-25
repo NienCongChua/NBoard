@@ -1,0 +1,278 @@
+use nboard::settings::{Method, Settings};
+use nboard::{convert, convert_with, Key, Session};
+use std::sync::Arc;
+
+fn all(cases: &[(&str, &str)], settings: Settings) {
+    let settings = Arc::new(settings);
+    for (keys, want) in cases {
+        let got = convert_with(Session::with(settings.clone()), keys);
+        assert_eq!(&got, want, "{keys:?}");
+    }
+}
+
+#[test]
+fn english_in_a_vietnamese_sentence() {
+    all(
+        &[
+            (
+                "toois nay hocj React hooks owr nhaf ",
+                "tối nay học React hooks ở nhà ",
+            ),
+            ("queue bij ddaayf ", "queue bị đầy "),
+            (
+                "hamf nayf trar veef list roongx ",
+                "hàm này trả về list rỗng ",
+            ),
+            ("tooi mua 5 list xawng ", "tôi mua 5 lít xăng "),
+            ("test case nayf fail rooif ", "test case này fail rồi "),
+            ("mangj Wi-Fi mowis ", "mạng Wi-Fi mới "),
+            ("I have a car ", "I have a car "),
+            // The same keys are Vietnamese after Vietnamese words or a name.
+            ("car nhaf ddi vawngs ", "cả nhà đi vắng "),
+            ("Firefox sex mowr ", "Firefox sẽ mở "),
+            ("server teen gif ", "server tên gì "),
+            ("asm arnh vaf u asm ", "ám ảnh và u ám "),
+            ("thay loops xe ", "thay lốp xe "),
+            ("cho con bus ", "cho con bú "),
+            ("ddi xe bus ", "đi xe bus "),
+            ("awn banhs test ", "ăn bánh tét "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn code_is_left_alone() {
+    all(
+        &[
+            (
+                "https://github.com/user/repos ",
+                "https://github.com/user/repos ",
+            ),
+            ("cd /usr/share/docs ", "cd /usr/share/docs "),
+            ("getUserById useEffect ", "getUserById useEffect "),
+            ("nguyen.vans@example.com ", "nguyen.vans@example.com "),
+            ("192.168.0.1 main.ts ", "192.168.0.1 main.ts "),
+            ("git push --force ", "git push --force "),
+            ("SELECT * FROM users ", "SELECT * FROM users "),
+            ("vaf/hoawcj ", "và/hoặc "),
+            // Small mark keys in a word written with Shift.
+            ("SUwAr DDOOrI ", "SỬA ĐỔI "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn slips_are_repaired_at_the_end_of_a_word() {
+    all(
+        &[
+            ("dduowjcd ", "được "),
+            ("nhuwg ", "nhưng "),
+            ("coongty ", "công ty "),
+            ("banana ", "banana "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn vni_digits_and_numbers() {
+    let vni = Settings {
+        method: Method::Vni,
+        ..Settings::default()
+    };
+    all(
+        &[
+            ("Tieng61 Viet65 ", "Tiếng Việt "),
+            ("d9uong72 tru7o7ng2 ", "đường trường "),
+            ("nam8 2026, 100 d9ong62 ", "năm 2026, 100 đồng "),
+            ("windows js test ", "windows js test "),
+        ],
+        vni,
+    );
+}
+
+#[test]
+fn macros_keep_the_case() {
+    let table = [("vn", "Việt Nam"), ("ko", "không")];
+    let settings = Settings {
+        table: table.map(|(k, v)| (k.into(), v.into())).into(),
+        ..Settings::default()
+    };
+    all(
+        &[("vn ko Ko KO, vnd ", "Việt Nam không Không KHÔNG, vnd ")],
+        settings.clone(),
+    );
+    let off = Settings {
+        macros: false,
+        ..settings
+    };
+    all(&[("vn ", "vn ")], off);
+}
+
+#[test]
+fn tone_position_follows_the_setting() {
+    assert_eq!(convert("hoaf thuys khoer quys "), "hòa thúy khỏe quý ");
+    let modern = Settings {
+        modern_tone: true,
+        ..Settings::default()
+    };
+    all(
+        &[("hoaf thuys khoer quys toans ", "hoà thuý khoẻ quý toán ")],
+        modern,
+    );
+}
+
+#[test]
+fn vim_commands_pass_until_insert_mode() {
+    let mut s = Session::with(Arc::new(Settings {
+        vim: true,
+        ..Settings::default()
+    }));
+    assert!(!s.vim_command(Key::Char('d')));
+    assert!(!s.vim_command(Key::Escape));
+    for c in "ddjf:".chars() {
+        assert!(s.vim_command(Key::Char(c)), "{c}");
+    }
+    assert!(s.vim_command(Key::Char('w')));
+    assert!(!s.vim_command(Key::Break));
+    assert!(s.vim_command(Key::Char('i')));
+    assert!(!s.vim_command(Key::Char('d')));
+    assert!(!Session::default().vim_command(Key::Escape));
+}
+
+fn typed(settings: Settings, keys: &str) -> String {
+    convert_with(Session::with(Arc::new(settings)), keys)
+}
+
+#[test]
+fn backspace_gives_the_keys_back() {
+    let table = [("vn".to_owned(), "Việt Nam".to_owned())].into();
+    let set = Settings {
+        table,
+        ..Settings::default()
+    };
+    for (keys, want) in [
+        ("coongty \x08", "coongty"),
+        ("dduowjcd \x08 ", "dduowjcd "),
+        ("vn \x08", "vn"),
+        ("vn \x08\x08", "v"),
+        ("vn a\x08\x08", "Việt Nam"),
+        // An ordinary word keeps the old behaviour.
+        ("daauf \x08d", "đầu"),
+    ] {
+        assert_eq!(typed(set.clone(), keys), want, "{keys:?}");
+    }
+}
+
+#[test]
+fn optional_shorthand_and_symbols() {
+    let set = Settings {
+        latex: true,
+        chat: true,
+        short: true,
+        typo: true,
+        ..Settings::default()
+    };
+    all(
+        &[
+            ("\\alpha \\leq \\Omega, \\foo ", "α ≤ Ω, \\foo "),
+            ("Ko dc dau ", "Không được dau "),
+            ("log khoog zuowcj nhah fari ", "long không được nhanh phải "),
+            ("xem phmi ", "xem phim "),
+            ("windows html ", "windows html "),
+        ],
+        set,
+    );
+    all(
+        &[("\\alpha ko log phmi ", "\\alpha ko log phmi ")],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn marks_are_guessed_when_asked() {
+    let set = Settings {
+        guess: true,
+        ..Settings::default()
+    };
+    all(
+        &[
+            ("toi di hoc ", "tôi đi học "),
+            ("Hom nay toi khong di lam ", "Hôm nay tôi không đi làm "),
+            ("hoc sinh ", "học sinh "),
+            ("cam on ban ", "cảm ơn bạn "),
+            ("toi thichs ", "tôi thích "),
+            ("windows ", "windows "),
+        ],
+        set.clone(),
+    );
+    assert_eq!(typed(set, "toi di \x08"), "tôi di");
+}
+
+#[test]
+fn words_typed_before_switching_on_are_rescued() {
+    let rescue = |text: &str| {
+        let mut s = Session::with(Arc::new(Settings::default()));
+        for c in text.chars() {
+            s.observe(Key::Char(c));
+        }
+        let mut field = text.to_owned();
+        let edit = s.rescue();
+        for _ in 0..edit.remove {
+            field.pop();
+        }
+        field += &edit.text;
+        assert!(!edit.forward || edit.remove == 0);
+        assert_eq!(field, s.prefix());
+        field
+    };
+    for (before, after) in [
+        ("tieengs vieetj", "tiếng việt"),
+        ("tieengs vieetj ", "tiếng việt "),
+        ("open file tooi ddi hocj", "open file tôi đi học"),
+        ("I have a car", "I have a car"),
+        ("git push origin main", "git push origin main"),
+        ("the windows", "the windows"),
+        ("https://nhaf.vn/toois", "https://nhaf.vn/toois"),
+        ("", ""),
+    ] {
+        assert_eq!(rescue(before), after, "{before:?}");
+    }
+}
+
+#[test]
+fn a_rescue_can_be_taken_back() {
+    let mut s = Session::with(Arc::new(Settings::default()));
+    for c in "tieengs vieetj".chars() {
+        s.observe(Key::Char(c));
+    }
+    s.rescue();
+    assert!(s.undoable());
+    let edit = s.press(Key::Backspace);
+    assert!(!edit.forward);
+    assert_eq!(s.prefix(), "tieengs vieetj");
+    // Navigation makes the place unknown.
+    s.observe(Key::Left);
+    assert_eq!(s.rescue(), nboard::Edit::PASS);
+}
+
+#[test]
+fn options_leave_english_and_marked_text_alone() {
+    let set = Settings {
+        short: true,
+        typo: true,
+        ..Settings::default()
+    };
+    all(
+        &[("for just also Wi-Fi M3U ", "for just also Wi-Fi M3U ")],
+        set,
+    );
+    let set = Settings {
+        guess: true,
+        ..Settings::default()
+    };
+    // Whoever types marks means the words without them.
+    all(&[("Coongj hoaf Lieen bang ", "Cộng hòa Liên bang ")], set);
+}

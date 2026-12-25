@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 extern "C" {
     static wl_seat_interface: Interface;
+    static wl_callback_interface: Interface;
 }
 
 macro_rules! interface {
@@ -83,6 +84,7 @@ static VK_MANAGER: Interface = interface!(
 // until done confirms the focus and privacy flags for this group.
 #[derive(Default)]
 struct Update {
+    terminal: bool,
     activation: Option<bool>,
     allowed: Option<bool>,
     text: Option<(String, u32, u32)>,
@@ -92,6 +94,8 @@ struct Update {
 #[derive(Default)]
 struct Field {
     active: bool,
+    terminal: bool,
+    pace: Pace,
     allowed: bool,
     surrounding: bool,
     selecting: bool,
@@ -99,20 +103,94 @@ struct Field {
     last_key: Option<Instant>,
     refreshing: bool,
     skip_refresh: bool,
+    /// Until when text waits after a key like Left. Firefox reports the new
+    /// place some time before it deletes there.
+    moved: Option<Instant>,
     disabled: bool,
     serial: u32,
     waiting: Option<Instant>,
     probe: Option<u64>,
     editor: Editor,
+    /// The text of the latest report.
+    seen: Option<(String, u32, u32)>,
+    /// The next time to ask what the text is, how often that was done, and
+    /// how many characters should then stand before the caret. Firefox does
+    /// not report an edit by itself, and not at all if the length is the same.
+    ask: Option<Instant>,
+    asked: u32,
+    /// This application reports its text only when asked. Chromium does so
+    /// after some starts.
+    prompted: bool,
+    /// It confirmed the last keys, so silence means that it is busy.
+    steady: bool,
+    /// The text between the deletion and the insertion of an edit. Firefox
+    /// can report it as if the user had changed something.
+    halfway: Option<(String, u32, u32)>,
+    length: usize,
+    /// The report is outdated, but as long as the text really is.
+    outdated: bool,
+    /// The word before the caret when the last key arrived.
+    before: String,
+    aside: Aside,
+    /// Convert what was typed while off from memory at this time.
+    blind: Option<Instant>,
+    /// Konsole handles text before the keys that came first. So all letters
+    /// and Backspace go there as text.
+    direct: bool,
+    /// Such a key while it is held down, and when it counts again.
+    repeat: Option<(u32, char, Instant)>,
     pending: Update,
 }
 impl Field {
+    /// Follow an edit until the application confirms it.
+    fn expect(&mut self, count: usize, bytes: usize, text: &str) {
+        self.halfway = self.seen.clone().and_then(|(mut s, at, anchor)| {
+            let start = (at as usize).checked_sub(bytes)?;
+            s.get(start..at as usize)?;
+            s.replace_range(start..at as usize, "");
+            (at == anchor).then_some((s, start as u32, start as u32))
+        });
+        let left = self
+            .seen
+            .as_ref()
+            .and_then(|(s, at, _)| s.get(..*at as usize));
+        let before = left.map_or(0, |s| s.chars().count());
+        self.length = (before + text.chars().count()).saturating_sub(count);
+        self.asked = 0;
+        self.ask = Some(Instant::now() + Duration::from_millis(12));
+        self.waiting = Some(Instant::now() + Duration::from_millis(300));
+    }
+    /// Applications count the bytes to delete in the text they reported.
+    fn bytes(&self, action: &Action) -> usize {
+        let Some((text, at, anchor)) = &self.seen else {
+            return action.bytes;
+        };
+        let left = text.get(..*at as usize).unwrap_or_default();
+        let (plain, end, _) = plain((text.clone(), *at, *anchor));
+        let known = self.outdated || plain[..end as usize].ends_with(&self.before);
+        let mut last = left.char_indices().rev();
+        match action.count.checked_sub(1).and_then(|n| last.nth(n)) {
+            Some((start, _)) if known => left.len() - start,
+            _ => action.bytes,
+        }
+    }
+    /// The report is not the expected text but as long as it, repeatedly.
+    fn even(&self) -> bool {
+        self.asked >= 3
+            && self.seen.as_ref().is_some_and(|(s, at, anchor)| {
+                at == anchor
+                    && s.get(..*at as usize)
+                        .is_some_and(|left| left.chars().count() == self.length)
+            })
+    }
     fn done(&mut self) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let change = std::mem::take(&mut self.pending);
         if let Some(active) = change.activation {
             self.active = active;
-            self.allowed = false;
+            // An application that does not say has an ordinary field.
+            self.allowed = active;
+            self.terminal = false;
             self.surrounding = false;
             self.selecting = false;
             self.last_key = None;
@@ -121,40 +199,83 @@ impl Field {
             self.skip_refresh = false;
             self.waiting = None;
             self.probe = None;
-            self.editor.reset();
+            self.editor.focus();
+            self.aside.clear();
+            self.blind = None;
+            self.seen = None;
+            self.pace = Pace::default();
+            self.prompted = false;
+            self.steady = false;
+            self.direct = false;
+            self.repeat = None;
         }
         if let Some(allowed) = change.allowed {
             self.allowed = allowed;
+            self.terminal = change.terminal;
+            self.pace.frames = change.terminal;
         }
+        self.pace.reply(Instant::now());
+        let halfway =
+            self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
         let listen = self.active && self.allowed;
+        if change.text.is_some() {
+            if self.steady && change.text != self.seen {
+                // Not busy, whatever the text is.
+                let soon = Instant::now() + Duration::from_millis(100);
+                self.waiting = self.waiting.map(|t| t.min(soon));
+            }
+            self.seen.clone_from(&change.text);
+        }
         if !listen || self.disabled {
             self.editor.reset();
             self.refreshing = false;
             self.waiting = None;
             self.probe = None;
+            if !listen {
+                self.aside.clear();
+            } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
+                self.surrounding = true;
+                self.aside.hear(&text, cursor, anchor);
+            }
         } else if !self.surrounding && change.text.is_none() {
             // Chromium may acknowledge a commit with only content_type
             // and done. Use that new serial for the next conversion.
             if self.probe.is_none() {
                 self.waiting = None;
             }
-        } else if let Some((text, cursor, anchor)) = change.text {
+        } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
             if self.probe.take().is_some() {
                 self.waiting = None;
             }
             self.surrounding = true;
             if self.waiting.is_some()
                 && !self.refreshing
-                && !change.external
+                && (halfway || !change.external)
                 && !self.editor.confirmed(&text, cursor, anchor)
             {
                 // Replacement may echo the deletion before the insertion.
+                if self.even() {
+                    self.waiting = None;
+                    self.outdated = true;
+                }
                 return listen;
+            }
+            if self.waiting.is_some() && self.asked == 0 && !self.refreshing {
+                self.prompted = false;
+            }
+            self.steady |= self.waiting.is_some() && !self.refreshing;
+            if self.asked > 0 {
+                // It does answer, even if it was too busy at first.
+                self.skip_refresh = false;
             }
             self.waiting = None;
             if self.refreshing {
                 self.last_key = Some(Instant::now());
                 self.refreshing = false;
+            }
+            self.outdated = false;
+            if self.blind.is_some() {
+                self.aside.hear(&text, cursor, anchor);
             }
             self.editor.sync(&text, cursor, anchor);
         }
@@ -167,10 +288,101 @@ enum Event {
     Modifiers(u32, u32, u32, u32),
 }
 
+const TERMINAL: u32 = 13;
+const HOLD: Duration = Duration::from_millis(600);
+const AGAIN: Duration = Duration::from_millis(40);
+
+/// Editable web pages use no-break spaces at the ends of the text.
+fn plain((text, cursor, anchor): (String, u32, u32)) -> (String, u32, u32) {
+    let at = |i: u32| {
+        let left = text.get(..i as usize).unwrap_or_default();
+        i - left.matches('\u{a0}').count() as u32
+    };
+    let (cursor, anchor) = (at(cursor), at(anchor));
+    (text.replace('\u{a0}', " "), cursor, anchor)
+}
+
+/// Keys and committed text reach an application through two queues, and many
+/// handle the text first. Where the application does not report its text,
+/// its replies still tell when it has caught up with the keys.
+#[derive(Default)]
+struct Pace {
+    owed: u32,
+    /// Committed texts, which are answered too.
+    texts: u32,
+    sent: Option<Instant>,
+    heard: Option<Instant>,
+    /// The last reply to a text. It may cover the keys sent meanwhile.
+    shared: Option<Instant>,
+    replies: bool,
+    /// A terminal answers once per frame, and foot drops text that crosses
+    /// its answer on the way. So wait for more than one frame.
+    frames: bool,
+}
+impl Pace {
+    fn send(&mut self) {
+        self.owed += 1;
+        self.sent = Some(Instant::now());
+    }
+    fn reply(&mut self, now: Instant) {
+        if self.texts > 0 {
+            self.texts -= 1;
+            self.shared = Some(now);
+            return;
+        }
+        self.replies |= self.owed > 0;
+        self.owed = self.owed.saturating_sub(1);
+        self.heard = Some(now);
+    }
+    /// Until when text has to wait.
+    fn busy(&mut self, now: Instant) -> Option<Instant> {
+        let sent = self.sent.filter(|_| self.owed > 0)?;
+        let until = match self.heard.filter(|heard| *heard > sent) {
+            // One reply for several keys: this was probably the last.
+            Some(heard) => heard + Duration::from_millis(if self.frames { 25 } else { 15 }),
+            None if self.shared.is_some_and(|t| t > sent) => sent + Duration::from_millis(60),
+            // It says nothing at all, like Chromium.
+            None => sent + Duration::from_millis(if self.replies { 600 } else { 20 }),
+        };
+        if now < until {
+            return Some(until);
+        }
+        self.replies &= self
+            .heard
+            .max(self.shared)
+            .is_some_and(|heard| heard > sent);
+        self.owed = 0;
+        self.texts = 0;
+        None
+    }
+}
+
+/// An edit that the compositor may not have taken. wlroots drops a commit
+/// made for an older state, which happens when the application reports
+/// anything (often just where its caret is drawn) at the same moment.
+struct Flight {
+    bytes: u32,
+    text: CString,
+    before: Option<(String, u32, u32)>,
+    /// Not sent before the application has handled earlier keys.
+    held: bool,
+    /// Pending until the compositor has read the commit.
+    sync: Obj,
+    /// The state changed before that.
+    raced: bool,
+    tries: u8,
+    /// A key for the application, to follow the edit.
+    key: Option<(u32, u32)>,
+}
+
 struct Client {
+    flight: Option<Flight>,
+    /// Whether this compositor drops outdated commits, once known.
+    strict: Option<bool>,
     browser: Option<Browser>,
     seat_name: Option<u32>,
     seat: Obj,
+    display: Obj,
     manager: Obj,
     vk_manager: Obj,
     method: Obj,
@@ -230,23 +442,175 @@ unsafe extern "C" fn registry(
 impl Client {
     fn new() -> Self {
         Self {
+            flight: None,
+            // Without reported text there is no way to find out later.
+            strict: std::env::var_os("SWAYSOCK").map(|_| true),
             browser: None,
             seat_name: None,
             seat: null_mut(),
+            display: null_mut(),
             manager: null_mut(),
             vk_manager: null_mut(),
             method: null_mut(),
             grab: null_mut(),
             virtual_kb: null_mut(),
             layout: Layout::default(),
-            field: Field::default(),
+            field: Field {
+                disabled: !nboard::settings::starts_vietnamese(""),
+                ..Field::default()
+            },
             queue: VecDeque::new(),
             eaten: Default::default(),
             held: Default::default(),
             error: None,
         }
     }
+    unsafe fn edit(&mut self, bytes: u32, text: CString) {
+        self.land();
+        self.flight = Some(Flight {
+            bytes,
+            text,
+            before: self.field.seen.clone(),
+            held: true,
+            sync: null_mut(),
+            raced: false,
+            tries: 0,
+            key: None,
+        });
+        self.try_launch();
+    }
+    unsafe fn try_launch(&mut self) {
+        if self.field.surrounding || self.field.pace.busy(Instant::now()).is_none() {
+            self.launch();
+        }
+    }
+    unsafe fn launch(&mut self) {
+        let data = std::ptr::addr_of_mut!(*self).cast();
+        let Some(f) = &mut self.flight else { return };
+        if f.bytes != 0 {
+            wl_proxy_marshal(self.method, 2, f.bytes, 0u32);
+        }
+        if !f.text.as_bytes().is_empty() {
+            wl_proxy_marshal(self.method, 0, f.text.as_ptr());
+        }
+        wl_proxy_marshal(self.method, 3, self.field.serial);
+        f.held = false;
+        f.raced = false;
+        f.tries += 1;
+        f.sync = wl_proxy_marshal_constructor_versioned(
+            self.display,
+            0,
+            &wl_callback_interface,
+            1,
+            null_mut::<c_void>(),
+        );
+        if listen(f.sync, data, synced) < 0 {
+            self.flight = None;
+        }
+    }
+    /// Stop following the edit.
+    unsafe fn land(&mut self) {
+        if let Some(f) = self.flight.take() {
+            if !f.sync.is_null() {
+                wl_proxy_destroy(f.sync);
+            }
+        }
+    }
+    /// The edit is settled, one way or the other.
+    unsafe fn settle(&mut self) {
+        let key = self.flight.as_mut().and_then(|f| f.key.take());
+        self.land();
+        if let Some((time, code)) = key {
+            self.forward(time, code, 1);
+        }
+    }
+    /// The compositor has read the edit.
+    unsafe fn arrived(&mut self) {
+        let Some(f) = &mut self.flight else { return };
+        wl_proxy_destroy(f.sync);
+        f.sync = null_mut();
+        match (f.raced, self.strict) {
+            (true, Some(true)) if f.tries < 50 => {
+                self.launch();
+                if self.field.surrounding {
+                    self.field.waiting = Some(Instant::now() + Duration::from_millis(300));
+                    self.field.ask = Some(Instant::now() + Duration::from_millis(12));
+                }
+            }
+            (true, None) if f.before.is_some() && self.field.waiting.is_some() => {
+                // Find out once: does the text change or not?
+                self.field.waiting = Some(Instant::now() + Duration::from_millis(300));
+            }
+            _ => {
+                self.field.pace.texts += 1;
+                self.settle();
+            }
+        }
+    }
+    /// A key waits for the last edit: ask for the text, less and less often.
+    unsafe fn inquire(&mut self) {
+        let now = Instant::now();
+        if self.field.surrounding && self.field.ask.is_some_and(|t| now >= t) {
+            self.field.asked += 1;
+            self.field.ask = Some(now + Duration::from_millis(6 << self.field.asked.min(5)));
+            wl_proxy_marshal(self.method, 0, name!(""));
+            wl_proxy_marshal(self.method, 3, self.field.serial);
+        }
+    }
+    /// Until when the next key, if it is text, waits for the caret.
+    fn held_back(&self) -> Option<Instant> {
+        let until = self.field.moved.filter(|t| Instant::now() < *t)?;
+        let Some(Event::Key(_, code, 1)) = self.queue.front() else {
+            return None;
+        };
+        let (sym, flags) = self.layout.key(*code)?;
+        let text =
+            !(0xffe1..=0xffee).contains(&sym) && matches!(Key::from_sym(sym, flags), Key::Char(_));
+        (text && self.field.surrounding && !self.field.disabled).then_some(until)
+    }
+    /// Whether the next event is a key that has to wait for `convert`.
+    /// A shortcut must not: Ctrl would never come up behind it.
+    fn early(&self) -> bool {
+        let Some(Event::Key(_, code, 1)) = self.queue.front() else {
+            return false;
+        };
+        let key = self.layout.key(*code);
+        self.field.blind.is_some()
+            && key.is_some_and(|(sym, flags)| flags & !1 == 0 && !(0xffe1..=0xffee).contains(&sym))
+    }
+    /// How long the next key may have to wait.
+    fn deadline(&mut self) -> Option<Instant> {
+        let next = self.next_step();
+        let held = self.field.repeat.filter(|_| self.flight.is_none());
+        let next = match (next, held.map(|(.., at)| at)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (next, self.field.blind.filter(|_| self.flight.is_none())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    fn next_step(&mut self) -> Option<Instant> {
+        if self.flight.is_none() && self.field.waiting.is_none() {
+            if let Some(until) = self.held_back() {
+                return Some(until);
+            }
+        }
+        if self.flight.as_ref().is_some_and(|f| f.held) {
+            let now = Instant::now();
+            return Some(self.field.pace.busy(now).unwrap_or(now));
+        }
+        let reading = self.flight.as_ref().is_some_and(|f| !f.sync.is_null());
+        let waiting = self.field.waiting.filter(|_| !reading)?;
+        if self.queue.is_empty() && self.flight.is_none() {
+            return None;
+        }
+        let ask = self.field.ask.filter(|_| self.flight.is_none());
+        Some(ask.map_or(waiting, |t| t.min(waiting)))
+    }
     unsafe fn release(&mut self) {
+        self.land();
         if !self.grab.is_null() {
             wl_proxy_marshal(self.grab, 0);
             wl_proxy_destroy(self.grab);
@@ -277,14 +641,124 @@ impl Client {
             self.held.remove(&code);
         } else {
             self.held.insert(code);
+            if !self.field.surrounding {
+                self.field.pace.send();
+            }
         }
         wl_proxy_marshal(self.virtual_kb, 1, time, code, down);
     }
 
+    /// Convert the words typed while Vietnamese was off, from memory. Ctrl
+    /// must be up again, or Backspace would delete whole words.
+    unsafe fn convert(&mut self) {
+        let now = Instant::now();
+        if self.flight.is_some() || self.field.blind.is_none() {
+            return;
+        }
+        if self.field.aside.news() {
+            if let Some(action) = self.field.aside.finish(&mut self.field.editor) {
+                self.field.blind = None;
+                self.field.before.clear();
+                let bytes = self.field.bytes(&action);
+                match CString::new(action.text) {
+                    Ok(text) => {
+                        self.field.waiting = Some(now + Duration::from_millis(100));
+                        self.edit(bytes as u32, text);
+                    }
+                    Err(_) => self.field.editor.reset(),
+                }
+                return;
+            }
+        }
+        if !self.field.blind.is_some_and(|t| now >= t) {
+            return;
+        }
+        if self
+            .layout
+            .key(57)
+            .is_some_and(|(_, flags)| flags & !1 != 0)
+        {
+            self.field.blind = Some(now + Duration::from_millis(10));
+            return;
+        }
+        self.field.blind = None;
+        let action = self.field.aside.trust(&mut self.field.editor);
+        self.field.editor.reset();
+        let Some(action) = action else { return };
+        let erase = if self.field.terminal {
+            "\x7f".repeat(action.count)
+        } else {
+            for i in 0..action.count * 2 {
+                let down = u32::from(i % 2 == 0);
+                wl_proxy_marshal(self.virtual_kb, 1, 0u32, 14u32, down);
+                if down == 1 {
+                    self.field.pace.send();
+                }
+            }
+            String::new()
+        };
+        if let Ok(text) = CString::new(erase + &action.text) {
+            self.edit(0, text);
+        }
+    }
+    /// A held key that was sent as text does not repeat by itself.
+    unsafe fn hold(&mut self) {
+        let now = Instant::now();
+        let Some((code, c, at)) = self.field.repeat.filter(|_| self.flight.is_none()) else {
+            return;
+        };
+        if now < at || !self.queue.is_empty() {
+            return;
+        }
+        self.field.repeat = Some((code, c, now + AGAIN));
+        if c == '\x7f' {
+            self.field.editor.press(Key::Backspace);
+        } else {
+            // Not a word any more.
+            self.field.editor.reset();
+        }
+        if let Ok(text) = CString::new(c.to_string()) {
+            self.edit(0, text);
+        }
+    }
     unsafe fn drain(&mut self) {
+        self.convert();
+        self.hold();
+        if self.flight.as_ref().is_some_and(|f| f.held) {
+            self.try_launch();
+        }
+        if let Some(f) = &self.flight {
+            if f.held || !f.sync.is_null() {
+                return;
+            }
+            // Still finding out whether the edit was dropped.
+            if self.field.waiting.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+            if self.field.seen == f.before && self.field.waiting.is_some() {
+                self.strict = Some(true);
+                self.launch();
+                self.field.ask = Some(Instant::now() + Duration::from_millis(12));
+                self.field.waiting = Some(Instant::now() + Duration::from_millis(100));
+                return;
+            }
+            self.settle();
+        }
         while !self.queue.is_empty() && self.error.is_none() {
             if let Some(deadline) = self.field.waiting {
                 if Instant::now() < deadline && self.queue.len() < 512 {
+                    self.inquire();
+                    return;
+                }
+                let silent = self.field.surrounding && self.field.asked == 0;
+                if silent && !self.field.refreshing && !self.field.selecting {
+                    // Chromium reports a key only with the text after it.
+                    self.field.prompted = true;
+                    let now = Instant::now();
+                    self.field.ask = Some(now);
+                    let ms = if self.field.steady { 600 } else { 100 };
+                    self.field.waiting = Some(now + Duration::from_millis(ms));
+                    self.inquire();
                     return;
                 }
                 // Do not replace text relative to an unconfirmed caret.
@@ -298,11 +772,20 @@ impl Client {
                     self.field.refreshing = false;
                 } else if self.field.surrounding {
                     self.field.editor.reset();
+                    self.field.steady = false;
                 }
                 self.field.waiting = None;
             }
+            if self.held_back().is_some() || self.early() {
+                return;
+            }
             match self.queue.pop_front() {
-                Some(Event::Key(time, code, down)) => self.dispatch_key(time, code, down),
+                Some(Event::Key(time, code, down)) => {
+                    self.dispatch_key(time, code, down);
+                    if self.flight.is_some() {
+                        return;
+                    }
+                }
                 Some(Event::Modifiers(d, l, k, g)) => {
                     self.layout.modifiers(d, l, k, g);
                     if !self.virtual_kb.is_null() {
@@ -320,6 +803,13 @@ impl Client {
             self.error = Some("No active Wayland keyboard map");
             return;
         }
+        if self
+            .field
+            .repeat
+            .is_some_and(|(held, ..)| down != 0 || held == code)
+        {
+            self.field.repeat = None;
+        }
         if down == 0 {
             if !self.eaten.remove(&code) {
                 self.forward(time, code, down);
@@ -329,12 +819,41 @@ impl Client {
         if let Some((sym, flags)) = self.layout.key(code) {
             if sym == 32 && flags == 4 {
                 self.field.disabled = !self.field.disabled;
-                self.field.editor.reset();
                 self.eaten.insert(code);
+                let field = &mut self.field;
+                field.editor.reset();
+                field.blind = None;
+                if field.disabled {
+                    field.aside.clear();
+                } else if let Some(action) = field.aside.finish(&mut field.editor) {
+                    field.before.clear();
+                    let bytes = field.bytes(&action);
+                    if let Ok(text) = CString::new(action.text) {
+                        field.waiting = Some(Instant::now() + Duration::from_millis(100));
+                        self.edit(bytes as u32, text);
+                    } else {
+                        field.editor.reset();
+                    }
+                } else if field.aside.asks() {
+                    // Chromium does not report its text while NBoard is off.
+                    field.blind = Some(Instant::now() + field.aside.patience(true));
+                    if field.surrounding {
+                        wl_proxy_marshal(self.method, 0, name!(""));
+                        wl_proxy_marshal(self.method, 3, self.field.serial);
+                    }
+                }
                 return;
             }
+            if self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
+                self.field.aside.key(Key::from_sym(sym, flags));
+            }
             if !self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
+                self.field.blind = None;
                 let key = Key::from_sym(sym, flags);
+                if self.field.editor.vim_command(key) {
+                    self.forward(time, code, down);
+                    return;
+                }
                 let initial_delete = key == Key::Backspace && self.field.last_key.is_none();
                 // A new browser activation can precede the corresponding ATK
                 // caret by several frames. Query after those updates, not while
@@ -393,19 +912,60 @@ impl Client {
                     self.field.editor.press(Key::Select);
                 }
                 self.field.selecting = key == Key::Select;
-                let action = self.field.editor.press(key);
+                self.field.moved = (!matches!(key, Key::Char(_) | Key::Backspace))
+                    .then(|| Instant::now() + Duration::from_millis(50));
+                let left = self.field.editor.left();
+                let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
+                self.field.before = left[from..].to_owned();
+                let mut action = self.field.editor.press(key);
+                let plain = action.forward && action.bytes == 0 && action.text.is_empty();
+                if self.field.direct && plain {
+                    let letter = match key {
+                        Key::Char(c) => Some(c),
+                        Key::Backspace => Some('\x7f'),
+                        _ => None,
+                    };
+                    if let Some(c) = letter {
+                        action.text.push(c);
+                        action.forward = false;
+                        self.field.repeat = Some((code, c, Instant::now() + HOLD));
+                    }
+                }
+                if self.field.surrounding && action.bytes != 0 {
+                    action.bytes = self.field.bytes(&action);
+                }
                 // GTK can process input-method commits before physical
                 // key events. Serialize both streams against its echoes.
+                self.field.ask = None;
+                self.field.asked = 0;
+                self.field.length = usize::MAX;
+                self.field.halfway = None;
                 if self.field.surrounding && matches!(key, Key::Char(_) | Key::Backspace) {
-                    self.field.waiting = Some(Instant::now() + Duration::from_millis(100));
+                    let now = Instant::now();
+                    // Once it has to be asked, the time does not start anew.
+                    let slow = self.field.steady && self.field.prompted;
+                    let ms = if slow { 600 } else { 100 };
+                    self.field.waiting = Some(now + Duration::from_millis(ms));
+                    self.field.ask = self.field.prompted.then(|| now + Duration::from_millis(3));
+                    if action.bytes != 0 {
+                        self.field.expect(action.count, action.bytes, &action.text);
+                    }
                 }
                 if action.bytes != 0 || !action.text.is_empty() {
-                    let Ok(text) = CString::new(action.text) else {
+                    let Ok(mut text) = CString::new(action.text) else {
                         self.field.editor.reset();
                         self.forward(time, code, down);
                         return;
                     };
-                    if action.bytes != 0 && !self.field.surrounding {
+                    let mut bytes = action.bytes as u32;
+                    if self.field.terminal && !self.field.surrounding {
+                        // A terminal hands the text to its program as it is.
+                        let erase = "\x7f".repeat(action.count).into_bytes();
+                        let all = [erase.as_slice(), text.as_bytes()].concat();
+                        text = CString::new(all).unwrap_or_default();
+                        bytes = 0;
+                    } else if bytes != 0 && !self.field.surrounding {
+                        bytes = 0;
                         // A client that omits surrounding_text may ignore
                         // byte deletions. Only use the physical Backspace
                         // when this layout really maps it to BackSpace.
@@ -418,15 +978,17 @@ impl Client {
                         for _ in 0..action.count {
                             wl_proxy_marshal(vk, 1, time, BACKSPACE, 1u32);
                             wl_proxy_marshal(vk, 1, time, BACKSPACE, 0u32);
+                            self.field.pace.send();
                         }
-                    } else if action.bytes != 0 {
-                        wl_proxy_marshal(self.method, 2, action.bytes as u32, 0u32);
                     }
-                    if !text.as_bytes().is_empty() {
-                        wl_proxy_marshal(self.method, 0, text.as_ptr());
+                    self.edit(bytes, text);
+                    if action.forward {
+                        if let Some(f) = &mut self.flight {
+                            f.key = Some((time, code));
+                            return;
+                        }
                     }
-                    wl_proxy_marshal(self.method, 3, self.field.serial);
-                    if !self.field.surrounding && !action.forward {
+                    if !self.field.surrounding && !action.forward && !self.field.direct {
                         self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
                     }
                 }
@@ -438,6 +1000,15 @@ impl Client {
         }
         self.forward(time, code, down);
     }
+}
+
+unsafe extern "C" fn synced(data: Obj, sync: Obj, _: u32, _: *const Message, _: *const Arg) -> i32 {
+    let c = &mut *data.cast::<Client>();
+    if c.flight.as_ref().is_some_and(|f| f.sync == sync) {
+        c.arrived();
+        c.drain();
+    }
+    0
 }
 
 unsafe extern "C" fn method(
@@ -458,19 +1029,40 @@ unsafe extern "C" fn method(
         }
         2 => {
             let bytes = CStr::from_ptr((*a).text).to_bytes();
-            if bytes.len() <= 4000 && next.allowed != Some(false) && !c.field.disabled {
+            if bytes.len() <= 4000 && next.allowed != Some(false) {
                 next.text = std::str::from_utf8(bytes)
                     .ok()
                     .map(|s| (s.to_owned(), (*a.add(1)).u, (*a.add(2)).u));
             }
         }
         3 => next.external = (*a).u != 0,
-        4 => next.allowed = Some(allowed((*a).u, (*a.add(1)).u)),
+        4 => {
+            next.terminal = (*a.add(1)).u == TERMINAL;
+            let purpose = if next.terminal { 0 } else { (*a.add(1)).u };
+            next.allowed = Some(allowed((*a).u, purpose));
+        }
         5 => {
-            if next.activation.is_some() {
+            let refocused = next.activation.is_some();
+            if refocused {
                 c.queue.clear();
+                c.land();
             }
-            if !c.field.done() {
+            if let Some(f) = &mut c.flight {
+                f.raced |= !f.sync.is_null();
+            }
+            let listening = c.field.done();
+            if refocused && listening && !c.field.terminal && super::sway::in_terminal() {
+                c.field.terminal = true;
+                c.field.pace.frames = true;
+                c.field.direct = true;
+            }
+            let sent = |f: &Flight| !f.held && f.sync.is_null();
+            if c.field.waiting.is_none() && c.flight.as_ref().is_some_and(sent) {
+                // Applied although the state had changed.
+                c.strict = Some(false);
+                c.settle();
+            }
+            if !listening {
                 c.release();
             } else if c.grab.is_null() {
                 if let Some(browser) = &mut c.browser {
@@ -542,6 +1134,7 @@ unsafe extern "C" fn keyboard(
 
 pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> io::Result<()> {
     let mut client = Client::new();
+    client.display = display;
     // Keep the allocation stable and do not hold Rust references into
     // the state while dispatching callbacks through libwayland.
     let c = std::ptr::addr_of_mut!(client);
@@ -584,7 +1177,7 @@ pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> 
         }
         while (*c).error.is_none() {
             (*c).drain();
-            let deadline = (*c).field.waiting.filter(|_| !(*c).queue.is_empty());
+            let deadline = (*c).deadline();
             let browser = (*c).browser.as_ref().map(Browser::fd);
             if deadline.is_some() || browser.is_some() {
                 match readable(display, deadline, browser)? {
@@ -658,9 +1251,99 @@ mod tests {
         assert!(!field.done());
         assert!(field.waiting.is_none());
         field.pending.activation = Some(true);
-        assert!(!field.done()); // No purpose information in the new field.
+        // No purpose means an ordinary field, about which nothing is known.
+        assert!(field.done());
         assert_eq!(field.serial, 4);
         assert!(field.editor.press(Key::Char('s')).forward);
+        // What the next field says counts again.
+        field.pending = activation("dầu", false);
+        assert!(!field.done());
+    }
+
+    #[test]
+    fn text_waits_for_the_keys_before_it() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        assert!(pace.busy(Instant::now()).is_none());
+        pace.send();
+        pace.send();
+        let sent = pace.sent.unwrap();
+        assert_eq!(pace.busy(sent), Some(sent + ms(20)));
+        // One of the two keys is answered.
+        pace.reply(sent + ms(5));
+        assert_eq!(pace.busy(sent + ms(6)), Some(sent + ms(20)));
+        pace.reply(sent + ms(7));
+        assert!(pace.busy(sent + ms(7)).is_none());
+        // An application that answers may take long to do so.
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.heard = None;
+        assert_eq!(pace.busy(sent), Some(sent + ms(600)));
+        assert!(pace.busy(sent + ms(600)).is_none());
+        assert!(!pace.replies);
+        // One reply for a text and the key after it.
+        pace.replies = true;
+        pace.texts = 1;
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(1));
+        assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(60)));
+        assert!(pace.busy(sent + ms(60)).is_none());
+        assert!(pace.replies);
+    }
+
+    #[test]
+    fn half_an_edit_does_not_count_as_a_change() {
+        let mut field = Field {
+            pending: activation("90 đo", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        let action = field.editor.press(Key::Char('o'));
+        assert_eq!((action.bytes, action.text.as_str()), (1, "ô"));
+        field.expect(action.count, action.bytes, &action.text);
+        let mut report = |text: &str| {
+            field.pending = Update {
+                text: Some((text.into(), text.len() as u32, text.len() as u32)),
+                external: true,
+                ..Update::default()
+            };
+            field.done();
+            field.waiting.is_some()
+        };
+        assert!(report("90 đ"));
+        assert!(!report("90 đô"));
+        assert_eq!(field.editor.press(Key::Char('j')).text, "ộ");
+    }
+
+    #[test]
+    fn bytes_are_counted_in_the_reported_text() {
+        let mut field = Field {
+            pending: activation("công ty\u{a0}", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        assert_eq!(field.editor.left(), "công ty ");
+        let action = Action {
+            bytes: 4,
+            count: 4,
+            text: String::new(),
+            forward: false,
+        };
+        field.before = " ty ".into();
+        assert_eq!(field.bytes(&action), 5);
+        // Firefox still shows the letter from before the edit.
+        field.seen = Some(("tu".into(), 2, 2));
+        field.before = "tư".into();
+        let action = Action {
+            bytes: 2,
+            count: 1,
+            text: "ừ".into(),
+            forward: false,
+        };
+        assert_eq!(field.bytes(&action), 2);
+        field.outdated = true;
+        assert_eq!(field.bytes(&action), 1);
     }
 
     #[test]

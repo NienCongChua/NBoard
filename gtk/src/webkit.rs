@@ -206,7 +206,8 @@ pub(super) unsafe fn press(
                 edit.text.push(c);
             }
         }
-        view.replace(edit.remove + usize::from(key == Key::Backspace), &edit.text);
+        let erased = key == Key::Backspace && (edit.forward || !enabled);
+        view.replace(edit.remove + usize::from(erased), &edit.text);
     }
     true
 }

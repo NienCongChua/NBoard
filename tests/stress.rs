@@ -1,4 +1,16 @@
-use nboard::{convert, Key, Session};
+use nboard::{convert_with, settings::Settings, Key, Session};
+use std::sync::Arc;
+
+// The matrices below cover the typing rules alone, not the word lists.
+fn convert(text: &str) -> String {
+    thread_local!(static BARE: Arc<Settings> = Arc::new(Settings {
+        english: false,
+        code: false,
+        repair: false,
+        ..Settings::default()
+    }));
+    convert_with(Session::with(BARE.with(Arc::clone)), text)
+}
 
 #[test]
 fn multi_key_sequences() {

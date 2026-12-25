@@ -4,5 +4,6 @@ mod editing;
 mod keyboard;
 mod wire;
 fn main() -> std::io::Result<()> {
+    nboard::settings::watch("");
     wire::run()
 }

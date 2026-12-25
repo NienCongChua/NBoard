@@ -4,7 +4,7 @@
 use nboard::{Key, Session};
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Editor {
     input: Session,
     expected: VecDeque<String>,
@@ -67,6 +67,69 @@ impl Editor {
         self.input.sync(left, right, cursor != anchor);
     }
 
+    pub fn vim_command(&mut self, key: Key) -> bool {
+        self.input.vim_command(key)
+    }
+    /// A new field: forget the old one, and Vim's mode there.
+    pub fn focus(&mut self) {
+        self.reset();
+        self.input.vim_reset();
+    }
+    /// The report may show how the text was some keys ago.
+    #[allow(dead_code)]
+    pub fn echoes(&self, text: &str, cursor: u32, anchor: u32) -> bool {
+        let left = text.get(..cursor as usize).unwrap_or_default();
+        cursor == anchor
+            && self.expected.iter().any(|v| {
+                if v.is_empty() {
+                    left.is_empty()
+                } else {
+                    left.ends_with(v.as_str())
+                }
+            })
+    }
+    /// The text known before the caret.
+    #[allow(dead_code)]
+    pub fn left(&self) -> &str {
+        self.input.prefix()
+    }
+    /// Characters known before the caret.
+    #[allow(dead_code)]
+    pub fn length(&self) -> usize {
+        self.input.prefix().chars().count()
+    }
+    /// The application handles a key without NBoard: its report counts.
+    #[allow(dead_code)]
+    pub fn press_plain(&mut self) {
+        self.expected.clear();
+    }
+    /// Convert the words in `typed` if they stand before the caret.
+    #[allow(dead_code)]
+    pub fn rescue(&mut self, typed: &mut Session) -> Option<Action> {
+        let words = typed.prefix().to_owned();
+        let before = self.input.prefix().strip_suffix(words.as_str())?;
+        let joined =
+            words.starts_with(char::is_alphanumeric) && before.ends_with(char::is_alphanumeric);
+        if words.is_empty() || joined {
+            return None;
+        }
+        let edit = typed.rescue();
+        if edit.remove == 0 {
+            return None;
+        }
+        let gone = words.chars().rev().take(edit.remove);
+        let bytes = gone.map(char::len_utf8).sum();
+        std::mem::swap(&mut self.input, typed);
+        self.expected.clear();
+        self.expected
+            .push_back(suffix(self.input.prefix()).to_owned());
+        Some(Action {
+            bytes,
+            count: edit.remove,
+            text: edit.text,
+            forward: false,
+        })
+    }
     pub fn press(&mut self, key: Key) -> Action {
         let left = self.input.prefix();
         let start = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
@@ -113,9 +176,133 @@ impl Editor {
     }
 }
 
+/// What happens in a field while Vietnamese is off: the keys, and the text
+/// the application reports. Switching on can then convert the last words.
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Aside {
+    typed: Session,
+    last: Option<std::time::Instant>,
+    heard: Option<(String, u32, u32)>,
+    /// The application reported some text since then.
+    reported: bool,
+}
+#[allow(dead_code)]
+impl Aside {
+    pub fn clear(&mut self) {
+        self.typed.clear();
+        self.heard = None;
+        self.reported = false;
+    }
+    pub fn key(&mut self, key: Key) {
+        self.typed.observe(key);
+        self.last = Some(std::time::Instant::now());
+    }
+    /// Whether there is something to convert, should a report confirm it.
+    pub fn asks(&self) -> bool {
+        !self.typed.prefix().trim().is_empty()
+    }
+    /// No report confirms the words, but none denies them either: some
+    /// applications say nothing, or say it much later. The keys went there a
+    /// moment ago, so convert them from memory.
+    pub fn trust(&mut self, editor: &mut Editor) -> Option<Action> {
+        let recent = self.last.is_some_and(|t| t.elapsed().as_secs() < 8);
+        let words = self.typed.prefix().to_owned();
+        let denied = self.heard.take().is_some_and(|(text, cursor, anchor)| {
+            let left = text.get(..cursor as usize).unwrap_or_default();
+            let part = words
+                .char_indices()
+                .skip(1)
+                .any(|(i, _)| left.ends_with(&words[..i]));
+            cursor != anchor || !(left.is_empty() || part || left.ends_with(&words))
+        });
+        if !recent || denied {
+            self.clear();
+            return None;
+        }
+        let n = words.len() as u32;
+        self.hear(&words, n, n);
+        let action = self.finish(editor);
+        self.clear();
+        action
+    }
+    /// How long to wait for a report before `trust`. An application that
+    /// reports may be busy, and would get the keys and the text out of order.
+    pub fn patience(&self, reliable: bool) -> std::time::Duration {
+        std::time::Duration::from_millis(if self.reported && reliable { 500 } else { 60 })
+    }
+    pub fn reported(&self) -> bool {
+        self.reported
+    }
+    pub fn news(&self) -> bool {
+        self.heard.is_some()
+    }
+    pub fn hear(&mut self, text: &str, cursor: u32, anchor: u32) {
+        self.reported |= !text.is_empty();
+        self.heard = (text.len() <= 4000).then(|| (text.to_owned(), cursor, anchor));
+    }
+    /// Vietnamese is on again. Without a report that ends with the typed
+    /// words, nothing is known and nothing is changed.
+    pub fn finish(&mut self, editor: &mut Editor) -> Option<Action> {
+        editor.reset();
+        let mut typed = self.typed.clone();
+        let (text, cursor, anchor) = self.heard.take()?;
+        if cursor != anchor {
+            return None;
+        }
+        editor.sync(&text, cursor, anchor);
+        let action = editor.rescue(&mut typed);
+        if action.is_none() {
+            editor.reset();
+        } else {
+            self.clear();
+        }
+        action
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switching_on_converts_only_confirmed_words() {
+        let typing = |report: &str| {
+            let (mut aside, mut e) = (Aside::default(), Editor::default());
+            for c in "tieengs vieetj".chars() {
+                aside.key(Key::Char(c));
+            }
+            let n = report.len() as u32;
+            aside.hear(report, n, n);
+            aside.finish(&mut e).map(|a| (a.bytes, a.count, a.text))
+        };
+        let (bytes, count, text) = typing("đã gõ tieengs vieetj").unwrap();
+        assert_eq!(bytes, count);
+        let kept = &"tieengs vieetj"[..14 - bytes];
+        assert_eq!(format!("{kept}{text}"), "tiếng việt");
+        // Late, elsewhere, or joined to an older word.
+        for report in ["tieengs vieet", "", "atieengs vieetj"] {
+            assert!(typing(report).is_none(), "{report}");
+        }
+    }
+    #[test]
+    fn silence_is_trusted_but_other_text_is_not() {
+        for (report, ok) in [
+            (None, true),
+            (Some(""), true),
+            (Some("tieen"), true),
+            (Some("trang khác"), false),
+        ] {
+            let (mut aside, mut e) = (Aside::default(), Editor::default());
+            for c in "tieengs".chars() {
+                aside.key(Key::Char(c));
+            }
+            if let Some(text) = report {
+                aside.hear(text, text.len() as u32, text.len() as u32);
+            }
+            assert_eq!(aside.trust(&mut e).is_some(), ok, "{report:?}");
+            assert!(!aside.asks());
+        }
+    }
     #[test]
     fn cursor_bytes_and_selection() {
         let mut e = Editor::default();

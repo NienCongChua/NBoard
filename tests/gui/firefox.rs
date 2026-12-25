@@ -206,6 +206,31 @@ pub unsafe fn run(home: &Path) {
         wait_field(w, &format!("{trial}-!"));
     }
     println!("PASS Firefox tone keys inside a clicked word");
+    // Backspace right after Space gives the keys back, and Ctrl+Space
+    // converts what was typed with Vietnamese off.
+    for delay in [40, 5] {
+        let typing = |keys: &str| {
+            for c in keys.chars() {
+                key(d, if c == '\x08' { 0xff08 } else { c as usize }, false);
+                thread::sleep(Duration::from_millis(delay));
+            }
+        };
+        typing("coongty \x08");
+        wait_field(w, &format!("{trial}-coongty!"));
+        key(d, 0x20, true);
+        typing(" tieengs vieetj");
+        wait_field(w, &format!("{trial}-coongty tieengs vieetj!"));
+        key(d, 0x20, true);
+        wait_field(w, &format!("{trial}-coongty tiếng việt!"));
+        typing(" nhes");
+        wait_field(w, &format!("{trial}-coongty tiếng việt nhé!"));
+        thread::sleep(Duration::from_millis(300));
+        wait_field(w, &format!("{trial}-coongty tiếng việt nhé!"));
+        key(d, 0xff0d, false);
+        trial += 1;
+        wait_field(w, &format!("{trial}-!"));
+    }
+    println!("PASS Firefox undo and rescue");
     let sentence = "Ddaay laf ddaif tieengs nois Vieetj Nam, phats thanh tuwf ddaif truyeenf hinhf Haf Nooij. ";
     let words = "Đây/là/đài/tiếng/nói/Việt/Nam,/phát/thanh/từ/đài/truyền/hình/Hà/Nội.";
     for (restart, delay) in [120, 60, 30, 15, 5, 0].into_iter().enumerate() {

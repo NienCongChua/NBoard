@@ -2,7 +2,7 @@
 //! only direct input styles. No nested preedit or status callbacks are needed.
 use super::probe::{Probe, Stage};
 use super::Display;
-use nboard::{Key, Session};
+use nboard::{Edit, Key, Session};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -77,10 +77,22 @@ struct Context {
     attrs: [u32; 7],
     key_window: usize,
     disabled: bool,
+    app: Option<String>,
     // The caret moved to text we have not seen.
     lost: bool,
 }
 impl Context {
+    fn identify(&mut self, d: &Display) {
+        if self.app.is_some() {
+            return;
+        }
+        let window = self.attrs[3].max(self.attrs[4]) as usize;
+        let app = d.program(self.key_window).or_else(|| d.program(window));
+        let app = app.unwrap_or_default();
+        self.session.set_app(&app);
+        self.disabled = !nboard::settings::starts_vietnamese(&app);
+        self.app = Some(app);
+    }
     fn forget(&mut self) {
         self.session.clear();
         self.lost = true;
@@ -229,6 +241,28 @@ impl Client {
         self.output.push_back(frame(63, commit));
         self.output.push_back(frame(61, words(&[1, ic])));
     }
+    /// Returns false, sending nothing, if the text cannot be encoded.
+    fn replace(&mut self, display: &Display, ic: u16, event: &[u8], edit: &Edit) -> bool {
+        if edit.remove == 0 && edit.text.is_empty() {
+            return true;
+        }
+        let Some(compound) = compound(&edit.text, |text| display.compound(text)) else {
+            if let Some(c) = self.contexts.get_mut(&ic) {
+                c.session.clear();
+            }
+            return false;
+        };
+        // Each output event waits for the corresponding XIM_SYNC_REPLY,
+        // while the main dispatch loop continues to answer IC requests.
+        let mut back = event.to_vec();
+        back[9] = display.backspace;
+        back[36..38].fill(0);
+        for _ in 0..edit.remove {
+            self.output.push_back(frame(60, back.clone()));
+        }
+        self.commit(ic, compound);
+        true
+    }
     fn key(&mut self, display: &Display, ic: u16, data: &[u8]) {
         if data.len() < 40 {
             return;
@@ -248,6 +282,7 @@ impl Client {
             c.key_window = window;
             display.watch(window);
         }
+        c.identify(display);
         let flags = word(&event, 36) as u32;
         let sym = display.symbol(event[9], flags);
         // Xlib does not recognize a modifier press that we forward back
@@ -267,10 +302,22 @@ impl Client {
             .and_then(|channel| channel.prefix(&event));
         if sym == 32 && flags & 13 == 4 {
             c.disabled = !c.disabled;
-            c.forget();
+            nboard::settings::toggled(c.app.as_deref().unwrap_or(""), !c.disabled);
+            let edit = if c.disabled {
+                Edit::PASS
+            } else {
+                c.session.rescue()
+            };
+            if edit.remove == 0 {
+                c.forget();
+            } else {
+                c.lost = false;
+                self.replace(display, ic, &event, &edit);
+            }
             return;
         }
         if c.disabled {
+            c.session.observe(Key::from_sym(sym, flags));
             self.output.push_back(frame(60, event));
             return;
         }
@@ -281,9 +328,15 @@ impl Client {
             c.session.sync_partial(&left, false);
         }
         let pressed = Key::from_sym(sym, flags);
+        if c.session.vim_command(pressed) {
+            self.output.push_back(frame(60, event));
+            return;
+        }
         match pressed {
             Key::Char(letter) if std::mem::take(&mut c.lost) => {
-                if letter.is_ascii_alphabetic()
+                if (letter.is_ascii_alphabetic()
+                    || letter.is_ascii_digit()
+                        && nboard::settings::current().method == nboard::settings::Method::Vni)
                     && !std::mem::take(&mut self.selected)
                     && display.can_probe(window)
                 {
@@ -307,21 +360,9 @@ impl Client {
         {
             c.lost = true;
         }
-        if edit.remove != 0 || !edit.text.is_empty() {
-            let Some(compound) = compound(&edit.text, |text| display.compound(text)) else {
-                c.session.clear();
-                self.output.push_back(frame(60, event));
-                return;
-            };
-            // Each output event waits for the corresponding XIM_SYNC_REPLY,
-            // while the main dispatch loop continues to answer IC requests.
-            let mut back = event.clone();
-            back[9] = display.backspace;
-            back[36..38].fill(0);
-            for _ in 0..edit.remove {
-                self.output.push_back(frame(60, back.clone()));
-            }
-            self.commit(ic, compound);
+        if !self.replace(display, ic, &event, &edit) {
+            self.output.push_back(frame(60, event));
+            return;
         }
         if edit.forward {
             self.output.push_back(frame(60, event));

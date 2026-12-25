@@ -117,6 +117,23 @@ static MAJOR: AtomicUsize = AtomicUsize::new(3);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static PARENT: AtomicUsize = AtomicUsize::new(0);
 
+/// The file name of the running program, as used in the settings.
+fn app() -> &'static str {
+    static APP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    APP.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.file_name()?.to_str()?.to_owned()))
+            .unwrap_or_default()
+    })
+}
+/// Returns whether Vietnamese was on before.
+fn toggle_language() -> bool {
+    let was = ENABLED.fetch_xor(true, Relaxed);
+    nboard::settings::toggled(app(), !was);
+    was
+}
+
 struct State {
     input: RefCell<Session>,
     widget: Cell<Ptr>,
@@ -420,14 +437,18 @@ unsafe fn process(
         s.terminal.finish(ctx, s);
         s.terminal.cancel(s);
         s.webkit.toggle();
-        if ENABLED.fetch_xor(true, Relaxed) {
+        let was = toggle_language();
+        if was {
             s.web_edit.set(None);
         }
         s.startup.close();
         s.pending.take();
         s.select_all_until.set(None);
         s.completion.set(None);
-        s.input.borrow_mut().clear();
+        let typed = std::mem::take(&mut *s.input.borrow_mut());
+        if !was {
+            rescue(ctx, event, s, typed);
+        }
         return true;
     }
     let enabled = ENABLED.load(Relaxed);
@@ -435,15 +456,26 @@ unsafe fn process(
     if (!enabled && !webkit4) || sensitive(ctx, s.widget.get()) {
         s.terminal.cancel(s);
         s.webkit.clear();
-        s.web_edit.set(None);
+        let last = s.web_edit.take();
         s.startup.close();
         s.pending.take();
         s.select_all_until.set(None);
         s.completion.set(None);
-        s.input.borrow_mut().clear();
+        if enabled || webkit4 || sensitive(ctx, s.widget.get()) {
+            s.input.borrow_mut().clear();
+        } else if (0xffe1..=0xffee).contains(&sym) {
+            // Ctrl of the switch belongs to the same burst.
+            s.web_edit.set(last);
+        } else {
+            s.input.borrow_mut().observe(Key::from_sym(sym, flags));
+            s.web_edit.set(Some(std::time::Instant::now()));
+        }
         return false;
     }
     if (0xffe1..=0xffee).contains(&sym) {
+        return false;
+    }
+    if s.input.borrow_mut().vim_command(Key::from_sym(sym, flags)) {
         return false;
     }
     if webkit4 {
@@ -495,7 +527,9 @@ unsafe fn process(
     if let Some(consumed) = s.startup.extend(ctx, k, replacing_all) {
         return consumed;
     }
-    if k == Key::Backspace && s.widget.get().is_null() && accessible::deleting(ctx, s) {
+    // Giving the keys back is an edit like that of a letter.
+    let undo = k == Key::Backspace && s.input.borrow().undoable();
+    if k == Key::Backspace && !undo && s.widget.get().is_null() && accessible::deleting(ctx, s) {
         return false;
     }
     if replacing_all {
@@ -547,8 +581,9 @@ unsafe fn process(
     if !local && !continuing && matches!(k, Key::Char(_) | Key::Break) {
         s.moz_local.set(None);
     }
-    let known = !continuing && !local && matches!(k, Key::Char(_) | Key::Break) && sync(ctx, s);
-    let field = if !known && s.widget.get().is_null() && matches!(k, Key::Char(_) | Key::Break) {
+    let edits = undo || matches!(k, Key::Char(_) | Key::Break);
+    let known = !continuing && !local && edits && sync(ctx, s);
+    let field = if !known && s.widget.get().is_null() && edits {
         accessible::focused(s)
     } else {
         None
@@ -592,6 +627,9 @@ unsafe fn process(
             }
             return f.submit(ctx, s, edit.remove as i32, text, replacing_all);
         }
+        if undo && !edit.forward {
+            return f.submit(ctx, s, edit.remove as i32, edit.text, false);
+        }
         // An invalid syllable can need restoring even after its last
         // commit was acknowledged, e.g. "vieet" followed by Enter.
         if k == Key::Break && edit.remove != 0 {
@@ -601,9 +639,76 @@ unsafe fn process(
             return false;
         }
     }
+    apply(ctx, event, s, edit, known, web)
+}
+
+// `left` ends with `typed`, which does not go on with an older word.
+fn ends_apart(left: &str, typed: &str) -> bool {
+    let left = left.replace('\u{a0}', " ");
+    let old = |before: &str| before.ends_with(char::is_alphanumeric);
+    left.strip_suffix(typed)
+        .is_some_and(|before| !typed.starts_with(char::is_alphanumeric) || !old(before))
+}
+
+// Convert the words typed just before Vietnamese was switched on, only where
+// they still stand before the caret.
+unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
+    let typed = input.prefix().to_owned();
+    let w = s.widget.get();
+    if typed.trim().is_empty() || sensitive(ctx, w) || selected(w) {
+        return;
+    }
+    let (mut here, mut selection) = (false, false);
+    let known = surrounding(ctx, |left, _, selected| {
+        selection = selected;
+        here = !selected && ends_apart(left, &typed);
+    });
+    let web = is_widget(w, cstr!("WebKitWebView")) || is_widget(w, cstr!("MozContainer"));
+    let last = s.web_edit.take();
+    if web && !here && !selection {
+        // The report can still lack the last keys, as in `process`.
+        let gap = s.webkit.event_gap(event);
+        here = webkit::same_burst(last, std::time::Instant::now(), gap);
+    }
+    let field = if !known && w.is_null() {
+        accessible::focused(s)
+    } else {
+        None
+    };
+    if let Some(f) = &field {
+        here = !f.code_terminal() && f.follows(&typed);
+    } else if !known && !web {
+        here = is_widget(w, cstr!("VteTerminal"));
+    }
+    if !here {
+        return;
+    }
+    let edit = input.rescue();
+    if edit.remove == 0 {
+        return;
+    }
+    s.input.replace(input);
+    if let Some(f) = field {
+        f.submit(ctx, s, edit.remove as i32, edit.text, false);
+    } else {
+        apply(ctx, event, s, edit, known, web);
+        s.web_edit.set(web.then(std::time::Instant::now));
+    }
+}
+
+// Returns whether the key was consumed.
+unsafe fn apply(
+    ctx: Ptr,
+    event: Ptr,
+    s: &State,
+    edit: nboard::Edit,
+    known: bool,
+    web: bool,
+) -> bool {
     if edit.remove != 0 {
         let n = edit.remove as i32;
         let w = s.widget.get();
+        let moz = is_widget(w, cstr!("MozContainer"));
         if is_widget(w, cstr!("VteTerminal")) && terminal(w, &edit) {
             return !edit.forward;
         }
@@ -831,6 +936,8 @@ unsafe fn register(module: Ptr, major: usize) -> Type {
     {
         return 0;
     }
+    nboard::settings::watch(app());
+    ENABLED.store(nboard::settings::starts_vietnamese(app()), Relaxed);
     PARENT.store(obj.class as usize, Relaxed);
     MAJOR.store(major, Relaxed);
     let info = Info {

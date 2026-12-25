@@ -141,6 +141,14 @@ extern "C" {
         data: *mut *mut u8,
     ) -> i32;
     fn XFree(data: P) -> i32;
+    fn XQueryTree(
+        d: P,
+        w: Id,
+        root: *mut Id,
+        parent: *mut Id,
+        children: *mut *mut Id,
+        n: *mut u32,
+    ) -> i32;
     fn XKeysymToKeycode(d: P, sym: Id) -> u8;
     fn XkbKeycodeToKeysym(d: P, key: u8, group: i32, level: i32) -> Id;
     fn Xutf8TextListToTextProperty(
@@ -170,6 +178,7 @@ struct Display {
     protocol: Id,
     connect: Id,
     more: Id,
+    pid: Id,
     backspace: u8,
     right: u8,
     chord: u8,
@@ -263,6 +272,7 @@ impl Display {
             protocol: atom("_XIM_PROTOCOL"),
             connect: atom("_XIM_XCONNECT"),
             more: atom("_XIM_MOREDATA"),
+            pid: atom("_NET_WM_PID"),
             backspace: XKeysymToKeycode(raw, 0xff08),
             right: XKeysymToKeycode(raw, 0xff53),
             chord: XKeysymToKeycode(raw, probe::CHORD_SYM),
@@ -310,6 +320,40 @@ impl Display {
                 .split(|&b| b == 0)
                 .any(|name| name.starts_with(b"dev.zed.Zed"))
             && probe::bound()
+    }
+    /// The program that owns a window or one of its parents.
+    fn program(&self, window: Id) -> Option<String> {
+        let mut window = window;
+        for _ in 0..8 {
+            if window <= 1 || window == self.root {
+                return None;
+            }
+            let pid = unsafe { self.property(window, self.pid, 6, false) };
+            if let Some(pid) = pid.get(..4) {
+                let pid = u32::from_ne_bytes(pid.try_into().ok()?);
+                let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+                return Some(exe.file_name()?.to_str()?.to_owned());
+            }
+            let (mut root, mut parent, mut children, mut n) = (0, 0, null_mut(), 0);
+            unsafe {
+                let ok = XQueryTree(
+                    self.raw,
+                    window,
+                    &mut root,
+                    &mut parent,
+                    &mut children,
+                    &mut n,
+                );
+                if !children.is_null() {
+                    XFree(children.cast());
+                }
+                if ok == 0 {
+                    return None;
+                }
+            }
+            window = parent;
+        }
+        None
     }
     fn read_selection(&self) {
         unsafe {
@@ -626,6 +670,7 @@ fn main() -> io::Result<()> {
         .next()
         .ok_or_else(|| io::Error::other("nboard xim PROGRAM [ARGS]"))?;
     let mut d = unsafe { Display::start()? };
+    nboard::settings::watch("");
     if program == "--session" {
         use std::os::unix::fs::MetadataExt;
         let pid = args

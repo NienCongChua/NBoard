@@ -1,4 +1,6 @@
 //! Per-user deployment. Only the explicit default command opts into X11 login.
+mod desktop;
+pub mod doctor;
 mod elf;
 mod login;
 mod zed;
@@ -154,6 +156,12 @@ impl Layout {
                 "accessories-text-editor",
                 "editor",
             ),
+            (
+                "settings",
+                "NBoard – Cài đặt",
+                "preferences-desktop-keyboard",
+                "settings",
+            ),
             ("rollback", "NBoard – Tắt bộ gõ", "edit-undo", "rollback"),
             (
                 "enable",
@@ -181,6 +189,11 @@ impl Layout {
         write(
             &self.base.join("LICENSE"),
             include_bytes!("../LICENSE"),
+            0o644,
+        )?;
+        write(
+            &self.base.join("THIRD-PARTY.md"),
+            include_bytes!("../THIRD-PARTY.md"),
             0o644,
         )?;
         for (name, bytes) in helpers {
@@ -225,6 +238,7 @@ impl Layout {
     fn remove(&self) -> io::Result<()> {
         self.verify()?;
         self.restore()?;
+        self.unset_desktops()?;
         // An unreadable Zed keymap must not keep NBoard installed.
         if let Err(e) = zed::unbind() {
             eprintln!("Could not change Zed's keymap: {e}");
@@ -236,7 +250,7 @@ impl Layout {
         if fs::read_link(&self.bin).ok() == Some(self.base.join("nboard")) {
             fs::remove_file(&self.bin)?;
         }
-        for id in ["editor", "code", "rollback", "enable", "kwin"] {
+        for id in ["editor", "code", "settings", "rollback", "enable", "kwin"] {
             let entry = self.launcher(id);
             if fs::read_to_string(&entry).is_ok_and(|e| e.contains("X-NBoard-Managed=true\n")) {
                 fs::remove_file(entry)?;
@@ -251,6 +265,7 @@ impl Layout {
             self.base.join("nboard-xim"),
             self.base.join("nboard-wayland"),
             self.base.join("LICENSE"),
+            self.base.join("THIRD-PARTY.md"),
             self.base.join("disabled"),
             self.preferences(),
             self.base.join("login-origin"),
@@ -341,7 +356,22 @@ pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
             }
             Ok(())
         }
-        "default" => l.activate(),
+        "default" => l.make_default(),
+        "doctor" => {
+            let mut well = true;
+            for f in doctor::examine() {
+                well &= f.good;
+                println!("{} {}", if f.good { "✓" } else { "✗" }, f.what);
+                if !f.advice.is_empty() {
+                    println!("  → {}", f.advice);
+                }
+            }
+            if well {
+                Ok(())
+            } else {
+                Err(io::Error::other("see the lines marked ✗"))
+            }
+        }
         "uninstall" => l.remove(),
         "kwin" => {
             l.verify()?;
@@ -356,9 +386,10 @@ pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
             l.verify()?;
             if action == "rollback" {
                 l.restore()?;
+                l.unset_desktops()?;
                 l.set_enabled(false)?;
             } else if l.preferences().exists() {
-                return l.activate();
+                return l.make_default();
             } else {
                 l.set_enabled(true)?;
             }
@@ -404,7 +435,7 @@ pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
             let other = (!login::nboard_im(&choice))
                 .then(|| format!("{choice} at next X11 login (nboard use nboard switches back)"));
             println!(
-                "NBoard {} • {} • {}",
+                "NBoard {} • {}{} • {}",
                 env!("CARGO_PKG_VERSION"),
                 if let Some(other) = &other {
                     other
@@ -415,6 +446,10 @@ pub fn dispatch(action: &str, args: &[OsString]) -> io::Result<()> {
                 } else {
                     "system default"
                 },
+                l.desktops()
+                    .iter()
+                    .map(|name| format!(" • {name}"))
+                    .collect::<String>(),
                 l.base.display()
             );
             Ok(())

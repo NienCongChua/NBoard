@@ -1,14 +1,29 @@
 use std::io::{self, BufRead, Write};
+mod commands;
 mod install;
-fn main() -> io::Result<()> {
+mod window;
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nboard: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+fn run() -> io::Result<()> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|s| s.to_str()) {
         Some(
             cmd @ ("install" | "uninstall" | "default" | "rollback" | "enable" | "run" | "qt"
-            | "xim" | "kwin" | "editor" | "code" | "status" | "use" | "zed"),
+            | "xim" | "kwin" | "editor" | "code" | "status" | "use" | "zed" | "doctor"),
         ) => return install::dispatch(cmd, &args[1..]),
+        Some(cmd @ ("set" | "macro" | "charset" | "learn")) => {
+            return commands::dispatch(cmd, &args[1..])
+        }
+        Some("settings") => return window::run(),
         Some("--help" | "-h") => {
-            println!("NBoard Telex {}\n  nboard [convert] [TEXT]\n  nboard install | default | status | rollback | enable | uninstall\n  nboard use nboard | ibus | fcitx5 | ...\n  nboard run|qt|xim PROGRAM [ARGS]\n  nboard editor | code [FILES]\n  nboard zed [remove]\n  nboard kwin (launched by KWin)",env!("CARGO_PKG_VERSION"));
+            println!("NBoard Telex {}\n  nboard [convert] [TEXT]\n  nboard settings\n  nboard set [KEY VALUE|default [PROGRAM]]\n  nboard macro [list | add KEY TEXT | remove KEY | import FILE]\n  nboard charset unicode|tcvn3|vni unicode|tcvn3|vni [FILE]\n  nboard learn FILE... | --forget\n  nboard install | default | status | rollback | enable | uninstall\n  nboard doctor (why it does or does not type)\n  nboard use nboard | ibus | fcitx5 | ...\n  nboard run|qt|xim PROGRAM [ARGS]\n  nboard editor | code [FILES]\n  nboard zed [remove]\n  nboard kwin (launched by KWin)",env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("convert" | "--") => {

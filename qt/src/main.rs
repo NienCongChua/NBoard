@@ -35,7 +35,7 @@ macro_rules! c {
 
 // Load the installed GIO ABI at runtime, so a cross-build needs only
 // the target C runtime. The handle remains live until process exit.
-#[link(name = "dl")]
+#[cfg_attr(target_env = "gnu", link(name = "dl"))]
 extern "C" {
     fn dlopen(name: Str, flags: i32) -> P;
     fn dlsym(handle: P, name: Str) -> P;
@@ -99,12 +99,72 @@ struct Context {
     owner: String,
     session: Session,
     off: bool,
+    // Known shortly after the first message of a connection.
+    app: Option<String>,
     disabled: bool,
     protected: bool,
     snapshot: Option<(String, String, bool)>,
     queue: Queue,
 }
+// The program behind each connection, by its unique bus name.
+static APPS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Ask the bus who `owner` is. Filters run on GIO's own thread, where a
+/// synchronous call would never see its answer.
+unsafe fn ask_app(bus: P, owner: &str) {
+    if let Ok(mut apps) = APPS.lock() {
+        let apps = apps.get_or_insert_with(HashMap::new);
+        if apps.contains_key(owner) {
+            return;
+        }
+        apps.insert(owner.to_owned(), String::new());
+    }
+    let (bus, owner) = (bus as usize, owner.to_owned());
+    thread::spawn(move || {
+        let Ok(name) = CString::new(owner.as_str()) else {
+            return;
+        };
+        let answer = (api().g_dbus_connection_call_sync)(
+            bus as P,
+            c!("org.freedesktop.DBus"),
+            c!("/org/freedesktop/DBus"),
+            c!("org.freedesktop.DBus"),
+            c!("GetConnectionUnixProcessID"),
+            (api().g_variant_new)(c!("(s)"), name.as_ptr()),
+            c!("(u)"),
+            0,
+            2000,
+            nil(),
+            nil(),
+        );
+        if answer.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        (api().g_variant_get)(answer, c!("(u)"), &mut pid);
+        (api().g_variant_unref)(answer);
+        let app = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| Some(p.file_name()?.to_str()?.to_owned()));
+        if let (Some(app), Ok(mut apps)) = (app, APPS.lock()) {
+            apps.get_or_insert_with(HashMap::new).insert(owner, app);
+        }
+    });
+}
 impl Context {
+    fn identify(&mut self) {
+        if self.app.is_some() {
+            return;
+        }
+        let app = APPS.lock().ok().and_then(|apps| {
+            let app = apps.as_ref()?.get(&self.owner)?;
+            (!app.is_empty()).then(|| app.clone())
+        });
+        if let Some(app) = app {
+            self.session.set_app(&app);
+            self.off = !nboard::settings::starts_vietnamese(&app);
+            self.app = Some(app);
+        }
+    }
     fn reset(&mut self) {
         self.session.clear();
         self.snapshot = None;
@@ -123,13 +183,16 @@ impl Context {
             return Edit::PASS;
         }
         let key = Key::from_sym(sym, state);
+        if self.session.vim_command(key) {
+            return Edit::PASS;
+        }
         // Even after the space is acknowledged, Qt may dispatch native
         // Backspace after the next CommitText. Keep the single ASCII space
         // deletion ordered with the correction. Leave selections, emoji
         // and other graphemes to the widget.
         let undo_space = key == Key::Backspace && self.session.prefix().ends_with(' ');
         let mut edit = self.session.press(key);
-        if undo_space {
+        if undo_space && edit == Edit::PASS {
             edit.remove = 1;
             edit.forward = false;
         }
@@ -142,7 +205,7 @@ impl Context {
         if edit.remove != 0 || !edit.text.is_empty() {
             self.queue = Queue::Writing;
         }
-        if key == Key::Cancel {
+        if matches!(key, Key::Cancel | Key::Escape) {
             // Leave application shortcuts and unrecognized keysyms native.
             self.queue = Queue::Idle;
         } else if self.queue == Queue::Writing && matches!(sym, 0xff09 | 0xfe20) {
@@ -183,27 +246,7 @@ impl Request {
             self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
         }
     }
-    unsafe fn keys(&self, field: &mut Context) -> bool {
-        let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
-        (api().g_variant_get)(self.args, c!("(uuu)"), &mut sym, &mut code, &mut state);
-        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) {
-            return false;
-        }
-        if field.disabled || field.protected {
-            return false;
-        }
-        if sym == 32 && state & 13 == 4 {
-            field.off = !field.off;
-            field.reset();
-            if !field.off {
-                self.signal(c!("RequireSurroundingText"), nil());
-            }
-            return true;
-        }
-        if field.off {
-            return false;
-        }
-        let edit = field.press(sym, state);
+    unsafe fn apply(&self, edit: &Edit) {
         if edit.remove > 0 {
             self.signal(
                 c!("DeleteSurroundingText"),
@@ -213,6 +256,43 @@ impl Request {
         if !edit.text.is_empty() {
             self.commit(&edit.text);
         }
+    }
+    unsafe fn keys(&self, field: &mut Context) -> bool {
+        let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
+        (api().g_variant_get)(self.args, c!("(uuu)"), &mut sym, &mut code, &mut state);
+        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) {
+            return false;
+        }
+        if field.disabled || field.protected {
+            return false;
+        }
+        field.identify();
+        if sym == 32 && state & 13 == 4 {
+            field.off = !field.off;
+            nboard::settings::toggled(field.app.as_deref().unwrap_or(""), !field.off);
+            let mut typed = std::mem::take(&mut field.session);
+            field.reset();
+            if let Some(app) = &field.app {
+                typed.set_app(app);
+                field.session.set_app(app);
+            }
+            if !field.off {
+                self.signal(c!("RequireSurroundingText"), nil());
+                let edit = typed.rescue();
+                if edit.remove > 0 {
+                    field.session = typed;
+                    field.queue = Queue::Writing;
+                    self.apply(&edit);
+                }
+            }
+            return true;
+        }
+        if field.off {
+            field.session.observe(Key::from_sym(sym, state));
+            return false;
+        }
+        let edit = field.press(sym, state);
+        self.apply(&edit);
         if edit.forward && field.queue != Queue::Idle {
             // Keep Backspace, navigation, selection and Enter after any
             // delete/commit above. Qt still performs the native operation.
@@ -279,6 +359,7 @@ unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
     let owner = CStr::from_ptr(req.from).to_string_lossy();
     let has = |ty: Str| !req.args.is_null() && (api().g_variant_is_of_type)(req.args, ty) != 0;
     if member == "CreateInputContext" {
+        ask_app(req.bus, &owner);
         service.next += 1;
         let id = format!("/org/freedesktop/IBus/InputContext_{}", service.next);
         let path = CString::new(id.as_str()).unwrap();
@@ -361,6 +442,11 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
                     server
                         .fields
                         .retain(|_, f| f.owner.as_bytes() != CStr::from_ptr(id).to_bytes());
+                    if let Ok(mut apps) = APPS.lock() {
+                        if let Some(apps) = apps.as_mut() {
+                            apps.remove(&*CStr::from_ptr(id).to_string_lossy());
+                        }
+                    }
                 }
             }
         }
@@ -544,6 +630,8 @@ fn login(pid: u32) -> io::Result<()> {
         "Qt login startup timed out",
     ))
 }
+mod gnome;
+
 fn main() -> io::Result<()> {
     // This compatibility name identifies our protocol service to Qt.
     // Do not interpret commands intended for a different daemon as apps.
@@ -561,6 +649,10 @@ fn main() -> io::Result<()> {
     let program = args
         .next()
         .ok_or_else(|| io::Error::other("nboard qt PROGRAM [ARGS]"))?;
+    if program == "--gnome" {
+        let _ = API.set(unsafe { Api::load()? });
+        return gnome::run();
+    }
     let session = if program == "--login" || program == "--session" {
         let pid = args
             .next()
@@ -577,6 +669,7 @@ fn main() -> io::Result<()> {
         None
     };
     let _ = API.set(unsafe { Api::load()? });
+    nboard::settings::watch("");
     let id = std::process::id();
     let nonce = if session.is_some() {
         args.next()

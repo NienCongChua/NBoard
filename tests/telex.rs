@@ -204,7 +204,7 @@ fn repeated_key_cancels_tone_then_appends_visibly() {
         ("asss", "ass"),
         ("assi", "asi"),
         ("asssistant", "assistant"),
-        ("assistant", "asistant"),
+        ("assistant", "assistant"),
         ("aaaa", "aaa"),
         ("eeee", "eee"),
         ("oooo", "ooo"),
@@ -306,7 +306,7 @@ fn backspace_then_undo_tone_keeps_only_the_visible_escape() {
         ("visu\x08su", "visu"),
         ("Visu\x08sual Studio", "Visual Studio"),
         ("VISU\x08SUAL.", "VISUAL."),
-        ("visu\x08su, assistant", "visu, asistant"),
+        ("visu\x08su, assistant", "visu, assistant"),
         ("visu\x08su\x08u ", "visu "),
         ("visu\x08su\x08\x08f", "vì"),
         ("vissu", "visu"),
@@ -464,18 +464,21 @@ fn restore() {
 }
 
 #[test]
-fn repeated_key_undoes_tone_inside_a_double_letter_english_word() {
-    for (typed, expected) in [
-        ("Massachusetts", "Masachusetts"),
-        ("coffee", "cofee"),
-        ("differentiation", "diferentiation"),
-        ("affair", "afair"),
-        ("mirror", "miror"),
+fn english_words_with_a_double_letter_keep_it() {
+    for word in [
+        "Massachusetts",
+        "coffee",
+        "differentiation",
+        "affair",
+        "mirror",
+        "message",
+        "office",
+        "password",
+        "error",
     ] {
         for end in " ,.!?;:()[]{}<>/\\'\"@-_#012\n\t".chars() {
-            let input = format!("{typed}{end}");
-            let output = format!("{expected}{end}");
-            assert_eq!(convert(&input), output, "{input:?}");
+            let input = format!("{word}{end}");
+            assert_eq!(convert(&input), input);
         }
     }
     for (typed, expected) in [
@@ -490,9 +493,7 @@ fn repeated_key_undoes_tone_inside_a_double_letter_english_word() {
         assert_eq!(convert(typed), expected, "{typed:?}");
     }
     let long = "Massachusetts".repeat(200);
-    let mut expected = String::from("Masachusetts");
-    expected.push_str(&"Massachusetts".repeat(199));
-    assert_eq!(convert(&long), expected);
+    assert_eq!(convert(&long), long);
 }
 
 #[test]
@@ -535,10 +536,10 @@ fn partial_word_replacement_survives_delayed_echoes() {
 fn replacing_selected_text_preserves_original_keystrokes() {
     let mut s = Session::default();
     for (word, expected) in [
-        ("Massachusetts", "Masachusetts"),
-        ("coffee", "cofee"),
+        ("Massachusetts", "Massachusetts"),
+        ("coffee", "coffee"),
         ("windows", "windows"),
-        ("differentiation", "diferentiation"),
+        ("differentiation", "differentiation"),
     ] {
         s.sync("xin dầu", " ăn", true);
         let mut field = String::from("xin ");

@@ -5,7 +5,8 @@
 #
 # The script picks the newest release for this machine's architecture and C
 # library, checks its SHA-256 sum, installs it under ~/.local and makes NBoard
-# the default input method for the next X11 login. It never uses sudo.
+# the default input method: at once on GNOME (Wayland), from the next login on
+# KDE Plasma and X11. It never uses sudo.
 # Without a prebuilt package it builds from source when Rust is installed.
 #
 # Options (environment variables):
@@ -116,13 +117,15 @@ say "NBoard: đã cài $("$nboard" --help | head -n 1) vào $HOME/.local."
 
 if [ -n "${NBOARD_NO_DEFAULT:-}" ]; then
     say "Giữ nguyên bộ gõ hiện tại. Đặt NBoard làm mặc định bằng: $nboard default"
-elif [ "${XDG_SESSION_TYPE:-x11}" = wayland ]; then
-    say "Phiên hiện tại là Wayland. Xem cách dùng NBoard trên Wayland tại"
-    say "https://github.com/$REPO#wayland"
 else
     "$nboard" default || say "Chưa đặt được NBoard làm mặc định. Xem thông báo phía trên."
     say ""
-    say "Đăng xuất rồi đăng nhập lại để bắt đầu gõ tiếng Việt."
+    if [ "${XDG_SESSION_TYPE:-x11}" = wayland ] && "$nboard" doctor 2>/dev/null; then
+        say "Gõ được tiếng Việt ngay, không cần đăng xuất."
+    else
+        say "Đăng xuất rồi đăng nhập lại để bắt đầu gõ tiếng Việt."
+    fi
+    say "Nếu chưa gõ được, chạy: $nboard doctor"
 fi
 say "Gõ Telex: aa=â aw=ă ee=ê oo=ô ow=ơ uw=ư dd=đ, dấu s f r x j, bỏ dấu z. Ctrl+Space bật hoặc tắt."
 say "Gỡ cài đặt: $nboard uninstall"

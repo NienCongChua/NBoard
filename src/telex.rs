@@ -70,6 +70,28 @@ fn vowel(ch: char) -> Option<(char, usize)> {
     Some((VOWELS[(value >> 3) - 1][0], value & 7))
 }
 
+/// The bare letter: "ệ" gives "e", "đ" gives "d".
+pub(crate) fn unmarked(c: char) -> char {
+    const ROWS: [(char, &str); 7] = [
+        ('a', "áàảãạăắằẳẵặâấầẩẫậ"),
+        ('e', "éèẻẽẹêếềểễệ"),
+        ('i', "íìỉĩị"),
+        ('o', "óòỏõọôốồổỗộơớờởỡợ"),
+        ('u', "úùủũụưứừửữự"),
+        ('y', "ýỳỷỹỵ"),
+        ('d', "đ"),
+    ];
+    if c.is_ascii() {
+        return c;
+    }
+    let small = c.to_lowercase().next().unwrap_or(c);
+    match ROWS.iter().find(|(_, row)| row.contains(small)) {
+        Some((base, _)) if small == c => *base,
+        Some((base, _)) => base.to_ascii_uppercase(),
+        None => c,
+    }
+}
+
 pub(crate) fn letter(c: char) -> bool {
     c.is_ascii_alphabetic() || matches!(c, 'đ' | 'Đ') || vowel(c).is_some()
 }
@@ -91,6 +113,8 @@ struct Syllable {
     start: usize,
     end: usize,
     tone: usize,
+    // "hoà, khoẻ, thuỷ" instead of "hòa, khỏe, thủy".
+    modern: bool,
 }
 
 impl Syllable {
@@ -101,6 +125,7 @@ impl Syllable {
             start: 0,
             end: 0,
             tone: 0,
+            modern: false,
         };
         for c in word.chars() {
             if s.len == LIMIT {
@@ -205,7 +230,15 @@ impl Syllable {
         }
         match self.end - self.start {
             3 => self.start + 1,
-            2 if self.end < self.len => self.start + 1,
+            2 if self.end < self.len
+                || self.modern
+                    && matches!(
+                        (self.at(self.start), self.at(self.start + 1)),
+                        ('o', 'a' | 'e') | ('u', 'y')
+                    ) =>
+            {
+                self.start + 1
+            }
             _ => self.start,
         }
     }
@@ -245,6 +278,72 @@ impl Syllable {
     }
 }
 
+/// A letter that never modifies the word, as every letter in VNI.
+pub(crate) fn append_letter(word: &str, key: char, modern: bool) -> Change {
+    if word.is_ascii() {
+        return Change::Append;
+    }
+    match Syllable::parse(word) {
+        Some(mut s) if s.plausible() => {
+            s.modern = modern;
+            reposition(s, word, key)
+        }
+        _ => Change::Append,
+    }
+}
+
+/// A VNI digit, spelled as the Telex key that makes the same mark. `None`
+/// means that the digit is only a digit here.
+pub(crate) fn type_digit(word: &str, digit: char, modern: bool) -> Option<Change> {
+    let s = Syllable::parse(word)?;
+    let upper = word.chars().all(char::is_uppercase);
+    let last = |wanted: &[char]| {
+        (s.start..s.end)
+            .rev()
+            .map(|i| s.at(i))
+            .find(|c| wanted.contains(c))
+    };
+    let key = match digit {
+        '1' => 's',
+        '2' => 'f',
+        '3' => 'r',
+        '4' => 'x',
+        '5' => 'j',
+        '0' => 'z',
+        '6' => match last(&['a', 'ă', 'â', 'e', 'ê', 'o', 'ô', 'ơ'])? {
+            'e' | 'ê' => 'e',
+            'o' | 'ô' | 'ơ' => 'o',
+            _ => 'a',
+        },
+        '7' => {
+            last(&['u', 'ư', 'o', 'ô', 'ơ'])?;
+            'w'
+        }
+        '8' => {
+            last(&['a', 'ă', 'â'])?;
+            'w'
+        }
+        '9' if upper => 'D',
+        '9' => 'd',
+        _ => return None,
+    };
+    let breve = |text: &str| text.chars().any(|c| plain(c) == 'ă');
+    let literal = |text: &str| {
+        let mut text = text.to_owned();
+        text.pop();
+        text.push(digit);
+        Change::Literal(text)
+    };
+    match type_letter(word, key, modern) {
+        Change::Append => None,
+        // The breve belongs to 8 and the horn to 7.
+        Change::Replace(text) if digit == '7' && breve(&text) && !breve(word) => None,
+        Change::Replace(text) if digit == '8' && !breve(&text) => None,
+        Change::Replace(text) => Some(Change::Replace(text)),
+        Change::Literal(text) | Change::DoubleO(text) => Some(literal(&text)),
+    }
+}
+
 pub(crate) enum Change {
     Append,
     Replace(String),
@@ -252,7 +351,7 @@ pub(crate) enum Change {
     DoubleO(String),
 }
 
-pub(crate) fn type_letter(word: &str, key: char) -> Change {
+pub(crate) fn type_letter(word: &str, key: char, modern: bool) -> Change {
     let k = lower(key);
     // Plain ASCII cannot contain a tone or a horn to reposition. Only
     // Telex modifiers need to inspect the syllable in this case.
@@ -262,6 +361,7 @@ pub(crate) fn type_letter(word: &str, key: char) -> Change {
     let Some(mut s) = Syllable::parse(word) else {
         return Change::Append;
     };
+    s.modern = modern;
     if key == 'D'
         && word.len() > 1
         && word.ends_with('D')
@@ -365,7 +465,11 @@ pub(crate) fn type_letter(word: &str, key: char) -> Change {
             return Change::Replace(s.render());
         }
     }
-    // A following vowel or final consonant may move an existing tone.
+    reposition(s, word, key)
+}
+
+/// A following vowel or final consonant may move an existing tone.
+fn reposition(mut s: Syllable, word: &str, key: char) -> Change {
     if s.tone != 0 || s.pair() {
         s.chars[s.len] = key;
         s.len += 1;
@@ -490,11 +594,73 @@ pub(crate) fn valid(word: &str) -> bool {
     }
 }
 
+/// A syllable that Vietnamese spelling really uses. `valid` accepts any
+/// possible combination; this also knows which rhymes exist and which
+/// consonants go with them, so that "terms" is not taken for "tém".
+pub(crate) fn native(word: &str) -> bool {
+    const CLOSED: &str = " ac ach am an ang anh ap at ăc ăm ăn ăng ăp ăt âc âm ân âng âp ât \
+        ec em en eng ep et êch êm ên ênh êp êt ich im in inh ip it \
+        iêc iêm iên iêng iêp iêt yêm yên yêng yêt oc om on ong op ot ooc oong \
+        ôc ôm ôn ông ôp ôt ơm ơn ơp ơt uc um un ung up ut ưc ưng ưt \
+        ươc ươm ươn ương ươp ươt uôc uôm uôn uông uôt \
+        oac oach oam oan oang oanh oap oat oăc oăm oăn oăng oăt oen oet \
+        uân uâng uât uêch uênh uych uynh uyt uyên uyêt ";
+    if !valid(word) {
+        return false;
+    }
+    let Some(s) = Syllable::parse(word) else {
+        return false;
+    };
+    if s.start == s.len {
+        return true;
+    }
+    let onset: String = (0..s.start).map(|i| s.at(i)).collect();
+    let rhyme: String = (s.start..s.len).map(|i| s.at(i)).collect();
+    let front = matches!(s.at(s.start), 'e' | 'ê' | 'i' | 'y');
+    let spelling = match onset.as_str() {
+        "p" | "q" => false,
+        "c" | "ng" => !front,
+        "g" => !front || matches!(rhyme.as_str(), "i" | "in"),
+        "k" | "gh" | "ngh" => front,
+        _ => true,
+    };
+    // Lip consonants do not take a rounded glide.
+    let glide = matches!(onset.as_str(), "b" | "m" | "ph" | "v")
+        && ["oa", "oe", "oă", "uê", "uâ"]
+            .iter()
+            .any(|g| rhyme.starts_with(g));
+    if !spelling || glide {
+        return false;
+    }
+    if s.end == s.len {
+        return match rhyme.as_str() {
+            "ă" | "â" | "oo" | "uâ" => false,
+            "oe" => matches!(
+                onset.as_str(),
+                "" | "h" | "kh" | "l" | "t" | "x" | "ng" | "ch" | "nh" | "qu"
+            ),
+            _ => true,
+        };
+    }
+    match onset.as_str() {
+        "qu" if matches!(rhyme.as_str(), "yt" | "ynh" | "ych" | "yên" | "yêt") => return true,
+        "gi" if rhyme == "êng" => return true,
+        _ => {}
+    }
+    CLOSED.split_ascii_whitespace().any(|r| r == rhyme)
+}
+
 // A tone mark (acute, grave, hook, tilde or dot below) was already baked
 // into the rendered text, as opposed to a plain base vowel.
 pub(crate) fn has_tone(word: &str) -> bool {
     word.chars()
         .any(|c| vowel(c).is_some_and(|(_, tone)| tone != 0))
+}
+
+/// A circumflex, breve, horn or đ.
+pub(crate) fn shaped(word: &str) -> bool {
+    word.chars()
+        .any(|c| matches!(plain(c), 'ă' | 'â' | 'ê' | 'ô' | 'ơ' | 'ư' | 'đ'))
 }
 
 pub(crate) fn invalid_onset(word: &str) -> bool {

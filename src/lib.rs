@@ -1,7 +1,16 @@
 //! A deterministic, per-field editing session. No timer, global key listener,
-//! clipboard, dictionary, or background tasks are needed by the composer.
+//! clipboard, or background tasks are needed by the composer.
 #![forbid(unsafe_code)]
+pub mod charset;
+pub mod compose;
+mod english;
+mod extras;
+pub mod guess;
+pub mod settings;
 mod telex;
+mod vim;
+use settings::{Method, Settings};
+use std::sync::Arc;
 use telex::{letter, Change};
 
 const HISTORY: usize = 512;
@@ -22,6 +31,8 @@ pub enum Key {
     Select,
     Break,
     Cancel,
+    /// Like `Cancel`, and the end of Vim's insert mode.
+    Escape,
 }
 
 impl Key {
@@ -38,6 +49,9 @@ impl Key {
         };
         if (state & 1 != 0 && nav != Self::Break) || (state & 4 != 0 && matches!(sym, 65 | 97)) {
             return Self::Select;
+        }
+        if sym == 0xff1b || state & 4 != 0 && sym == '[' as u32 {
+            return Self::Escape;
         }
         if state & (4 | 8 | 64 | 128 | 0x1c00_0000) != 0 {
             return Self::Cancel;
@@ -86,8 +100,29 @@ impl Edit {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Session {
+    // `None` follows the settings of this process.
+    fixed: Option<Arc<Settings>>,
+    // Set where one process serves many applications.
+    app: Option<String>,
+    vim: vim::Vim,
+    // Text before `left` that the client already took, for context only.
+    earlier: String,
+    rules: Option<Arc<Settings>>,
+    // What the last Space or switch changed, as (keys, end of `left`).
+    // Backspace gives the keys back.
+    undo: Option<(String, String)>,
+    // A word of this text was typed with its marks, so none are missing.
+    marking: bool,
+    // The last word, when its marks were guessed.
+    guessed: Option<String>,
+    // Every key of the current word, only while all of them are known.
+    typed: String,
+    // The word the Telex rules made, while `left` shows the English keys.
+    composed: Option<String>,
+    // The key whose English word was just refused with Backspace.
+    refused: Option<char>,
     left: String,
     right: Vec<char>,
     raw: String,
@@ -131,8 +166,107 @@ pub fn correction_prefix(input: &str) -> &str {
 }
 
 impl Session {
+    /// A session with its own settings instead of those of the process.
+    pub fn with(settings: Arc<Settings>) -> Self {
+        Self {
+            fixed: Some(settings),
+            ..Self::default()
+        }
+    }
+    // Settings change only between words.
+    fn rules(&mut self) -> Arc<Settings> {
+        let (fixed, rules) = (&self.fixed, &mut self.rules);
+        rules
+            .get_or_insert_with(|| match (fixed, &self.app) {
+                (Some(own), _) => own.clone(),
+                (None, Some(app)) => Arc::new(settings::current().for_app(app)),
+                (None, None) => settings::current(),
+            })
+            .clone()
+    }
+    /// Use the settings of this application from the next word on.
+    pub fn set_app(&mut self, app: &str) {
+        self.app = Some(app.to_owned());
+        self.rules = None;
+    }
+    /// Text that was committed and is no longer part of the prefix. It only
+    /// helps to tell English and code from Vietnamese.
+    pub fn follow(&mut self, text: &str) {
+        self.earlier.push_str(text);
+        if self.earlier.len() > 256 {
+            let start = self.earlier.char_indices().map(|(i, _)| i);
+            let cut = start.into_iter().find(|i| self.earlier.len() - i <= 128);
+            self.earlier.drain(..cut.unwrap_or(0));
+        }
+    }
+    /// The prefix has been committed for good: keep it as context only.
+    pub fn commit(&mut self) {
+        let text = std::mem::take(&mut self.left);
+        let earlier = std::mem::take(&mut self.earlier);
+        let marking = self.marking;
+        self.clear();
+        self.marking = marking;
+        self.earlier = earlier;
+        self.follow(&text);
+    }
+    fn before(&self, start: usize) -> std::borrow::Cow<'_, str> {
+        if self.earlier.is_empty() {
+            self.left[..start].into()
+        } else {
+            (self.earlier.clone() + &self.left[..start]).into()
+        }
+    }
+    /// Whether Vim takes this key as a command, so that it must reach the
+    /// program untouched. Ask before `press`, for every key, once it is sure
+    /// to be delivered. Asking again about a refused key changes nothing.
+    pub fn vim_command(&mut self, key: Key) -> bool {
+        if !self.rules().vim {
+            self.vim = vim::Vim::Insert;
+            return false;
+        }
+        match key {
+            Key::Char(c) if !self.vim.text(c) => {
+                self.clear();
+                return true;
+            }
+            Key::Escape => self.vim.escape(),
+            Key::Break => self.vim.enter(),
+            _ => {}
+        }
+        false
+    }
+    /// Another field has the keyboard.
+    pub fn vim_reset(&mut self) {
+        self.vim = vim::Vim::Insert;
+    }
+    /// Whether `c` starts a LaTeX command that may become a symbol.
+    pub fn opens(&mut self, c: char) -> bool {
+        c == '\\' && self.rules().latex
+    }
+    /// Whether `c` belongs to the word being typed instead of ending it.
+    pub fn composes(&mut self, c: char) -> bool {
+        c.is_ascii_alphabetic() || self.marks(c)
+    }
+    // Replays old keys by the bare rules.
+    fn replay(&self) -> Self {
+        let rules = self.rules.clone().or_else(|| self.fixed.clone());
+        let rules = rules.unwrap_or_else(settings::current);
+        Self::with(Arc::new(Settings {
+            method: rules.method,
+            modern_tone: rules.modern_tone,
+            english: false,
+            code: false,
+            repair: false,
+            macros: false,
+            ..Settings::default()
+        }))
+    }
     pub fn clear(&mut self) {
+        self.undo = None;
+        self.guessed = None;
+        self.marking = false;
         self.left.clear();
+        self.earlier.clear();
         self.right.clear();
         self.selection = false;
         self.start_known = false;
@@ -159,6 +293,10 @@ impl Session {
     fn forget_spelling(&mut self) {
         self.raw.clear();
         self.keys.clear();
+        self.typed.clear();
+        self.composed = None;
+        self.refused = None;
+        self.rules = None;
         self.overflowed = false;
         self.tracked = false;
         self.literal = false;
@@ -290,7 +428,359 @@ impl Session {
     }
     /// Finalize spelling without adding a separator or clearing the prefix.
     pub fn finish_word(&mut self) -> Edit {
-        if !self.tracked || self.literal {
+        self.undo = None;
+        let shown = self.word().to_owned();
+        let start = self.left.len() - shown.len();
+        self.marking |= !self.typed.is_empty() && !shown.is_ascii() && telex::native(&shown);
+        let guessed = self.guessed.take();
+        if shown.is_empty() {
+            return self.finish_spelling();
+        }
+        let rules = self.rules();
+        if rules.latex && self.left[..start].ends_with('\\') {
+            if let Some(symbol) = extras::latex(&shown) {
+                return self.substitute(start - 1, symbol, true);
+            }
+        }
+        if let Some(text) = self.expansion(&shown, start) {
+            // Keeping an English word is no change worth taking back.
+            let changed = text != self.typed;
+            return self.substitute(start, &text, changed);
+        }
+        if let Some((from, text)) = self.guess(&rules, guessed.as_deref(), &shown, start) {
+            let edit = self.substitute(from, &text, true);
+            if let Some((keys, _)) = &mut self.undo {
+                if from != start {
+                    *keys = tail(keys).to_owned();
+                    let kept = text.len() - tail(&text).len();
+                    *keys = text[..kept].to_owned() + keys;
+                }
+            }
+            self.guessed = Some(guess::plain(&shown));
+            return edit;
+        }
+        self.finish_spelling()
+    }
+    fn substitute(&mut self, start: usize, text: &str, undo: bool) -> Edit {
+        let old = self.left.split_off(start);
+        self.left.push_str(text);
+        let keys = if self.typed.is_empty() {
+            old.clone()
+        } else {
+            self.typed.clone()
+        };
+        self.forget_spelling();
+        if undo {
+            // A symbol and a guess give back what was on the screen.
+            let same = old.starts_with('\\') || old.contains(' ');
+            self.undo = Some((if same { old.clone() } else { keys }, text.to_owned()));
+        }
+        Edit::replace(&old, text, true)
+    }
+    // The start of the change and its text, from the word guessed before on.
+    fn guess(
+        &self,
+        rules: &Settings,
+        guessed: Option<&str>,
+        shown: &str,
+        start: usize,
+    ) -> Option<(usize, String)> {
+        let small = shown.to_lowercase();
+        if !rules.guess
+            || self.marking
+            || !shown.is_ascii()
+            || self.typed != shown
+            || shown.len() < 2
+        {
+            return None;
+        }
+        if shown.len() > 1 && !shown.bytes().any(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        let line = &self.left[..start];
+        let last = line.strip_suffix(' ').map(tail).filter(|w| !w.is_empty());
+        let ahead = last.map(|w| &line[..line.len() - 1 - w.len()]);
+        let model = guess::model();
+        if let (Some(last), Some(plain), Some(ahead)) = (last, guessed, ahead) {
+            let before = ahead.strip_suffix(' ').map(|l| tail(l).to_lowercase());
+            let (a, b) = model.guess(
+                before.as_deref().filter(|w| !w.is_empty()),
+                Some(plain),
+                &small,
+            )?;
+            let a = recase(&a?, last);
+            let b = recase(&b, shown);
+            if guess::plain(last).eq_ignore_ascii_case(plain) {
+                return Some((ahead.len(), format!("{a} {b}")));
+            }
+        }
+        let before = last.map(str::to_lowercase);
+        // An English word goes on in English.
+        if before.as_deref().is_some_and(|w| !telex::native(w)) {
+            return None;
+        }
+        let (_, b) = model.guess(before.as_deref(), None, &small)?;
+        Some((start, recase(&b, shown)))
+    }
+    /// Vietnamese was just switched on: convert the words typed without it at
+    /// the end of the prefix, "tieengs vieetj". The next key can be Backspace
+    /// to take that back.
+    pub fn rescue(&mut self) -> Edit {
+        self.rules = None;
+        if self.selection || !self.rules().rescue || self.rules().vim {
+            return Edit::PASS;
+        }
+        let line = self.left.rsplit('\n').next().unwrap_or("").to_owned();
+        let body = line.trim_end_matches(' ');
+        let spaces = &line[body.len()..];
+        let mut from = body.len();
+        let mut changed = false;
+        // Reach back over words that are Vietnamese once converted.
+        for (count, word) in body.rsplit(' ').enumerate() {
+            let keys = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let mut one = Session::with(self.rules());
+            one.follow(&body[..from.saturating_sub(word.len())]);
+            for c in keys.chars() {
+                one.press(Key::Char(c));
+            }
+            one.finish_word();
+            let turned = one.left != keys;
+            let fits = word.is_ascii() && telex::native(&one.left.to_lowercase());
+            if count >= 12 || !fits || count == 0 && !turned {
+                break;
+            }
+            changed |= turned;
+            from = from.saturating_sub(word.len() + usize::from(count > 0));
+        }
+        let old = body[from..].trim_start_matches(' ').to_owned();
+        if !changed || old.is_empty() {
+            return Edit::PASS;
+        }
+        let mut whole = Session::with(self.rules());
+        whole.follow(&body[..body.len() - old.len()]);
+        let new = convert_with(whole, &old);
+        let start = self.left.len() - spaces.len() - old.len();
+        self.left.truncate(start);
+        self.left.push_str(&new);
+        self.left.push_str(spaces);
+        self.forget_spelling();
+        let (old, new) = (old + spaces, new + spaces);
+        let edit = Edit::replace(&old, &new, false);
+        self.undo = Some((old, new));
+        edit
+    }
+    /// A key the program handles by itself while Vietnamese is off. The text
+    /// is only kept for `rescue`.
+    pub fn observe(&mut self, key: Key) {
+        if self.selection {
+            self.clear();
+        }
+        match key {
+            Key::Char(c) => {
+                self.forget_spelling();
+                self.undo = None;
+                self.left.push(c);
+                self.trim();
+            }
+            Key::Backspace => {
+                self.forget_spelling();
+                self.left.pop();
+            }
+            _ => self.clear(),
+        }
+    }
+    /// Whether Backspace would now give back the keys of the last word, so
+    /// that a client which tracks the field should bring it up to date first.
+    pub fn undoable(&self) -> bool {
+        let undo = self.undo.as_ref();
+        undo.is_some_and(|(_, shown)| self.left.ends_with(shown.as_str()))
+    }
+    // What a word becomes at its end, before the bare rules are asked.
+    fn expansion(&mut self, shown: &str, start: usize) -> Option<String> {
+        if self.typed.is_empty() {
+            return None;
+        }
+        let rules = self.rules();
+        let typed = &self.typed;
+        if rules.macros && !rules.table.is_empty() {
+            let text = |key: &str| rules.table.get(&key.to_lowercase());
+            if let Some(text) = text(typed).or_else(|| text(shown)) {
+                return Some(recase(text, typed));
+            }
+        }
+        if rules.chat {
+            if let Some(text) = extras::chat(typed).or_else(|| extras::chat(shown)) {
+                return Some(recase(text, typed));
+            }
+        }
+        if self.composed.is_some() {
+            return None;
+        }
+        let before = &self.before(start);
+        let same = typed == shown;
+        if rules.english
+            && !english::phrase(typed, before)
+            && (english::always(typed) || !same && english::in_context(typed, before))
+        {
+            return (!same).then(|| typed.clone());
+        }
+        // Undoing a mark is deliberate, so only restored keys are repaired.
+        if (same || !self.literal) && !telex::valid(shown) {
+            let repaired = rules.repair.then(|| self.repaired()).flatten();
+            return repaired
+                .or_else(|| rules.short.then(|| self.shortened()).flatten())
+                .or_else(|| rules.typo.then(|| self.swapped()).flatten());
+        }
+        None
+    }
+    // The syllable these keys write by the bare rules.
+    fn spelled(&self, keys: &str) -> Option<String> {
+        let mut one = self.replay();
+        for c in keys.chars() {
+            one.type_letter(c);
+        }
+        // Nothing may have been undone or restored on the way.
+        (one.tracked && !one.literal && telex::native(&one.left)).then_some(one.left)
+    }
+    // Shorter consonants: "log", "nhah", "sack", "zuowcj", "fair", "jaf".
+    fn shortened(&self) -> Option<String> {
+        let keys = self.typed.as_str();
+        if !keys.is_ascii() || !(2..=12).contains(&keys.len()) {
+            return None;
+        }
+        let vowel = |b: u8| b"aeiouwyAEIOUWY".contains(&b);
+        let full = |rest: &str, c: char| {
+            if c.is_uppercase() {
+                rest.to_uppercase()
+            } else {
+                rest.to_owned()
+            }
+        };
+        let mut whole = keys.to_owned();
+        let end = keys.trim_end_matches(|c: char| "sfrxjz012345".contains(c.to_ascii_lowercase()));
+        if let Some(c) = end.chars().next_back() {
+            let long = match c.to_ascii_lowercase() {
+                'g' => "ng",
+                'h' => "nh",
+                'k' => "ch",
+                _ => "",
+            };
+            let at = end.len() - 1;
+            if !long.is_empty() && at > 0 && vowel(end.as_bytes()[at - 1]) {
+                whole.replace_range(at..end.len(), &full(long, c));
+            }
+        }
+        // "for" and "just" are no phỏ and giút.
+        let first = keys.chars().next();
+        if let Some(c) =
+            first.filter(|_| keys.len() > 2 && vowel(keys.as_bytes()[1]) && !english::kept(keys))
+        {
+            let long = match c.to_ascii_lowercase() {
+                'f' => "ph",
+                'j' => "gi",
+                'z' => "dd",
+                _ => "",
+            };
+            if !long.is_empty() {
+                whole.replace_range(..1, &recase(long, &c.to_string()));
+            }
+        }
+        if whole == keys {
+            return None;
+        }
+        self.spelled(&whole)
+    }
+    // Two neighbouring keys in the wrong order, if only one swap helps.
+    fn swapped(&self) -> Option<String> {
+        let keys: Vec<char> = self.typed.chars().collect();
+        if !(4..=9).contains(&keys.len())
+            || english::kept(&self.typed)
+            || !self.typed.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        for at in 0..keys.len() - 1 {
+            let mut other = keys.clone();
+            other.swap(at, at + 1);
+            let Some(word) = self.spelled(&other.iter().collect::<String>()) else {
+                continue;
+            };
+            if found.as_ref().is_some_and(|f| *f != word) {
+                return None;
+            }
+            found = Some(word);
+        }
+        found
+    }
+    // Vietnamese keys with a slip in them. Each repair wants a mark that
+    // English spelling does not produce by itself.
+    fn repaired(&self) -> Option<String> {
+        let typed = self.typed.clone();
+        if !typed.is_ascii() || !(4..=16).contains(&typed.len()) {
+            return None;
+        }
+        let spell = |keys: &str| self.spelled(keys);
+        let shaped = telex::shaped;
+        // A mark written next to its letter, as in "coong", and not the far
+        // apart keys that names like "banana" are full of.
+        let vni = self.rules.as_ref().is_some_and(|r| r.method == Method::Vni);
+        let close = |keys: &str| {
+            let keys = keys.to_ascii_lowercase();
+            vni || ["aa", "aw", "ee", "oo", "ow", "uw", "dd"]
+                .iter()
+                .any(|pair| keys.contains(pair))
+        };
+        if !close(&typed) {
+            return None;
+        }
+        // An extra key at the end: dduowjcd.
+        if let Some(word) = spell(&typed[..typed.len() - 1]) {
+            if shaped(&word) && telex::has_tone(&word) {
+                return Some(word);
+            }
+        }
+        // A short ending: nhuwg, khoog.
+        if let Some(at) = typed.rfind(['g', 'G']) {
+            let vowel = |b: u8| b"aeiouwy".contains(&b.to_ascii_lowercase());
+            let tail = &typed[at + 1..];
+            if at > 1
+                && vowel(typed.as_bytes()[at - 1])
+                && tail
+                    .bytes()
+                    .all(|b| b"sfrxjz012345".contains(&b.to_ascii_lowercase()))
+            {
+                let n = if typed.as_bytes()[at] == b'G' {
+                    'N'
+                } else {
+                    'n'
+                };
+                let full = format!("{}{n}{}", &typed[..at], &typed[at..]);
+                if let Some(word) = spell(&full).filter(|w| shaped(w)) {
+                    return Some(word);
+                }
+            }
+        }
+        // A missing Space: coongty. Only one way to split it may exist.
+        let mut found = None;
+        for at in 2..typed.len() - 1 {
+            if b"aeiouwy".contains(&typed.as_bytes()[at].to_ascii_lowercase()) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (spell(&typed[..at]), spell(&typed[at..])) else {
+                continue;
+            };
+            if shaped(&a) && close(&typed[..at]) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(format!("{a} {b}"));
+            }
+        }
+        found
+    }
+    fn finish_spelling(&mut self) -> Edit {
+        if self.composed.is_some() || !self.tracked || self.literal {
             self.forget_spelling();
             return Edit::PASS;
         }
@@ -322,7 +812,7 @@ impl Session {
             .last()
             .is_some_and(|last| self.keys[..self.keys.len() - last.len_utf8()] == *word);
         if let Some(mistake) = self.keys.pop() {
-            let mut before = Session::default();
+            let mut before = self.replay();
             for ch in self.keys.chars() {
                 before.type_letter(ch);
             }
@@ -355,7 +845,7 @@ impl Session {
         // ("vieet"). "viee" + j still needs a final c or t, so retain
         // its spelling for another check at the next boundary.
         if (2..=12).contains(&word.len()) && word.is_ascii() {
-            let mut retry = Session::default();
+            let mut retry = self.replay();
             for ch in word.chars() {
                 retry.type_letter(ch);
             }
@@ -393,7 +883,78 @@ impl Session {
         edit
     }
 
+    // The bare rules work on `left`. When the keys are an English word, `left`
+    // shows them and `composed` keeps what the rules made, so that the next
+    // key can still turn "too" into "tôi".
     fn type_letter(&mut self, c: char) -> Edit {
+        let start = self.left.len() - self.word().len();
+        let shown = self.left[start..].to_owned();
+        if shown.is_empty() {
+            self.typed.clear();
+            self.composed = None;
+            self.rules = None;
+        }
+        let rules = self.rules();
+        if rules.code && english::code(&self.before(start)) {
+            // Never compose here, nor when the word ends.
+            self.forget_spelling();
+            self.literal = true;
+            self.left.push(c);
+            return Edit::PASS;
+        }
+        if self.refused.take() == Some(c.to_ascii_lowercase()) {
+            self.typed.clear();
+        }
+        let known = shown.is_empty() || !self.typed.is_empty();
+        let mut covered = false;
+        if let Some(composed) = self.composed.take() {
+            let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
+            if self.literal && !again {
+                // "password" cannot become Vietnamese any more, so
+                // "passwords" goes on from what is shown. Only "passs"
+                // still means the keys that write "pass".
+                self.raw.clone_from(&self.typed);
+            } else {
+                covered = true;
+                self.left.truncate(start);
+                self.left.push_str(&composed);
+            }
+        }
+        let edit = self.compose(c);
+        if known && self.typed.len() < RAW_LIMIT {
+            self.typed.push(c);
+        } else {
+            self.typed.clear();
+        }
+        let word = &self.left[start..];
+        if !self.typed.is_empty()
+            && word != self.typed
+            && self.keep_keys(&rules, &self.before(start), word)
+        {
+            self.composed = Some(word.to_owned());
+            self.left.truncate(start);
+            self.left.push_str(&self.typed);
+        } else if !covered {
+            return edit;
+        }
+        let word = &self.left[start..];
+        if word.strip_suffix(c) == Some(&shown) {
+            Edit::PASS
+        } else {
+            Edit::replace(&shown, word, false)
+        }
+    }
+    fn keep_keys(&self, rules: &Settings, before: &str, word: &str) -> bool {
+        // Without a tone the word may be half of a syllable: "coo" is on its
+        // way to "công" more often than it is English.
+        rules.english
+            && (self.literal || telex::has_tone(word) || telex::impossible(word))
+            && english::always(&self.typed)
+            && !english::phrase(&self.typed, before)
+            || rules.code && english::identifier(&self.typed, word)
+    }
+
+    fn compose(&mut self, c: char) -> Edit {
         if std::mem::take(&mut self.reopen) {
             if let Some(edit) = self.retry_after_delete(c) {
                 return edit;
@@ -423,7 +984,7 @@ impl Session {
             self.tracked = true;
         }
         if self.tracked && self.raw.len() == RAW_LIMIT {
-            let edit = self.finish_word();
+            let edit = self.finish_spelling();
             self.left.push(c);
             self.literal = true;
             self.push_key(c);
@@ -433,8 +994,18 @@ impl Session {
             self.raw.push(c);
         }
         self.push_key(c);
+        let rules = self.rules();
         let word = &self.left[start..];
-        let mut result = match telex::type_letter(word, c) {
+        let vni = rules.method == Method::Vni;
+        let change = if c.is_ascii_digit() {
+            // `press` asked first whether the digit makes a mark.
+            telex::type_digit(word, c, rules.modern_tone).unwrap_or(Change::Append)
+        } else if vni || rules.method == Method::Simple && word.is_empty() {
+            telex::append_letter(word, c, rules.modern_tone)
+        } else {
+            telex::type_letter(word, c, rules.modern_tone)
+        };
+        let mut result = match change {
             Change::Append => {
                 let restore =
                     self.tracked && self.raw.len() > 1 && word != &self.raw[..self.raw.len() - 1];
@@ -468,7 +1039,11 @@ impl Session {
             Change::Literal(mut s) => {
                 // A lone w wrote this ư, so repeating it gives back the w
                 // and not a u that nobody typed: ww, tww.
-                if self.tracked && !self.raw.contains(['u', 'U']) && c.eq_ignore_ascii_case(&'w') {
+                if self.tracked
+                    && !vni
+                    && !self.raw.contains(['u', 'U'])
+                    && c.eq_ignore_ascii_case(&'w')
+                {
                     let mut end = s.char_indices().rev();
                     let (last, before) = (end.next(), end.next());
                     if let (Some((at, _)), Some((_, u @ ('u' | 'U')))) = (last, before) {
@@ -530,6 +1105,15 @@ impl Session {
         }
     }
 
+    // A VNI digit that changes the current word.
+    fn marks(&mut self, c: char) -> bool {
+        if !c.is_ascii_digit() || self.word().is_empty() || self.rules().method != Method::Vni {
+            return false;
+        }
+        let modern = self.rules().modern_tone;
+        !self.literal && telex::type_digit(self.word(), c, modern).is_some()
+    }
+
     pub fn press(&mut self, key: Key) -> Edit {
         if self.selection {
             self.clear();
@@ -540,27 +1124,67 @@ impl Session {
                     self.tracked = true;
                     self.raw.push(c);
                     self.push_key(c);
+                    self.typed.push(c);
                 }
             }
             return Edit::PASS;
         }
+        let undoable = self.undoable();
+        let undo = self.undo.take();
         let mut edit = Edit::PASS;
         match key {
-            Key::Char(c) if c.is_ascii_alphabetic() => edit = self.type_letter(c),
+            Key::Char(c) if self.composes(c) => edit = self.type_letter(c),
             Key::Char(c) => {
                 edit = self.finish_word();
+                if c != ' ' {
+                    self.undo = None;
+                    self.guessed = None;
+                } else if let Some((_, shown)) = &mut self.undo {
+                    shown.push(c);
+                }
                 self.left.push(c);
             }
             Key::Break => {
                 edit = self.finish_word();
                 self.clear();
             }
-            Key::Cancel => self.clear(),
+            Key::Cancel | Key::Escape => self.clear(),
             Key::Select => {
                 self.clear();
                 self.selection = true;
             }
+            Key::Backspace if undoable => {
+                // Instead of deleting, give the keys back.
+                let (keys, shown) = undo.unwrap_or_default();
+                self.left.truncate(self.left.len() - shown.len());
+                self.left.push_str(&keys);
+                self.forget_spelling();
+                self.guessed = None;
+                edit = Edit::replace(&shown, &keys, false);
+            }
             Key::Backspace => {
+                self.guessed = None;
+                // Deleting into kept English asks for the syllable: "is",
+                // Backspace, s gives í.
+                let last = self.typed.pop();
+                self.refused = None;
+                if self.composed.take().is_some() {
+                    self.raw.clear();
+                    self.keys.clear();
+                    self.refused = last.map(|c| c.to_ascii_lowercase());
+                } else if last.is_some() {
+                    // Keep the keys only if they still give what is left.
+                    let mut before = self.replay();
+                    for c in self.typed.chars() {
+                        before.type_letter(c);
+                    }
+                    let word = self.word();
+                    let mut left = word.chars();
+                    left.next_back();
+                    if before.left != left.as_str() {
+                        self.typed.clear();
+                    }
+                }
                 // A literal prefix already restored to the screen stays
                 // literal while editing its suffix (visu -> vis -> visu).
                 // Erasing into that prefix enables Telex corrections again.
@@ -638,9 +1262,35 @@ impl Session {
     }
 }
 
+/// "Ko" expands to "Không" and "KO" to "KHÔNG".
+fn recase(text: &str, like: &str) -> String {
+    let upper = like.chars().filter(|c| c.is_uppercase()).count();
+    if upper == 0 {
+        text.to_owned()
+    } else if upper == like.chars().count() && upper > 1 {
+        text.to_uppercase()
+    } else if like.starts_with(char::is_uppercase) {
+        let mut chars = text.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Whether `word` is a syllable of Vietnamese spelling. For the word list.
+#[doc(hidden)]
+pub fn is_syllable(word: &str) -> bool {
+    telex::native(word)
+}
+
 /// Plain-text batch input is useful for tests and non-graphical environments.
 pub fn convert(input: &str) -> String {
-    let mut state = Session::default();
+    convert_with(Session::default(), input)
+}
+pub fn convert_with(mut state: Session, input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     for c in input.chars().chain(['\0']) {
         let key = match c {

@@ -1,6 +1,10 @@
 //! Minimal libwayland-client ABI and the v1 adapter. All proxies are
 //! owned by one connection on one thread. No global keyboard hook.
-use crate::{editing::Editor, keyboard::Layout};
+use crate::{
+    editing::{Action, Aside, Editor},
+    keyboard::Layout,
+};
+use nboard::compose::Composer;
 use nboard::Key;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::File;
@@ -209,6 +213,9 @@ enum Event {
 #[path = "kwin.rs"]
 mod kwin;
 
+#[path = "sway.rs"]
+mod sway;
+
 #[path = "v2.rs"]
 mod v2;
 
@@ -220,7 +227,27 @@ struct Input {
     editor: Editor,
     serial: u32,
     protected: bool,
+    terminal: bool,
+    /// Some text was reported in this field.
+    reports: bool,
+    /// Words went into this field, and it still reports none.
+    mute: bool,
+    /// The last word that was composed, until a report confirms it.
+    word: String,
+    moved: bool,
+    /// A text-input-v2 client (Qt), which applies a deletion only together
+    /// with text. KWin sends the language for these.
+    whole: bool,
+    /// Direct edits went wrong here.
+    failed: bool,
+    composer: Composer,
+    composed: bool,
+    /// The last words may still be converted by a report until then.
+    late: Option<Instant>,
+    /// Without any report, convert them from memory at this time.
+    blind: Option<Instant>,
     disabled: bool,
+    aside: Aside,
     backspace: bool,
     kwin: Option<kwin::Queue>,
     eaten: std::collections::HashSet<u32>,
@@ -229,6 +256,8 @@ struct Input {
 fn allowed(hint: u32, purpose: u32) -> bool {
     hint & 0xc0 == 0 && matches!(purpose, 0 | 1 | 5..=7)
 }
+/// Terminals, which are numbered differently in the two protocols.
+const TERMINAL: u32 = 12;
 
 impl Input {
     fn new(backspace: bool) -> Self {
@@ -240,7 +269,19 @@ impl Input {
             editor: Editor::default(),
             serial: 0,
             protected: true,
-            disabled: false,
+            terminal: false,
+            reports: false,
+            mute: false,
+            word: String::new(),
+            moved: false,
+            whole: false,
+            failed: false,
+            composer: Composer::default(),
+            composed: false,
+            late: None,
+            blind: None,
+            disabled: !nboard::settings::starts_vietnamese(""),
+            aside: Aside::default(),
             backspace,
             kwin: None,
             eaten: Default::default(),
@@ -262,7 +303,7 @@ impl Input {
         }
         self.protected = true;
         self.eaten.clear();
-        self.editor.reset();
+        self.editor.focus();
         self.layout = Layout::default();
     }
 
@@ -291,6 +332,97 @@ impl Input {
         }
     }
 
+    /// KWin cannot say that an application does not report its text, and an
+    /// edit in there would go wrong. Words are composed as preedit text until
+    /// the first report. Only fields that start out empty are concerned.
+    fn composing(&self) -> bool {
+        self.kwin.is_some() && !self.terminal && !(self.reports && self.composer.idle())
+    }
+    /// Whether the reports can be used to edit the text. Firefox gives KWin an
+    /// old text with a wrong caret.
+    fn believe(&mut self, text: &str, cursor: u32) {
+        let left = text.get(..cursor as usize).unwrap_or_default();
+        // A moved caret makes every application report its text anew.
+        if self.failed && !self.moved {
+            return;
+        }
+        let word = self.word.trim_end();
+        // After a key like Left the caret is elsewhere.
+        let here = left.ends_with(self.word.as_str()) || (self.moved && text.contains(word));
+        if !self.composed || (!word.is_empty() && here) {
+            self.reports |= !text.is_empty();
+        }
+    }
+    /// An edit was not confirmed. Do not try another one in this field.
+    fn distrust(&mut self) {
+        self.reports = false;
+        self.failed = true;
+        self.composed = true;
+        self.mute = true;
+    }
+    unsafe fn compose(&mut self, key: Key) -> bool {
+        self.mute |= self.composed && !self.reports;
+        let mut step = self.composer.key(key);
+        if key == Key::Char(' ') && !self.mute {
+            step.commit += &self.composer.take();
+            step.show.clear();
+        }
+        if !step.commit.is_empty() {
+            self.composed = true;
+            // Every word anew: a report may be right by chance.
+            self.reports = false;
+            self.word.clone_from(&step.commit);
+        }
+        self.moved = !step.consumed;
+        self.show(&step.show);
+        if !step.commit.is_empty() {
+            self.commit(&step.commit);
+        }
+        step.consumed
+    }
+    unsafe fn commit(&self, text: &str) {
+        if let Ok(text) = CString::new(text) {
+            wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
+        }
+    }
+    unsafe fn show(&self, text: &str) {
+        let end = text.len() as u32;
+        if let Ok(text) = CString::new(text) {
+            wl_proxy_marshal(self.context, 3, 0u32, end, 5u32);
+            wl_proxy_marshal(self.context, 4, end as i32);
+            // The second copy stays in the field if it loses the focus.
+            wl_proxy_marshal(self.context, 2, self.serial, text.as_ptr(), text.as_ptr());
+        }
+    }
+
+    unsafe fn replace(&self, action: &Action, time: u32) -> bool {
+        if self.terminal {
+            // A terminal hands the text to its program as it is.
+            let all = "\x7f".repeat(action.count) + &action.text;
+            let Ok(all) = CString::new(all) else {
+                return false;
+            };
+            wl_proxy_marshal(self.context, 1, self.serial, all.as_ptr());
+            return true;
+        }
+        let Ok(text) = CString::new(action.text.as_str()) else {
+            return false;
+        };
+        if self.backspace {
+            // Chromium 152 rejects v1 delete_surrounding_text in some
+            // fields. Send ordered keysym pairs to this context only.
+            for _ in 0..action.count {
+                for kind in [1u32, 0u32] {
+                    wl_proxy_marshal(self.context, 8, self.serial, time, 0xff08u32, kind, 0u32);
+                }
+            }
+        } else if action.bytes != 0 {
+            wl_proxy_marshal(self.context, 5, -(action.bytes as i32), action.bytes as u32);
+        }
+        wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
+        true
+    }
+
     unsafe fn key(&mut self, code: u32, pressed: u32, time: u32) -> bool {
         if pressed == 0 {
             return self.eaten.remove(&code);
@@ -306,12 +438,55 @@ impl Input {
         }
         if sym == 32 && flags == 4 {
             self.disabled = !self.disabled;
+            self.late = None;
+            self.blind = None;
             self.editor.reset();
-        } else {
+            let rest = self.composer.take();
+            if !rest.is_empty() {
+                self.show("");
+                self.commit(&rest);
+            }
             if self.disabled {
+                self.aside.clear();
+            } else if let Some(action) = self.aside.finish(&mut self.editor) {
+                if !self.replace(&action, time) {
+                    self.editor.reset();
+                }
+            } else if self.kwin.is_some() && self.aside.asks() {
+                // Firefox reports late, or when text is committed.
+                let now = Instant::now();
+                self.late = Some(now + std::time::Duration::from_millis(1500));
+                // Qt always reports, though sometimes later than this. Only
+                // Konsole never does.
+                let soon = now + self.aside.patience(!self.mute);
+                self.blind = (!self.whole || !self.aside.reported()).then_some(soon);
+                if !self.terminal {
+                    self.commit("");
+                }
+            }
+        } else {
+            let key = Key::from_sym(sym, flags);
+            self.late = None;
+            self.blind = None;
+            if self.disabled {
+                self.aside.key(key);
                 return false;
             }
-            let key = Key::from_sym(sym, flags);
+            if self.mute && self.reports && matches!(key, Key::Char(_)) {
+                // Edit directly only within a word that is already there.
+                // The reports may stop at any time in such an application.
+                self.reports = self.editor.left().ends_with(char::is_alphabetic);
+            }
+            if self.composing() {
+                if self.composer.vim_command(key) || !self.compose(key) {
+                    return false;
+                }
+                self.eaten.insert(code);
+                return true;
+            }
+            if self.editor.vim_command(key) {
+                return false;
+            }
             let mut action = self.editor.press(key);
             if action.forward && action.bytes == 0 && action.text.is_empty() {
                 // The physical Shift key may already have been released
@@ -324,26 +499,30 @@ impl Input {
                 }
             }
             if action.bytes != 0 {
-                if let Some(q) = &mut self.kwin {
+                if let Some(q) = self.kwin.as_mut().filter(|_| !self.terminal) {
+                    if !self.whole && q.erase(&action) {
+                        let n = action.bytes;
+                        wl_proxy_marshal(self.context, 5, -(n as i32), n as u32);
+                        self.eaten.insert(code);
+                        return true;
+                    }
+                    if !self.whole && !action.forward && !action.text.is_empty() {
+                        // Nothing to compare with: an edit could go wrong.
+                        self.editor.reset();
+                        self.distrust();
+                        if !self.compose(key) {
+                            return false;
+                        }
+                        self.eaten.insert(code);
+                        return true;
+                    }
                     q.replacing(action.bytes, &action.text);
                 }
             }
-            let Ok(text) = CString::new(action.text) else {
+            if !self.replace(&action, time) {
                 self.editor.reset();
                 return false;
-            };
-            if self.backspace {
-                // Chromium 152 rejects v1 delete_surrounding_text in some
-                // fields. Send ordered keysym pairs to this context only.
-                for _ in 0..action.count {
-                    for kind in [1u32, 0u32] {
-                        wl_proxy_marshal(self.context, 8, self.serial, time, 0xff08u32, kind, 0u32);
-                    }
-                }
-            } else if action.bytes != 0 {
-                wl_proxy_marshal(self.context, 5, -(action.bytes as i32), action.bytes as u32);
             }
-            wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
             if action.forward {
                 return false;
             }
@@ -400,6 +579,12 @@ unsafe extern "C" fn activation(
     let ctx = (*a).obj;
     if event == 0 {
         im.close();
+        im.aside.clear();
+        (im.late, im.blind) = (None, None);
+        im.composer.forget();
+        (im.reports, im.mute, im.composed) = (false, false, false);
+        im.word.clear();
+        (im.failed, im.whole) = (false, false);
         im.context = ctx;
         return listen(ctx, state, context);
     }
@@ -421,16 +606,30 @@ unsafe extern "C" fn context(
         return 0;
     }
     match event {
-        0 if !im.protected && !im.disabled => {
+        // A terminal reports an empty text, whatever it shows.
+        0 if !im.protected && !im.terminal => {
             if let Ok(value) = CStr::from_ptr((*a).text).to_str() {
                 let cursor = (*a.add(1)).u;
                 let anchor = (*a.add(2)).u;
-                if let Some(q) = &mut im.kwin {
+                im.believe(value, cursor);
+                if im.late.is_some_and(|t| Instant::now() < t) {
+                    im.aside.hear(value, cursor, anchor);
+                    if let Some(action) = im.aside.finish(&mut im.editor) {
+                        im.late = None;
+                        im.blind = None;
+                        im.replace(&action, 0);
+                        return 0;
+                    }
+                }
+                if im.disabled {
+                    im.aside.hear(value, cursor, anchor);
+                } else if let Some(q) = &mut im.kwin {
                     q.update(value, cursor, anchor);
                 } else {
                     im.editor.sync(value, cursor, anchor);
                 }
             } else {
+                im.aside.clear();
                 im.editor.reset();
                 if let Some(q) = &mut im.kwin {
                     q.reset();
@@ -444,7 +643,8 @@ unsafe extern "C" fn context(
             }
         }
         2 => {
-            im.protected = !allowed((*a).u, (*a.add(1)).u);
+            im.terminal = (*a.add(1)).u == TERMINAL;
+            im.protected = !allowed((*a).u, if im.terminal { 0 } else { (*a.add(1)).u });
             if im.protected {
                 im.editor.reset();
                 if let Some(q) = &mut im.kwin {
@@ -461,6 +661,7 @@ unsafe extern "C" fn context(
                 return listen(im.keyboard, state, keyboard);
             }
         }
+        5 => im.whole = true,
         4 => {
             im.serial = (*a).u;
             if let Some(q) = &mut im.kwin {
@@ -518,7 +719,7 @@ pub fn run() -> io::Result<()> {
     let next = args.next();
     let browser = v2 && next.as_ref().is_some_and(|arg| arg == "--chromium");
     if (next.is_some() && !browser) || (option.is_some() && !backspace && !v2 && !kwin) {
-        println!("NBoard Wayland {}\n  nboard-wayland [--backspace]   input-method-v1\n  nboard-wayland --kwin          KWin input-method-v1\n  nboard-wayland --v2            input-method-v2 + virtual-keyboard-v1\n  nboard-wayland --v2 --chromium [ARGS]  launch Chromium with local caret support",env!("CARGO_PKG_VERSION"));
+        println!("NBoard Wayland {}\n  nboard-wayland                 the protocol of this compositor\n  nboard-wayland --backspace     input-method-v1\n  nboard-wayland --kwin          KWin input-method-v1\n  nboard-wayland --v2            input-method-v2 + virtual-keyboard-v1\n  nboard-wayland --v2 --chromium [ARGS]  launch Chromium with local caret support",env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     unsafe {
@@ -535,6 +736,7 @@ pub fn run() -> io::Result<()> {
         if kwin {
             im.kwin = Some(kwin::Queue::default());
         }
+        let mut other = false;
         let state = std::ptr::addr_of_mut!(im).cast();
         let reg = wl_proxy_marshal_constructor_versioned(
             display,
@@ -547,6 +749,8 @@ pub fn run() -> io::Result<()> {
             || wl_display_roundtrip(display) < 0
             || im.method.is_null()
         {
+            // Sway and its relatives have the newer protocol only.
+            other = option.is_none();
             Err(io::Error::other(
                 "This compositor does not offer zwp_input_method_v1",
             ))
@@ -577,6 +781,11 @@ pub fn run() -> io::Result<()> {
         if !reg.is_null() {
             wl_proxy_destroy(reg);
         }
+        let result = if other {
+            v2::run(display, None)
+        } else {
+            result
+        };
         wl_display_disconnect(display);
         result
     }

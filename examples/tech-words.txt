@@ -1,0 +1,17 @@
+adb addr ads aes afaik ajax alt amd ansi antd api apis apk apps argparse args argv arr arrs asap ascii asm async asus auth autoscaling
+awk aws axios azure backend backoff backoffs backpressure basedir bashrc bcrypt bff bios bitbucket blog blogs bool booleans boilerplate bugfix bugfixes
+bypass cassandra cdn cfg chatgpt chmod chown cicd classname classnames cli clippy cmake cms cors cpp cpu cpus cron crud
+css csrf csv ctrl cuda curl dbs ddos ddr debian deepseek deps desktop dev devops dir dirs dll dlls dns dockerfile docs dom dto
+elasticsearch electron elif email emacs endif enum enums env envs eof eos err errno errs esc eslint ethereum exec exe expr exts facebook fastapi favicon ffmpeg ffi
+figma firefox firebase flexbox floor foreach fork forks fps frontend ftp func funcs gcc gemini gcloud github gitlab gmail gnome golang google gpg gpt gpu gpus grafana graphql grep grpc gtk
+gzip haproxy hashmap hdr heroku href html http https huggingface hyprland iam ide ides ieee iframe iframes img impl infra init inode ios iot ips ipv iso
+jar java javascript jenkins jest jira jpeg jquery json jsonb jsx junit jwt kafka karma kotlin kubectl kubernetes laravel latex lerp less libs linkedin linux linter localhost logs lru lsp lts
+macos mariadb markdown matplotlib maven memcached mermaid messenger metadata middleware minecraft minio mongo mongodb mouseover msg msgs msvc mutex mutexes mysql namespace namespaces neovim netflix nextjs nginx nixos nodejs nosql npm npx nuget
+nullptr numpy nuxt nvidia nvme oauth objs ocr openai openssl orm oss oauth pandas params passwd perf perl php pid pids pixel pixels playwright png podman pos postgres postgresql powershell ppa preprocess prettier prev
+printf prisma procs prod prometheus props proxy ptr ptrs puppeteer pwa pytest python pytorch quicksort qwen rabbitmq rar readme redis reddit redux reducers refactor refactors refs regex regexes regexp repo repos repr req reqs res resp
+rgb roms rpc rpm rsa rss rsync rust rustc sass scss sdk sdks selenium serde serializer sess setstate setup shader shaders sms sockets spotify sql sqlite src srcs srv ssd ssh ssl ssr stackoverflow
+stderr stdin stdout storybook str strs struct structs stylesheet subprocess sudo superset svelte svg sway swiper symfony syscall syscalls sysfs systemd tailwind tcp tensorflow terraform tex textarea tldr tls tmp tmux toml trello
+tsconfig tsx tts turborepo tweet typedef typeof typescript uart ubuntu udp uefi uid uint unix unittest upsert uri uris url urls usb useeffect useref userid username usernames usestate usr utf utils uuid uuids uvicorn uwsgi
+vars vba vercel vim vite vms vps vpn vscode vue wasm wayland webassembly webhook webhooks webpack webrtc webserver websocket websockets websites whatsapp wifi winforms wordpress worktree www xbox xcode xhr xls xlsx xml xss xterm xxx yaml yarn youtube zsh zustand
+claude codex copilot cursor anthropic llama mistral ollama
+covid pfizer wechat zalo tiktok shopee lazada grab uber airbnb instagram kpi kpis roi seo okr okrs deadline deadlines feedback freelancer newsletter offline online startup startups teambuilding workshop workshops

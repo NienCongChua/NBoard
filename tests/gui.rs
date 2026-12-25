@@ -148,6 +148,12 @@ unsafe fn test_field() {
             );
         }
     };
+    if env::var_os("NBOARD_TEST_SETTINGS").is_some() {
+        settings(d, entry, set, check);
+        gtk_widget_destroy(win);
+        XCloseDisplay(d);
+        return;
+    }
     check("visu\x08su", "visu");
     check("al ", "visual ");
     // XIM used to forward Shift and Ctrl presses back to Xlib, which sent
@@ -244,6 +250,70 @@ unsafe fn test_field() {
     check(&"tieengs ".repeat(50), &"tiếng ".repeat(50));
     gtk_widget_destroy(win);
     XCloseDisplay(d);
+}
+// The files are edited while the program runs, as the settings window does.
+unsafe fn settings(d: P, entry: P, set: impl Fn(&str), check: impl Fn(&str, &str)) {
+    let dir = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap()).join("nboard");
+    let write = |config: &str| {
+        fs::write(dir.join("config"), config).unwrap();
+        thread::sleep(Duration::from_millis(600));
+    };
+    // XIM without a companion only learns about the field from the keys.
+    let fresh = || {
+        chromium::key(d, 0xff0d, false);
+        pump();
+        set("");
+        pump();
+    };
+    check("open ddaay ", "open ddaay ");
+    // Switching on converts the words just typed, and Backspace takes that
+    // back.
+    chromium::key(d, 0x20, true);
+    check("", "open đây ");
+    check("\x08", "open ddaay ");
+    check("laf ", "open ddaay là ");
+    write("");
+    fresh();
+    check("coongty dduowjcd ", "công ty được ");
+    check("\x08", "công ty dduowjcd");
+    check(" nhes ", "công ty dduowjcd nhé ");
+    fresh();
+    check("vn \x08\x08", "v");
+    write("latex = on\nchat = on\nshort = on\ntypo = on\n");
+    fresh();
+    check("ko \\ne khoog phmi ", "không ≠ không phim ");
+    write("guess = on\n");
+    fresh();
+    check("toi di hoc sinh ", "tôi đi học sinh ");
+    check("\x08", "tôi đi học sinh");
+    write("");
+    fresh();
+    check("ddaay laf vn ", "đây là Việt Nam ");
+    fresh();
+    check(
+        "toois nay hocj react hooks owr nhaf ",
+        "tối nay học react hooks ở nhà ",
+    );
+    fresh();
+    check("cd /usr/share/fonts ", "cd /usr/share/fonts ");
+    fresh();
+    check("main.ts dduowjcd ", "main.ts được ");
+    write("method = vni\ntone = new\n");
+    fresh();
+    check("tieng61 viet65 hoa2 d9uong72 ", "tiếng việt hoà đường ");
+    fresh();
+    check("nam 2026 ", "nam 2026 ");
+    write("vim = on\n");
+    fresh();
+    check("ddi", "đi");
+    chromium::key(d, 0xff1b, false);
+    // The entry has no modes, so it shows the commands. "f" takes an
+    // argument, and typing goes on after "a".
+    check("jfsa", "đijfsa");
+    fresh();
+    check("aas", "ấ");
+    println!("PASS settings, {}", env::var("GTK_IM_MODULE").unwrap());
+    let _ = entry;
 }
 struct Workspace(PathBuf);
 impl Drop for Workspace {
@@ -553,6 +623,32 @@ fn main() {
         }
         assert!(launcher
             .args(["-a", "dbus-run-session", "--", "timeout", "15"])
+            .arg(&bin)
+            .arg(mode)
+            .arg(env::current_exe().unwrap())
+            .arg("--child")
+            .status()
+            .unwrap()
+            .success());
+    }
+    let config = home.join("config/nboard");
+    fs::create_dir_all(&config).unwrap();
+    let name = env::current_exe().unwrap();
+    let name = name.file_name().unwrap().to_str().unwrap();
+    for mode in ["run", "xim"] {
+        assert!(spawn(bin.as_os_str())
+            .args(["macro", "add", "vn", "Việt Nam"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            config.join("config"),
+            format!("[{name}]\nvietnamese = off\n"),
+        )
+        .unwrap();
+        assert!(spawn("xvfb-run".as_ref())
+            .env("NBOARD_TEST_SETTINGS", "1")
+            .args(["-a", "dbus-run-session", "--", "timeout", "40"])
             .arg(&bin)
             .arg(mode)
             .arg(env::current_exe().unwrap())

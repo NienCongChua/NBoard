@@ -55,7 +55,7 @@ fn batch_delay(age: Duration, idle: Duration, space: bool) -> Duration {
 // Only cancel letters still in our queue. DELs that refer to text
 // already sent to the terminal must remain in the outgoing stream.
 fn append(text: &mut String, key: Key, edit: &nboard::Edit) {
-    for _ in 0..edit.remove + usize::from(key == Key::Backspace) {
+    for _ in 0..edit.remove + usize::from(key == Key::Backspace && edit.forward) {
         if text.is_empty() || text.ends_with(ERASE) {
             text.push(ERASE);
         } else {

@@ -6,7 +6,7 @@ use std::{fs, io};
 #[path = "../src/install/elf.rs"]
 mod elf;
 
-const DOCS: &[&str] = &["README.md", "LICENSE"];
+const DOCS: &[&str] = &["README.md", "LICENSE", "THIRD-PARTY.md"];
 const TARGETS: &[(&str, u8, usize, &str, &str, &str)] = &[
     (
         "x86_64",
@@ -224,7 +224,11 @@ fn main() -> io::Result<()> {
         fs::create_dir_all(out.join(dir))?;
         for entry in fs::read_dir(dir)? {
             let e = entry?;
-            if e.file_type()?.is_file() && e.path().extension().is_some_and(|x| x == "rs") {
+            if e.file_type()?.is_file()
+                && e.path()
+                    .extension()
+                    .is_some_and(|x| x == "rs" || x == "txt")
+            {
                 fs::copy(e.path(), out.join(e.path()))?;
             }
         }

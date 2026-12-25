@@ -12,6 +12,7 @@
 //! this preedit, even with no dedicated profile and no accessible field,
 //! unless the user explicitly forces it with NBOARD_PREEDIT=1.
 use super::*;
+use nboard::compose::{Composer, Step};
 
 pub(super) struct Preedit {
     on: Cell<bool>,
@@ -37,78 +38,6 @@ impl Default for Preedit {
 pub(super) fn wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| matches!(std::env::var("NBOARD_PREEDIT").as_deref(), Ok("1")))
-}
-
-/// The key handling without GTK, so it can be tested on its own.
-#[derive(Default)]
-pub(super) struct Composer {
-    input: Session,
-    shown: String,
-}
-
-/// Text to commit first, the preedit string to show afterwards, and whether
-/// the key was consumed. A key that is not consumed goes to the application.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Step {
-    pub commit: String,
-    pub show: String,
-    pub consumed: bool,
-}
-
-impl Composer {
-    pub fn forget(&mut self) {
-        self.input.clear();
-        self.shown.clear();
-    }
-
-    /// The composed text, restored to its keystrokes if it is not
-    /// Vietnamese. Leaves the composer empty.
-    pub fn take(&mut self) -> String {
-        let mut text = String::new();
-        if !self.shown.is_empty() {
-            self.input.finish_word();
-            text.push_str(self.input.prefix());
-        }
-        self.forget();
-        text
-    }
-
-    pub fn key(&mut self, key: Key) -> Step {
-        let composing = !self.shown.is_empty();
-        let mut commit = String::new();
-        let consumed = match key {
-            Key::Char(c) if c.is_ascii_alphabetic() => {
-                if self.shown.ends_with(' ') {
-                    commit = self.take();
-                }
-                self.input.press(key);
-                true
-            }
-            Key::Char(' ') | Key::Backspace if composing => {
-                self.input.press(key);
-                if self.input.prefix().is_empty() {
-                    self.input.clear();
-                }
-                true
-            }
-            Key::Char(c) => {
-                commit = self.take();
-                commit.push(c);
-                true
-            }
-            _ => {
-                commit = self.take();
-                false
-            }
-        };
-        self.shown.clear();
-        self.shown.push_str(self.input.prefix());
-        Step {
-            commit,
-            show: self.shown.clone(),
-            consumed,
-        }
-    }
 }
 
 #[repr(C)]
@@ -196,11 +125,15 @@ impl Preedit {
                 },
             );
             if toggle {
-                ENABLED.fetch_xor(true, Relaxed);
+                toggle_language();
             }
             return toggle;
         }
-        let step = self.composer.borrow_mut().key(Key::from_sym(sym, flags));
+        let key = Key::from_sym(sym, flags);
+        if self.composer.borrow_mut().vim_command(key) {
+            return false;
+        }
+        let step = self.composer.borrow_mut().key(key);
         self.apply(ctx, step)
     }
 

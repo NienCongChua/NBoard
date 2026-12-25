@@ -439,6 +439,16 @@ impl Field {
         g_free(data.cast());
         result
     }
+    /// The caret stands right after `text`, which starts a word.
+    pub unsafe fn follows(&self, text: &str) -> bool {
+        let n = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+        let start = self.caret.saturating_sub(n);
+        !self.selected
+            && start >= 0
+            && self.read((start - 1).max(0), self.caret, |found| {
+                ends_apart(found, text)
+            }) == Some(true)
+    }
     pub unsafe fn sync(&self, s: &State, completion: Option<(i32, i32)>) {
         let suggested = completion.is_some() && completion == self.completion();
         if self.unresolved
@@ -1821,7 +1831,8 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
         return false;
     };
     // With an earlier deletion still queued this one has to join it.
-    if key == Key::Backspace && !p.queued() && !p.unproven() {
+    let undo = s.input.borrow().undoable();
+    if key == Key::Backspace && !undo && !p.queued() && !p.unproven() {
         return false;
     }
     // The timer also checks this before writing. A word separator or
@@ -1843,7 +1854,7 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
     }
     if matches!(key, Key::Char(_) | Key::Backspace | Key::Break) {
         let edit = s.input.borrow_mut().press(key);
-        let mut n = edit.remove + usize::from(key == Key::Backspace);
+        let mut n = edit.remove + usize::from(key == Key::Backspace && edit.forward);
         while n > 0 && p.text.pop().is_some() {
             n -= 1;
         }

@@ -8,7 +8,18 @@ const END: &str = "# <<< NBoard Telex (managed) <<<";
 
 impl Layout {
     pub(super) fn profile(&self) -> PathBuf {
-        self.home.join(".xsessionrc")
+        // Debian's Xsession reads .xsessionrc. Fedora keeps the choice of the
+        // input method in .xinputrc. Elsewhere display managers read .xprofile.
+        let name = if self.home.join(".xsessionrc").exists()
+            || Path::new("/etc/X11/Xsession.d").is_dir()
+        {
+            ".xsessionrc"
+        } else if Path::new("/etc/X11/xinit/xinitrc.d/50-xinput.sh").exists() {
+            ".xinputrc"
+        } else {
+            ".xprofile"
+        };
+        self.home.join(name)
     }
     pub(super) fn preferences(&self) -> PathBuf {
         self.base.join("use-at-login")
@@ -109,7 +120,9 @@ unset _nboard_base
             Err(e) => return Err(e),
         };
         if !meta.is_file() || meta.nlink() != 1 || meta.len() > 1024 * 1024 {
-            return Err(invalid("Refusing to replace linked or unusual .xsessionrc"));
+            return Err(invalid(
+                "Refusing to replace a linked or unusual login file",
+            ));
         }
         Ok(Some((fs::read(p)?, meta.permissions().mode() & 0o777)))
     }
@@ -182,7 +195,14 @@ unset _nboard_base
     /// switches back.
     pub(super) fn use_other(&self, name: &str) -> io::Result<()> {
         if nboard_im(name) {
-            return self.activate();
+            return self.make_default();
+        }
+        self.unset_desktops()?;
+        // Without im-config, giving the login file back is all there is.
+        if im_config_list().is_err() {
+            self.restore()?;
+            println!("NBoard no longer replaces {name}. Switch back: nboard use nboard");
+            return Ok(());
         }
         let available = self.can_select_im()?;
         if !available.iter().any(|a| a == name) {
@@ -199,6 +219,20 @@ unset _nboard_base
             "{name} will be the input method at next X11 login. Switch back: nboard use nboard"
         );
         Ok(())
+    }
+    /// Every kind of session this computer offers.
+    pub(super) fn make_default(&self) -> io::Result<()> {
+        self.set_enabled(true)?;
+        let login = self.activate();
+        let desktops = self.set_desktops();
+        // X11 and Wayland are independent: one that cannot be set up must not
+        // keep the other from working.
+        if self.desktops().is_empty() {
+            login?;
+        } else if let Err(e) = login {
+            eprintln!("X11 login: {e}");
+        }
+        desktops
     }
     pub(super) fn activate(&self) -> io::Result<()> {
         self.verify()?;
@@ -231,7 +265,7 @@ unset _nboard_base
         } else if find(&bytes, block.as_bytes()).is_none() {
             if find(&bytes, BEGIN.as_bytes()).is_some() || find(&bytes, END.as_bytes()).is_some() {
                 return Err(invalid(
-                    "NBoard block was customized. Leaving .xsessionrc untouched.",
+                    "NBoard block was customized. Leaving the login file untouched.",
                 ));
             }
             // One immutable backup per activation. Preserve exact bytes, even
@@ -289,7 +323,7 @@ unset _nboard_base
         } else if find(&bytes, BEGIN.as_bytes()).is_some() || find(&bytes, END.as_bytes()).is_some()
         {
             return Err(invalid(
-                "NBoard login block was edited. Preserving .xsessionrc and the backup.",
+                "NBoard login block was edited. Preserving the login file and the backup.",
             ));
         }
         Ok(())
