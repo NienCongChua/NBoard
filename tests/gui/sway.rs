@@ -1,5 +1,6 @@
 //! Private Sway on Xvfb with an actual GTK 3 entry and Chromium. Sway's
 //! X11 backend is the sole X client at the time we locate its window.
+//! NBOARD_TEST_COMPOSITOR names another compositor to put in its place.
 use super::{
     chromium::key,
     wayland::{browser, wait_for, Process},
@@ -14,16 +15,30 @@ pub unsafe fn run(home: &Path) {
     assert_eq!(env::var("GTK_IM_MODULE").unwrap(), "simple");
     let config = home.join("sway.conf");
     fs::write(&config, "xwayland disable\nfocus_follows_mouse no\noutput * mode 1024x720\ndefault_border none\nseat seat0 fallback true\n").unwrap();
+    let program = env::var("NBOARD_TEST_COMPOSITOR").unwrap_or_else(|_| "sway".into());
+    let place = if program == "sway" { "Sway" } else { &program };
+    let mut command = Command::new(&program);
+    match program.as_str() {
+        "sway" => drop(command.arg("-c").arg(config)),
+        "river" => drop(command.args(["-c", "exec sleep 1000"])),
+        "niri" => {
+            let config = home.join("niri.kdl");
+            let text = "window-rule {\n open-fullscreen true\n}\n\
+                        hotkey-overlay {\n skip-at-startup\n}\n";
+            fs::write(&config, text).unwrap();
+            command.arg("-c").arg(config);
+        }
+        _ => {}
+    }
     let mut sway = Process(
-        Command::new("sway")
-            .arg("-c")
-            .arg(config)
+        command
             .env_remove("SWAYSOCK")
             .env("WLR_BACKENDS", "x11")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env("WLR_RENDERER", "pixman")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .spawn()
-            .expect("Sway required for make sway"),
+            .expect("the compositor is not installed"),
     );
     let (display, window) = wait_for("Sway X11 backend", || {
         assert!(sway.0.try_wait().unwrap().is_none(), "Sway exited early");
@@ -41,7 +56,13 @@ pub unsafe fn run(home: &Path) {
         let lines = String::from_utf8_lossy(&windows.stdout);
         let id = lines
             .lines()
-            .find(|s| s.contains("1024x720+0+0"))?
+            .find(|s| match place {
+                "Sway" => s.contains("1024x720+0+0"),
+                _ => {
+                    s.starts_with("     0x")
+                        && ["x720+", "x768+", "x800+"].iter().any(|n| s.contains(n))
+                }
+            })?
             .split_whitespace()
             .next()?;
         Some((
@@ -79,8 +100,8 @@ pub unsafe fn run(home: &Path) {
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
-    gtk_test(window, "Sway");
-    stubborn(window, "Sway");
+    gtk_test(window, place);
+    stubborn(window, place);
     assert!(im.0.try_wait().unwrap().is_none());
 }
 

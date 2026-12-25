@@ -7,6 +7,8 @@ use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -1264,7 +1266,31 @@ unsafe extern "C" fn keyboard(
     0
 }
 
+/// Held as long as this process serves the display. niri takes the keyboard
+/// from the first input method when a second one, which it refused, leaves.
+fn sole(runtime: &str, display: &str) -> io::Result<UnixListener> {
+    let name = format!("nboard-wayland {runtime} {display}");
+    let address = SocketAddr::from_abstract_name(name)?;
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        match UnixListener::bind_addr(&address) {
+            // The one before may still be on its way out.
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                return Err(io::Error::other(
+                    "Wayland input method unavailable: NBoard serves this display already",
+                ));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> io::Result<()> {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    let _sole = sole(&var("XDG_RUNTIME_DIR"), &var("WAYLAND_DISPLAY"))?;
     let mut client = Client::new();
     client.display = display;
     // Keep the allocation stable and do not hold Rust references into
@@ -1367,6 +1393,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn one_display_is_served_once() {
+        let runtime = format!("/test/{}", std::process::id());
+        let first = sole(&runtime, "wayland-1").unwrap();
+        let second = sole(&runtime, "wayland-1").unwrap_err();
+        assert!(second.to_string().contains("unavailable"));
+        assert!(sole(&runtime, "wayland-2").is_ok());
+        drop(first);
+        assert!(sole(&runtime, "wayland-1").is_ok());
+    }
     #[test]
     fn privacy_is_applied_before_surrounding_text() {
         let mut field = Field {
