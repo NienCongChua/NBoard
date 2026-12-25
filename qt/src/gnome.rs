@@ -70,6 +70,9 @@ struct Field {
     /// The field reports its text.
     surrounding: bool,
     text: Option<(String, u32, u32)>,
+    /// What the field before this one reported last. Mutter 46 says it again
+    /// for a field that reports nothing itself, such as a terminal.
+    left: Option<(String, u32, u32)>,
     protected: bool,
     queue: VecDeque<Press>,
     deadline: Option<Instant>,
@@ -232,8 +235,11 @@ impl Field {
                 (true, false) => 3,
                 _ => 6,
             };
-            // One that ever answered is only slow now.
-            self.blind = !self.answers && self.asked > patience;
+            // One that ever answered is only slow now. Qt 6 answers after
+            // some edits that keep the length and not after others, and
+            // such an edit leaves the characters before the caret as many
+            // as Mutter counts, so the next one need not wait for it.
+            self.blind = (!self.answers || self.even) && self.asked > patience;
         }
     }
     unsafe fn until(&mut self, limit: Duration) {
@@ -429,7 +435,9 @@ impl Field {
             self.answer(press, false);
         }
         self.forget();
-        self.text = None;
+        if let Some(text) = self.text.take() {
+            self.left = Some(text);
+        }
         self.surrounding = false;
         self.mute = false;
         self.shy = false;
@@ -615,6 +623,12 @@ unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
     let cursor = offset(&text, cursor, field.utf16)?;
     let anchor = offset(&text, anchor, field.utf16)?;
     if !field.surrounding {
+        let again =
+            |(old, at, end): &(String, u32, u32)| *old == text && *at == cursor && *end == anchor;
+        if field.left.as_ref().is_some_and(again) {
+            return None;
+        }
+        field.left = None;
         field.surrounding = true;
         let rest = field.composer.take();
         if !rest.is_empty() {
@@ -654,6 +668,7 @@ unsafe fn call(
                 typed_out: false,
                 surrounding: false,
                 text: None,
+                left: None,
                 protected: false,
                 queue: VecDeque::new(),
                 deadline: None,
@@ -836,12 +851,33 @@ fn address_files() -> Vec<PathBuf> {
         let (_, number) = d.rsplit_once(':')?;
         Some(number.split('.').next()?.to_owned())
     });
-    [wayland, x11]
+    let mut displays: Vec<String> = [wayland, x11].into_iter().flatten().collect();
+    if displays.is_empty() {
+        displays = sockets(absolute("XDG_RUNTIME_DIR"));
+    }
+    displays
         .into_iter()
-        .flatten()
         .filter(|d| !d.is_empty() && !d.contains('/'))
         .map(|d| dir.join(format!("{machine}-unix-{d}")))
         .collect()
+}
+
+/// The displays of this session, for a start without their names: a
+/// service can come up before the desktop has told systemd about them.
+fn sockets(runtime: Option<PathBuf>) -> Vec<String> {
+    let Some(entries) = runtime.and_then(|dir| fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            name.strip_prefix("wayland-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// Ask the daemon that served this session until now to leave, as
@@ -939,6 +975,25 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_are_found_without_their_names() {
+        let dir = env::temp_dir().join(format!("nboard-sockets-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "wayland-1",
+            "wayland-0",
+            "wayland-0.lock",
+            "wayland-x",
+            "bus",
+        ] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        assert_eq!(sockets(Some(dir.clone())), ["wayland-0", "wayland-1"]);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(sockets(Some(dir)).is_empty());
+        assert!(sockets(None).is_empty());
+    }
 
     #[test]
     fn a_stale_copy_still_deletes_the_right_bytes() {

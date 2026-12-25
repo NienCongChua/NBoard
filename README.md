@@ -259,7 +259,11 @@ Nếu trình duyệt chưa bật trợ năng cho trang, có thể mở Chromium 
 ~/.local/bin/nboard run chromium --gtk-version=3 --force-renderer-accessibility
 ~~~
 
-Ứng dụng Electron chưa bật trợ năng được gõ bằng chuỗi soạn của GTK. Trong trường hợp đó NBoard không sửa được từ đã ghi.
+Chromium chỉ dựng cây trợ năng khi phiên đăng nhập yêu cầu. Debian, Ubuntu và Linux Mint đặt sẵn `QT_ACCESSIBILITY=1`; Fedora, Arch và openSUSE thì không. Khi không có cây trợ năng, Chromium và ứng dụng Electron được gõ bằng chuỗi soạn của GTK: từ đang gõ hiện gạch chân cho tới khi bấm Space, và NBoard không sửa được từ đã ghi. Muốn gõ thẳng vào ô nhập, mở trình duyệt với `ACCESSIBILITY_ENABLED=1`:
+
+~~~sh
+ACCESSIBILITY_ENABLED=1 chromium
+~~~
 
 </details>
 
@@ -440,6 +444,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup` | Chromium lúc vừa khởi động |
+| `make browser-plain` | Chromium trong phiên không bật trợ năng |
 | `make typing-test` | Trang tự xóa ô sau dấu cách, từ 0 đến 120 ms mỗi phím |
 | `make browser-suggest` | Chromium: ô `contenteditable` và ô tìm kiếm có gợi ý |
 | `make firefox` | Firefox, gồm trang treo 145 ms và sửa dấu giữa từ |

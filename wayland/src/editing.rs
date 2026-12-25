@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 pub struct Editor {
     input: Session,
     expected: VecDeque<String>,
+    /// The space before the caret is U+00A0 in the field, one byte more.
+    hard: bool,
 }
 
 pub struct Action {
@@ -35,7 +37,9 @@ impl Editor {
                 if predicted.is_empty() {
                     left.is_empty()
                 } else {
-                    left.ends_with(suffix(predicted))
+                    // Web pages keep a space at the end as U+00A0.
+                    let plain = |text: &str| suffix(text).replace('\u{a0}', " ");
+                    left.ends_with(suffix(predicted)) || plain(left).ends_with(&plain(predicted))
                 }
             })
     }
@@ -54,6 +58,15 @@ impl Editor {
             return;
         }
         let (left, right) = text.split_at(cursor);
+        self.hard = cursor == anchor
+            && left.ends_with('\u{a0}')
+            && self.input.prefix().ends_with(' ')
+            && self.confirmed(text, cursor as u32, anchor as u32);
+        if self.hard {
+            // Backspace can still undo the last word.
+            self.expected.clear();
+            return;
+        }
         if cursor == anchor {
             let tail = suffix(left);
             if let Some(i) = self.expected.iter().position(|v| v == tail) {
@@ -135,6 +148,7 @@ impl Editor {
         let start = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
         let mut before = left[start..].to_owned();
         let mut result = self.input.press(key);
+        let hard = std::mem::take(&mut self.hard);
         let n = result.remove;
         if n > before.chars().count() {
             self.reset();
@@ -168,7 +182,7 @@ impl Editor {
             self.expected.clear();
         }
         Action {
-            bytes: original - before.len(),
+            bytes: original - before.len() + usize::from(hard && n > 0),
             count: n,
             text: result.text,
             forward: result.forward,
@@ -264,6 +278,24 @@ impl Aside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_space_at_the_end_of_a_web_field_is_confirmed() {
+        let mut editor = Editor::default();
+        editor.sync("tiếng", 7, 7);
+        editor.press(Key::Char(' '));
+        assert!(editor.confirmed("tiếng\u{a0}", 9, 9));
+        assert!(!editor.confirmed("tiếng", 7, 7));
+
+        // Backspace after a corrected word brings the keys back.
+        let mut editor = Editor::default();
+        for c in "coongty ".chars() {
+            editor.press(Key::Char(c));
+        }
+        editor.sync("công ty\u{a0}", 10, 10);
+        let undo = editor.press(Key::Backspace);
+        assert_eq!((undo.bytes, undo.text.as_str()), (9, "oongty"));
+    }
+
     #[test]
     fn switching_on_converts_only_confirmed_words() {
         let typing = |report: &str| {

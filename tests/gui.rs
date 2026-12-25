@@ -398,6 +398,14 @@ fn switch_input_methods(parent: &std::path::Path) {
     println!("PASS nboard use with im-config: xim, nboard, rollback");
 }
 
+fn plain_session() -> &'static str {
+    if env::var_os("NBOARD_TEST_PLAIN").is_some() {
+        "0"
+    } else {
+        "1"
+    }
+}
+
 fn main() {
     if env::var_os("NBOARD_TEST_CODE_LOAD").is_some() {
         code::load();
@@ -471,6 +479,11 @@ fn main() {
             .env("NO_AT_BRIDGE", "1")
             .env("GTK_IM_MODULE", "simple")
             .env("XDG_SESSION_TYPE", "x11")
+            // Chromium builds its accessibility tree where a session of
+            // Debian, Ubuntu or Mint sets this variable.
+            .env("QT_ACCESSIBILITY", plain_session())
+            .env_remove("ACCESSIBILITY_ENABLED")
+            .env_remove("GNOME_ACCESSIBILITY")
             .env_remove("NBOARD_SESSION")
             .env_remove("NBOARD_XIM_FD")
             .env_remove("NBOARD_TEST_EXPECT_COMPANION")

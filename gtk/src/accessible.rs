@@ -33,6 +33,23 @@ pub unsafe fn tree_empty() -> bool {
         .map_or(true, |count| count(r) <= 0)
 }
 
+/// Whether the session asks Chromium for an accessibility tree. Chromium
+/// goes by the first of these variables that is set. Debian, Ubuntu and
+/// Mint set the last one at login; Fedora, Arch and openSUSE set none.
+pub fn announced() -> bool {
+    static ANNOUNCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANNOUNCED.get_or_init(|| {
+        [
+            "ACCESSIBILITY_ENABLED",
+            "GNOME_ACCESSIBILITY",
+            "QT_ACCESSIBILITY",
+        ]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .is_some_and(|value| value == "1")
+    })
+}
+
 unsafe fn root() -> Ptr {
     if let Some(get) = symbol!("atk_get_root", unsafe extern "C" fn() -> Ptr) {
         get()

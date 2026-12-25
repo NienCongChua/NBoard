@@ -274,6 +274,42 @@ const TYPING_PAGE: &str = r#"<!doctype html><meta charset=utf-8>
     };
     </script>"#;
 
+// Fedora, Arch and openSUSE set none of the variables that make Chromium
+// build its accessibility tree. Words are composed there.
+const PLAIN_PAGE: &str = r#"<!doctype html><meta charset=utf-8>
+    <title>NBoard regression</title>
+    <input id=field autofocus autocomplete=off spellcheck=false>
+    <script>
+    const title=s=>document.title='NBoard regression '+s;
+    const ready=()=>{if(document.hasFocus() && document.activeElement===field) title('ready')};
+    field.onfocus=window.onfocus=window.onload=ready;
+    field.oninput=()=>title('value-'+field.value.replaceAll(' ','_')+'!');
+    </script>"#;
+
+unsafe fn plain_test(d: P, w: usize) {
+    let mut expected = String::new();
+    for (pace, keys, text) in [
+        (60, "tieengs Vieetj.", "tiếng Việt."),
+        (30, " Ddaay laf Haf Nooij,", " Đây là Hà Nội,"),
+        (
+            12,
+            " truowngf hocj windows ddepj.",
+            " trường học windows đẹp.",
+        ),
+        (60, " daauf \u{8}ds.", " đấu."),
+    ] {
+        for c in keys.chars() {
+            key(d, if c == '\u{8}' { 0xff08 } else { c as usize }, false);
+            thread::sleep(Duration::from_millis(pace));
+        }
+        expected.push_str(text);
+        wait_value(w, &expected);
+        thread::sleep(Duration::from_millis(250));
+        wait_value(w, &expected);
+    }
+    println!("PASS Chromium without an accessibility tree: words are composed");
+}
+
 fn window_title(window: usize) -> String {
     let result = Command::new("xwininfo")
         .args(["-id", &window.to_string()])
@@ -535,7 +571,10 @@ pub unsafe fn run(home: &std::path::Path) {
     let startup = env::var_os("NBOARD_TEST_STARTUP").is_some();
     let typing = env::var_os("NBOARD_TEST_TYPING").is_some();
     let suggest = env::var_os("NBOARD_TEST_SUGGEST").is_some();
-    let page = if typing {
+    let plain = env::var_os("NBOARD_TEST_PLAIN").is_some();
+    let page = if plain {
+        PLAIN_PAGE
+    } else if typing {
         TYPING_PAGE
     } else if suggest {
         SUGGEST_PAGE
@@ -589,7 +628,7 @@ pub unsafe fn run(home: &std::path::Path) {
                 "--user-data-dir={}",
                 home.join("chromium").display()
             ))
-            .arg(if startup || suggest {
+            .arg(if startup || suggest || plain {
                 format!("--app={url}")
             } else {
                 url
@@ -600,6 +639,15 @@ pub unsafe fn run(home: &std::path::Path) {
     );
     let w = focus_window(&mut browser.0, "NBoard regression");
     let sleep = |ms| thread::sleep(Duration::from_millis(ms));
+    if plain {
+        XSetInputFocus(d, w, 2, 0);
+        XSync(d, 0);
+        wait_field(w, "ready");
+        plain_test(d, w);
+        key(d, 'q' as usize, true);
+        XCloseDisplay(d);
+        return;
+    }
     if typing {
         XSetInputFocus(d, w, 2, 0);
         XSync(d, 0);

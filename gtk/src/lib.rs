@@ -606,11 +606,12 @@ unsafe fn process(
         // preedit string instead of passing raw Telex keys. Never do this
         // for VS Code and its variants unless NBOARD_PREEDIT=1 forces it:
         // an unreadable field there must fall back to plain key passthrough,
-        // not a simulated or guessed edit.
+        // not a simulated or guessed edit. Chromium itself builds its tree
+        // a moment after it starts, but only where the session asks for one.
         let compose = if accessible::code_profile() {
             preedit::wanted()
         } else {
-            !startup::Startup::chromium() && accessible::tree_empty()
+            accessible::tree_empty() && !(startup::Startup::chromium() && accessible::announced())
         };
         if compose {
             s.preedit.enable();
