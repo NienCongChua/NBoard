@@ -138,6 +138,12 @@ struct Field {
     /// can report it as if the user had changed something.
     halfway: Option<(String, u32, u32)>,
     length: usize,
+    /// When an edit went out, and the time until it is surely done: Firefox
+    /// lets the page handle the deletion and the insertion like two keys.
+    edited: Option<Instant>,
+    slow: Duration,
+    /// The text before that edit. A report that still shows it says nothing.
+    old: Option<(String, u32, u32)>,
     /// The report is outdated, but as long as the text really is.
     outdated: bool,
     /// The word before the caret when the last key arrived.
@@ -182,8 +188,13 @@ impl Field {
         let before = left.map_or(0, |s| s.chars().count());
         self.length = (before + text.chars().count()).saturating_sub(count);
         self.asked = 0;
-        self.ask = Some(Instant::now() + Duration::from_millis(12));
-        self.waiting = Some(Instant::now() + Duration::from_millis(300));
+        let now = Instant::now();
+        self.edited = Some(now);
+        self.old = self.seen.clone();
+        self.slow = self.patience.usual().unwrap_or_default() * 5 / 2;
+        self.slow = self.slow.min(SLOWEST / 2);
+        self.ask = Some(now + Duration::from_millis(12));
+        self.waiting = Some(now + self.slow + Duration::from_millis(300));
     }
     /// No report confirmed the last key in time.
     fn missed(&mut self) {
@@ -226,6 +237,7 @@ impl Field {
     /// The report is not the expected text but as long as it, repeatedly.
     fn even(&self) -> bool {
         self.asked >= 3
+            && self.edited.map_or(true, |t| t.elapsed() >= self.slow)
             && self.seen.as_ref().is_some_and(|(s, at, anchor)| {
                 at == anchor
                     && s.get(..*at as usize)
@@ -313,6 +325,14 @@ impl Field {
                 self.waiting = None;
             }
             self.surrounding = true;
+            if self.outdated && self.seen == self.old {
+                if self.refreshing {
+                    self.last_key = Some(Instant::now());
+                    self.refreshing = false;
+                    self.waiting = None;
+                }
+                return listen;
+            }
             if self.waiting.is_some()
                 && !self.refreshing
                 && (halfway || !change.external || behind)
@@ -332,7 +352,8 @@ impl Field {
             // key. Only a key tells whether this one has to be asked.
             let plain_key = self.length == usize::MAX && !self.refreshing;
             if let Some(typed) = self.typed.take().filter(|_| plain_key) {
-                self.prompted = self.asked > 0;
+                // Firefox marks what it reports by itself.
+                self.prompted = self.asked > 0 && !change.external;
                 if !self.prompted {
                     self.patience.answered(typed.elapsed());
                 }
@@ -373,6 +394,7 @@ const STRIKES: u8 = 3;
 const FRAME: Duration = Duration::from_millis(25);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
+const SLOWEST: Duration = Duration::from_millis(1000);
 const HOLD: Duration = Duration::from_millis(600);
 const AGAIN: Duration = Duration::from_millis(40);
 /// A compositor that takes longer to answer was busy, perhaps with a picture.
@@ -479,6 +501,8 @@ struct Flight {
     sent: Instant,
     /// The state changed before that.
     raced: bool,
+    /// The application told its text after that.
+    heard: bool,
     tries: u8,
     /// A key for the application, to follow the edit.
     key: Option<(u32, u32)>,
@@ -494,7 +518,9 @@ struct Client {
     awake: Option<Instant>,
     /// How often the current key was given more time.
     extras: u8,
-    /// Whether this compositor drops outdated commits, once known.
+    /// Whether this compositor drops outdated commits, once known. wlroots
+    /// does. Hyprland ignores the serial, and Smithay leaves the decision to
+    /// the application, which should take the text.
     strict: Option<bool>,
     browser: Option<Browser>,
     seat_name: Option<u32>,
@@ -556,6 +582,16 @@ unsafe extern "C" fn registry(
     0
 }
 
+fn strict(var: impl Fn(&str) -> String) -> Option<bool> {
+    let set = |names: &[&str]| names.iter().any(|name| !var(name).is_empty());
+    if set(&["SWAYSOCK", "LABWC_PID"]) {
+        return Some(true);
+    }
+    let desktop = var("XDG_CURRENT_DESKTOP");
+    let known = set(&["HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET"]);
+    (known || desktop.split(':').any(|name| name == "COSMIC")).then_some(false)
+}
+
 impl Client {
     fn new() -> Self {
         Self {
@@ -565,7 +601,7 @@ impl Client {
             awake: None,
             extras: 0,
             // Without reported text there is no way to find out later.
-            strict: std::env::var_os("SWAYSOCK").map(|_| true),
+            strict: strict(|name| std::env::var(name).unwrap_or_default()),
             browser: None,
             seat_name: None,
             seat: null_mut(),
@@ -600,6 +636,7 @@ impl Client {
             sync: null_mut(),
             sent: Instant::now(),
             raced: false,
+            heard: false,
             tries: 0,
             key: None,
         });
@@ -641,6 +678,7 @@ impl Client {
         wl_proxy_marshal(self.method, 3, self.field.serial);
         f.held = false;
         f.raced = false;
+        f.heard = false;
         f.tries += 1;
         f.sent = Instant::now();
         f.sync = wl_proxy_marshal_constructor_versioned(
@@ -980,13 +1018,14 @@ impl Client {
                 return;
             }
             // Still finding out whether the edit was dropped.
-            let before = f.before.clone();
+            let before = f.before.clone().filter(|_| f.heard);
             if let Some(until) = self.field.waiting {
                 if Instant::now() < until || !self.late() {
                     return;
                 }
             }
-            if self.field.seen == before && self.field.waiting.is_some() {
+            // Never twice on a mere suspicion: that would delete other text.
+            if before.is_some() && self.field.seen == before && self.field.waiting.is_some() {
                 self.strict = Some(true);
                 self.launch();
                 self.field.ask = Some(Instant::now() + Duration::from_millis(12));
@@ -1247,8 +1286,9 @@ impl Client {
                     let now = Instant::now();
                     // Once it has to be asked, the time does not start anew.
                     let slow = self.field.steady && self.field.prompted;
-                    let ms = if slow { 600 } else { 100 };
-                    self.field.waiting = Some(now + Duration::from_millis(ms));
+                    let ms = Duration::from_millis(if slow { 600 } else { 100 });
+                    let usual = self.field.patience.usual().unwrap_or_default();
+                    self.field.waiting = Some(now + ms.max((usual * 3).min(SLOWEST)));
                     self.field.typed = Some(now);
                     let ask = if self.field.prompted {
                         ASK_LEAST
@@ -1367,6 +1407,7 @@ unsafe extern "C" fn method(
             }
             if let Some(f) = &mut c.flight {
                 f.raced |= !f.sync.is_null();
+                f.heard |= f.sync.is_null() && c.field.pending.text.is_some();
             }
             let listening = c.field.done();
             if refocused && listening && !c.field.terminal && super::sway::in_terminal() {
@@ -1586,6 +1627,17 @@ mod tests {
         assert!(sole(&runtime, "wayland-2").is_ok());
         drop(first);
         assert!(sole(&runtime, "wayland-1").is_ok());
+    }
+    #[test]
+    fn only_wlroots_drops_outdated_commits() {
+        let with = |set: &'static str, value: &'static str| {
+            strict(move |name| if name == set { value } else { "" }.into())
+        };
+        assert_eq!(with("SWAYSOCK", "/run/sway"), Some(true));
+        assert_eq!(with("LABWC_PID", "5"), Some(true));
+        assert_eq!(with("NIRI_SOCKET", "/run/niri"), Some(false));
+        assert_eq!(with("XDG_CURRENT_DESKTOP", "COSMIC"), Some(false));
+        assert_eq!(with("XDG_CURRENT_DESKTOP", "river"), None);
     }
     #[test]
     fn privacy_is_applied_before_surrounding_text() {

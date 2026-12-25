@@ -70,6 +70,16 @@ pub unsafe fn run(home: &Path) {
             usize::from_str_radix(id.trim_start_matches("0x"), 16).ok()?,
         ))
     });
+    if env::var_os("NBOARD_TEST_SWAY_FIREFOX").is_some() {
+        let _im = Process(
+            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+                .env("WAYLAND_DISPLAY", &display)
+                .spawn()
+                .unwrap(),
+        );
+        firefox(home, window, &display);
+        return;
+    }
     if env::var_os("NBOARD_TEST_SWAY_BROWSER").is_some() {
         browser(home, window, &display, 3);
         return;
@@ -249,6 +259,91 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     println!(
         "PASS GTK 3 on {compositor} with bursts, click after emoji, password and focus changes"
     );
+}
+
+/// Firefox tells its text only when asked, and sometimes how it was before.
+/// The page takes up to 90 ms for a letter, like a slow computer, at last anything up
+/// to 160 ms.
+unsafe fn firefox(home: &Path, window: usize, display: &str) {
+    let page = home.join("sway.html");
+    let text = r#"<!doctype html><meta charset=utf-8>
+    <textarea id=f autofocus style="width:90%;height:80%"></textarea>
+    <script>
+    const f = document.getElementById('f'); let slow = 0, seed = 1;
+    const tell = () => document.title = `NB${slow}:${f.value}!`;
+    f.oninput = () => { const uneven = seed = seed * 5 % 163;
+        const t = performance.now() + (slow === 120 ? uneven : slow); while (performance.now() < t); tell(); };
+    f.onkeydown = e => {
+        if (e.key === 'Enter') { e.preventDefault(); f.value = ''; slow = (slow + 30) % 150; tell(); }
+    };
+    onload = () => { f.focus(); tell(); };
+    </script>"#;
+    fs::write(&page, text).unwrap();
+    let profile = home.join("sway-firefox");
+    fs::create_dir(&profile).unwrap();
+    let prefs = "user_pref(\"browser.aboutwelcome.enabled\", false);\n\
+                 user_pref(\"browser.preonboarding.enabled\", false);\n\
+                 user_pref(\"termsofuse.bypassNotification\", true);\n\
+                 user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
+                 user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n";
+    fs::write(profile.join("user.js"), prefs).unwrap();
+    let _browser = Process(
+        Command::new("firefox")
+            .args(["--no-remote", "--profile"])
+            .arg(profile)
+            .arg(page)
+            .env("WAYLAND_DISPLAY", display)
+            .env("MOZ_ENABLE_WAYLAND", "1")
+            .env("GDK_BACKEND", "wayland")
+            .env("GTK_IM_MODULE", "wayland")
+            .env_remove("DISPLAY")
+            .spawn()
+            .unwrap(),
+    );
+    let socket = fs::read_dir(home.join("run")).unwrap().flatten();
+    let socket = socket
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("sway-ipc"))
+        .unwrap();
+    let title = || {
+        let out = Command::new("swaymsg")
+            .args(["-r", "-t", "get_tree", "-s"])
+            .arg(&socket)
+            .output()
+            .unwrap();
+        let tree = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (_, rest) = tree.split_once("\"name\": \"NB")?;
+        Some(rest.split_once('!')?.0.to_owned())
+    };
+    wait_for("Firefox", || title().filter(|t| t == "0:"));
+    let d = XOpenDisplay(ptr::null());
+    XSetInputFocus(d, window, 2, 0);
+    XSync(d, 0);
+    thread::sleep(Duration::from_millis(1500));
+    let mut failures = Vec::new();
+    let want = "xin chào việt nam, được rồi. tiếng ";
+    for delay in [120, 60, 25] {
+        for slow in [0, 30, 60, 90, 120] {
+            for c in "xin chaof vieetj nam, dduowcj roofi. tieengs ".chars() {
+                key(d, c as usize, false);
+                thread::sleep(Duration::from_millis(delay));
+            }
+            let end = Instant::now() + Duration::from_secs(15);
+            let want = format!("{slow}:{want}");
+            while title().as_ref() != Some(&want) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let got = title().unwrap_or_default();
+            if got != want {
+                failures.push(format!("{delay} ms/key, {got:?}"));
+            }
+            key(d, 0xff0d, false);
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+    XCloseDisplay(d);
+    assert!(failures.is_empty(), "Firefox:\n{}", failures.join("\n"));
+    println!("PASS Firefox on Sway, quick and slow");
 }
 
 /// Stops the compositor again and again.

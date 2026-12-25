@@ -29,14 +29,16 @@ impl Patience {
             self.deviation = (self.deviation * 2.0).min(10_000.0);
         }
     }
+    /// What even slow answers take, if that is known.
+    pub fn usual(&self) -> Option<Duration> {
+        let ms = (self.average + 4.0 * self.deviation).clamp(0.0, 60_000.0);
+        self.known.then(|| Duration::from_secs_f32(ms / 1000.0))
+    }
     /// The time after which an answer is late, never outside the limits.
     /// Without any experience that is the upper one.
     pub fn limit(&self, least: Duration, most: Duration) -> Duration {
-        if !self.known {
-            return most;
-        }
-        let ms = (self.average + 4.0 * self.deviation).clamp(0.0, 60_000.0);
-        Duration::from_secs_f32(ms / 1000.0).clamp(least, most.max(least))
+        self.usual()
+            .map_or(most, |usual| usual.clamp(least, most.max(least)))
     }
 }
 
