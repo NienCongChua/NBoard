@@ -1,0 +1,75 @@
+# A tag such as v0.3.0 makes a draft release with packages for x86-64 and
+# ARM64, glibc and musl. Nothing is public before the draft is published.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+    # Only builds the packages, to see that they can be built.
+    branches: ["**"]
+    paths: [".github/distro.sh", ".github/workflows/release.yml", "examples/package.rs"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    name: ${{ matrix.image }}${{ matrix.arm && ' (ARM64)' || '' }}
+    strategy:
+      matrix:
+        # Debian 12 keeps the packages usable from glibc 2.34 on.
+        image: ["debian:12", "alpine:latest"]
+        arm: [false, true]
+    runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir out
+          docker run --rm --init -v "$PWD:/src:ro" -v "$PWD/out:/out" \
+              "${{ matrix.image }}" sh /src/.github/distro.sh package /out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.arm }}-${{ strategy.job-index }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+  cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          targets="x86_64-unknown-linux-musl i686-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf"
+          rustup toolchain install stable --profile minimal --no-self-update
+          # shellcheck disable=SC2086
+          rustup target add $targets
+          mkdir out
+          for target in $targets; do
+              export "CARGO_TARGET_$(echo "$target" | tr a-z- A-Z_)_LINKER=rust-lld"
+              cargo build --offline --locked --release --bin nboard --target "$target"
+              cargo run --offline --locked --example package -- --cli "$target"
+          done
+          mv dist/*.tar.gz out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli
+          path: out/*.tar.gz
+          if-no-files-found: error
+  draft:
+    needs: [package, cli]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          # The version in the names must be the tag.
+          ls "nboard-${TAG#v}-x86_64-linux-gnu.tar.gz"
+          sha256sum nboard-*.tar.gz >SHA256SUMS
+          gh release create "$TAG" --draft --title "NBoard ${TAG#v}" --notes "" nboard-*.tar.gz SHA256SUMS

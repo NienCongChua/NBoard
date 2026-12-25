@@ -51,7 +51,7 @@ wget -qO- https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh 
 <summary><b>English summary</b></summary>
 <br>
 
-NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust with no third-party crates. It commits text directly into the field as you type, and it can re-edit an existing word when the application reports the surrounding text. It supports GTK 2/3/4, Qt 5/6, Chromium and Electron, Firefox, VS Code, XIM applications such as Zed, GNOME Shell on Wayland, and the Wayland input method protocols of KWin, Sway and Weston. It serves GNOME directly and needs neither the IBus daemon nor Fcitx. Install it for the current user with the command above; it needs no root access and can be rolled back with `~/.local/bin/nboard rollback`.
+NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust with no third-party crates. It commits text directly into the field as you type, and it can re-edit an existing word when the application reports the surrounding text. It supports GTK 2/3/4, Qt 5/6, Chromium and Electron, Firefox, VS Code, XIM applications such as Zed, GNOME Shell on Wayland, and the Wayland input method protocols of KWin, Sway, Hyprland, niri, labwc, river, COSMIC and Weston. Flatpak applications work through the IBus portal. It serves GNOME directly and needs neither the IBus daemon nor Fcitx. Install it for the current user with the command above; it needs no root access and can be rolled back with `~/.local/bin/nboard rollback`.
 
 </details>
 
@@ -67,7 +67,9 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Chuyển mã TCVN3 (.VnTime), VNI Windows và Unicode.
 - Hủy dấu bằng cách gõ lặp phím, sửa lỗi bấm nhầm phím cạnh nhau sau Backspace.
 - Hỗ trợ GTK, Qt, Chromium, Electron, Firefox, VS Code, terminal VTE, LibreOffice, WebKitGTK và ứng dụng X11 dùng XIM.
-- Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway và Weston, không cần daemon của IBus hay Fcitx.
+- Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river, COSMIC và Weston, không cần daemon của IBus hay Fcitx.
+- Gõ được trong ứng dụng Flatpak mà không cần `flatpak override`.
+- Khi một ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard tự chuyển ô đó sang kiểu gạch chân từ đang gõ thay vì tiếp tục ghi thừa chữ.
 - Bật tiếng Việt muộn vẫn kịp: gõ `tieengs`, bấm Ctrl+Space, chữ vừa gõ thành “tiếng”.
 - Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
 - `nboard doctor` chỉ ra vì sao một máy chưa gõ được.
@@ -82,7 +84,7 @@ Cách nhanh nhất là [lệnh cài một dòng](#cài-đặt-nhanh) ở trên. 
 
 ### Từ gói phát hành
 
-Trang [Releases](https://github.com/NienCongChua/NBoard/releases/latest) có gói đồ họa `x86_64-linux-gnu` cho máy x86-64 có glibc 2.34 trở lên, như Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và các bản mới hơn. Gói có đuôi `-cli` chỉ chứa chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, AArch64 và ARMv7. Với các máy khác, lệnh cài một dòng tự biên dịch từ mã nguồn khi đã có Rust.
+Trang [Releases](https://github.com/NienCongChua/NBoard/releases/latest) có gói đồ họa `linux-gnu` cho máy x86-64 và ARM64 có glibc 2.34 trở lên, như Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và các bản mới hơn. Gói có đuôi `-cli` chỉ chứa chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, AArch64 và ARMv7. Alpine dùng gói đồ họa `linux-musl`, có cho cả x86-64 và ARM64. Với các máy khác, lệnh cài một dòng tự biên dịch từ mã nguồn khi đã có Rust.
 
 1. Tải gói hợp với máy và tệp `SHA256SUMS`.
 2. Kiểm tra toàn vẹn bằng `sha256sum -c --ignore-missing SHA256SUMS`.
@@ -123,6 +125,9 @@ Lệnh tìm các môi trường desktop đang có và chỉ đổi cấu hình c
 | --- | --- | --- |
 | GNOME | Một dịch vụ người dùng của systemd ở `~/.config/systemd/user` | Ngay lập tức |
 | KDE Plasma (Wayland) | Mục `InputMethod` trong `~/.config/kwinrc`, có lưu lựa chọn cũ | Lần đăng nhập sau |
+| Sway, Hyprland, niri, labwc, river | Khối có đánh dấu trong tệp cấu hình đang có của từng chương trình | Ngay lập tức nếu đang ở trong phiên đó, hoặc lần đăng nhập sau |
+| COSMIC | Mục tự khởi động trong `~/.config/autostart` | Như trên |
+| Flatpak | Dịch vụ D-Bus `org.freedesktop.portal.IBus` của tài khoản này | Ngay lập tức |
 | Phiên X11 | Khối có đánh dấu trong `~/.xsessionrc` (Debian, Ubuntu, Mint), `~/.xinputrc` (Fedora) hoặc `~/.xprofile` | Lần đăng nhập sau |
 
 Tệp đăng nhập cũ được sao lưu vào `nboard-rust/login-backup`. Trong phiên X11 sau khi đăng nhập lại, ứng dụng GTK dùng mô-đun NBoard, ứng dụng Qt dùng `nboard-qt` và ứng dụng XIM dùng `nboard-xim`. Trong terminal mới, `echo $GTK_IM_MODULE` sẽ in `nboard`.
@@ -222,12 +227,13 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 | Nhóm ứng dụng | Cách NBoard nhận phím | Đã thử |
 | --- | --- | --- |
 | GTK 2, 3, 4 (xed, gedit, LibreOffice) | Mô-đun GTK của NBoard | xed, LibreOffice Writer và Calc 24.2 |
-| Chromium, Electron | Mô-đun GTK và giao diện trợ năng ATK | Chromium 152 |
-| Firefox, Thunderbird | Mô-đun GTK | Firefox 152 |
-| VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125.1 |
+| Chromium, Brave, Edge, Vivaldi, Electron | Mô-đun GTK và giao diện trợ năng ATK | Chromium 152 đến 159 |
+| Firefox, Thunderbird | Mô-đun GTK | Firefox 152 đến 162 |
+| VS Code | Mô-đun GTK và ATK, sau `make vscode` | VS Code 1.125 đến 1.151 |
 | Terminal VTE (GNOME Terminal, xfce4-terminal) | Mô-đun GTK | xfce4-terminal |
 | WebKitGTK 6 | Mô-đun GTK 4 | WebKitGTK 6 |
 | Qt 5, Qt 6 | `nboard-qt`, máy chủ giao thức IBus riêng | Qt 5.15, Qt 6.12 |
+| Flatpak (GTK 3, GTK 4, Qt 6) | Cổng IBus qua `nboard-qt --portal` | GNOME Text Editor, Mousepad, KWrite |
 | Zed, terminal X11, Emacs, Java, Wine | XIM qua `nboard-xim` | Zed 1.18.1, xed qua XIM |
 
 Các phép thử trên dùng X11, gõ ở nhiều tốc độ từ 0 đến 120 ms mỗi phím, có lượt chạy khi CPU bận và khi ứng dụng bị đóng băng ngẫu nhiên giữa lúc gõ. Bấm vào từng mục dưới đây để xem ghi chú riêng.
@@ -301,6 +307,8 @@ Writer có bộ đệm phím riêng khi phím đến dồn dập, nên NBoard gh
 
 Zed, Alacritty, WezTerm, kitty, xterm, Emacs, ứng dụng Java và Wine nhận chữ qua XIM khi không dùng mô-đun GTK hoặc Qt. Đã thử Zed 1.18.1 và xed qua XIM. Các ứng dụng còn lại dùng cùng giao thức nhưng chưa được thử riêng.
 
+XIM cần locale UTF-8. Khi `LANG` trống hoặc là `C`, Xlib bỏ mọi chữ có dấu. Trên Fedora và openSUSE, ứng dụng GTK 3 mở bằng `nboard xim` cần thêm gói `gtk3-immodule-xim`.
+
 XIM không cho biết chữ quanh con trỏ. Trong các ứng dụng này, trừ Zed như dưới đây, bấm chuột vào giữa một từ rồi gõ phím dấu sẽ ghi phím đó nguyên dạng. Với ứng dụng GTK 3 mở bằng `nboard xim`, một mô-đun đi kèm cung cấp từ ngay trước con trỏ nên vẫn sửa được từ đó. XIM cũng không báo ô mật khẩu, nên tránh gõ dữ liệu nhạy cảm qua XIM.
 
 </details>
@@ -331,19 +339,17 @@ NBoard chỉ biết phần chữ đã gõ qua nó trong terminal. Bộ gõ khôn
 <summary><b>Flatpak</b></summary>
 
 
-Ứng dụng Flatpak chạy trong sandbox và không thấy mô-đun GTK của NBoard, nên giữ nguyên phím Telex. Ứng dụng GTK 3 trong Flatpak gõ được qua XIM của NBoard sau lệnh sau. Lệnh chỉ áp dụng cho ứng dụng Flatpak của tài khoản hiện tại.
+Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
 
-~~~sh
-flatpak override --user --env=GTK_IM_MODULE=xim
-~~~
+Đã thử gõ trong Flatpak thật trên X11 với GNOME Text Editor (GTK 4), Mousepad (GTK 3) và KWrite (Qt 6). Khi một bộ gõ khác đang giữ cổng này, NBoard nhường cho tới lần đăng nhập sau. GTK 3 không báo vùng chọn qua cổng này, nên khi gõ đè lên chữ đang chọn, phím dấu có thể sửa nhầm từ đó.
 
-Gỡ bằng `flatpak override --user --unset-env=GTK_IM_MODULE`. Ứng dụng Qt và GTK 4 trong Flatpak chưa được hỗ trợ.
+Nếu trước đây đã đặt `flatpak override --user --env=GTK_IM_MODULE=xim`, gỡ bằng `flatpak override --user --unset-env=GTK_IM_MODULE`.
 
 </details>
 
 ## Wayland
 
-GNOME và KDE Plasma được `nboard default` cấu hình sẵn. Các mục sau nói rõ cách hoạt động và cách làm trên các trình quản lý cửa sổ khác.
+GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river và COSMIC được `nboard default` cấu hình sẵn. Weston cần thêm bằng tay. Các mục sau nói rõ cách hoạt động.
 
 <details>
 <summary><b>KDE Plasma</b></summary>
@@ -374,14 +380,27 @@ NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. 
 </details>
 
 <details>
-<summary><b>Sway</b></summary>
+<summary><b>Sway, Hyprland, niri, labwc, river và COSMIC</b></summary>
 
 
-Chế độ này cần giao thức `zwp_input_method_manager_v2`. Thêm dòng sau vào `~/.config/sway/config` rồi đăng nhập lại. Các trình quản lý cửa sổ khác có cùng giao thức cũng chạy lệnh này lúc khởi động.
+`nboard default` thêm một khối có đánh dấu để các chương trình này tự chạy `nboard-wayland`, và `nboard rollback` gỡ đúng khối đó. Phần còn lại của tệp giữ nguyên.
+
+| Chương trình | Tệp được thêm |
+| --- | --- |
+| Sway | `~/.config/sway/config` |
+| Hyprland | `~/.config/hypr/hyprland.lua`, hoặc `hyprland.conf` |
+| niri | `~/.config/niri/config.kdl` |
+| labwc 0.7.2 trở lên | `~/.config/labwc/autostart` |
+| river | `~/.config/river/init` |
+| COSMIC | `~/.config/autostart` |
+
+Hyprland, niri và river chỉ được cấu hình khi tài khoản đã có tệp của chúng. Nếu tệp là liên kết tượng trưng, như khi quản lý dotfile bằng kho riêng, hoặc đường dẫn có dấu cách, NBoard không sửa mà in ra dòng cần thêm. Với trình quản lý cửa sổ khác có giao thức `zwp_input_method_manager_v2`, cho nó chạy lệnh sau lúc khởi động:
 
 ~~~
-exec ~/.local/share/nboard-rust/nboard-wayland
+~/.local/share/nboard-rust/nboard-wayland
 ~~~
+
+Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ hai tự dừng, và cần tắt Fcitx hoặc IBus nếu chúng khởi động trước.
 
 Ứng dụng GTK dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
 
@@ -403,14 +422,16 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 ## Giới hạn đã biết
 
 - Từ tiếng Anh trùng với cách gõ tiếng Việt vẫn có thể bị đoán sai trong câu trộn hai thứ tiếng, ví dụ `file nayf too large` cho “file này tô large”.
-- Chưa có: danh sách gợi ý từ, kiểm tra chính tả bằng từ điển tiếng Việt, bản Windows và gói đồ họa dựng sẵn cho ARM.
+- Chưa có: danh sách gợi ý từ, kiểm tra chính tả bằng từ điển tiếng Việt, bản Windows và gói đồ họa dựng sẵn cho ARM 32-bit và i686.
 - Đoán dấu khi gõ không dấu còn là thử nghiệm và tắt sẵn. Nên xem lại chữ sau khi dùng.
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
-- Gói dựng sẵn hiện có cho x86-64 với glibc 2.34 trở lên. Kiến trúc khác, musl và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
-- Ứng dụng Flatpak cần cấu hình riêng như trên. Chưa thử Snap.
+- Gói đồ họa dựng sẵn có cho x86-64 và ARM64, với glibc 2.34 trở lên hoặc musl. ARMv7, i686 và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
+- Chưa thử Snap.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
-- Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin và Sway được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập. Lõi và dòng lệnh được thử trong Docker với Alpine 3.21, Debian 12 và Debian 13. Các bản trước đã được thử trên ARM qua QEMU. Chưa thử trên máy ARM hoặc i686 thật.
+- Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin, Sway, labwc, river, niri và cosmic-comp được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập.
+- Biên dịch, cài đặt và gõ trong GTK 3 được thử trong Docker với Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine 3.25. Trên Alpine chưa thử Chromium, vì gói của Alpine không khởi động được trong container.
+- Hyprland mới được kiểm tra tới bước cấu hình hợp lệ, vì nó cần GPU để chạy. Phiên COSMIC đầy đủ và máy ARM hoặc i686 thật chưa được thử.
 
 ## Phát triển
 
@@ -420,11 +441,12 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 | --- | --- |
 | `src/` | Lõi gõ (`telex.rs`, `lib.rs`), nhận diện tiếng Anh (`english.rs`), thiết lập, bảng mã, cửa sổ cài đặt, trình cài và dòng lệnh |
 | `gtk/` | Mô-đun GTK, gồm đường ATK cho Chromium và nhánh riêng cho WebKitGTK |
-| `qt/` | `nboard-qt`, máy chủ giao thức IBus cho Qt |
+| `qt/` | `nboard-qt`, máy chủ giao thức IBus cho Qt, GNOME Shell và Flatpak |
 | `xim/` | `nboard-xim`, máy chủ XIM |
-| `wayland/` | `nboard-wayland` cho KWin, Sway và Weston |
+| `wayland/` | `nboard-wayland` cho KWin, Weston và các trình quản lý cửa sổ như Sway |
 | `tests/` | Kiểm thử lõi và kiểm thử giao diện trên màn hình ảo |
 | `examples/` | Công cụ đóng gói (`package.rs`), đo tốc độ (`bench.rs`) và lọc danh sách từ tiếng Anh (`lexicon.rs`) |
+| `.github/` | Kiểm thử trên các bản phân phối (`distro.sh`) và workflow phát hành |
 | `scripts/` | `vscode.py` cho `make vscode` |
 
 ### Biên dịch và kiểm thử
@@ -443,7 +465,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | --- | --- |
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
-| `make browser-startup` | Chromium lúc vừa khởi động |
+| `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |
 | `make typing-test` | Trang tự xóa ô sau dấu cách, từ 0 đến 120 ms mỗi phím |
 | `make browser-suggest` | Chromium: ô `contenteditable` và ô tìm kiếm có gợi ý |
@@ -453,14 +475,28 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make webkit` | WebKitGTK 6 trên GTK 4 |
 | `make code-test` | VS Code với hồ sơ tạm |
 | `make code-suggest` | VS Code khi danh sách gợi ý từ đang mở |
-| `make wayland`, `make kwin`, `make sway` | Phiên Wayland lồng trong X11 |
+| `make wayland`, `make kwin`, `make sway`, `make gnome` | Phiên Wayland lồng trong X11 |
+| `make compositors` | `nboard default` và `rollback` trong Sway, labwc, river và niri, bỏ qua chương trình chưa cài |
+| `make portal` | GTK 3 qua cổng IBus như trong Flatpak, và qua dịch vụ dành cho Qt |
+| `make latency` | Thời gian từ lúc bấm phím tới lúc chữ hiện trong ô (p50, p95, p99) và số lần chữ sai |
 | `make dictionary` | Đối chiếu danh sách từ tiếng Anh cục bộ |
+
+Đặt `NBOARD_TEST_COMPOSITOR=labwc` (hoặc `river`, `niri`, `cosmic-comp`) để `make sway` dùng chương trình đó, và `NBOARD_TEST_BROWSER=brave` để `make browser` dùng trình duyệt khác. Lệnh sau dựng và thử NBoard trong một bản phân phối khác, giống như CI:
+
+~~~sh
+docker run --rm --init --shm-size=1g --security-opt seccomp=unconfined \
+    -v "$PWD:/src:ro" fedora:latest sh /src/.github/distro.sh
+~~~
 
 Đặt `NBOARD_TEST_TYPING_WORKERS=4` và chạy dưới `taskset -c 0,1` để thử khi CPU bận.
 
 <details>
 <summary><b>Dựng gói phát hành</b></summary>
 
+
+Đẩy một thẻ như `v0.3.0` lên GitHub để `.github/workflows/release.yml` dựng gói cho x86-64 và ARM64, cả glibc và musl, cùng các gói `-cli` và `SHA256SUMS`. Workflow tạo bản phát hành **nháp**, chỉ công khai sau khi được bấm xuất bản. Thẻ phải trùng số phiên bản trong `Cargo.toml`. Workflow dừng nếu gói cần glibc mới hơn 2.34.
+
+Để dựng một gói ngay trên máy, chạy `make all` rồi `cargo run --offline --locked --example package -- --native`.
 
 Công cụ `examples/package.rs` kiểm tra kiến trúc ELF, bộ nạp và thư viện C của các bản dựng, rồi đóng gói nhị phân, gói mã nguồn và `SHA256SUMS`. Công cụ cần đủ bản dựng GNU và musl cho bốn kiến trúc, với sysroot glibc cũ và thư viện Alpine. Gói x86-64 của bản 0.2.25 được liên kết với thư viện C của Debian 12 để chỉ yêu cầu glibc 2.34, và được kiểm tra bằng `objdump -T`.
 

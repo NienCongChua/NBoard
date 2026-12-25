@@ -579,6 +579,7 @@ impl Field {
     }
 }
 
+use nboard::patience::Rhythm;
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -749,6 +750,19 @@ impl EditorSelection {
 // or the hard limit. After Enter the previous message can
 // still be visible, so give the first pair of keys more time to arrive.
 const INTER_KEY: Duration = Duration::from_millis(18);
+thread_local! {
+    static RHYTHM: Cell<Rhythm> = Cell::default();
+}
+/// A key that is text was pressed.
+pub(super) fn beat() {
+    RHYTHM.with(|r| {
+        let mut rhythm = r.get();
+        rhythm.key(Instant::now());
+        r.set(rhythm);
+    });
+}
+/// The same for somebody whose keys never came that close together lately.
+const CALM_INTER_KEY: Duration = Duration::from_millis(3);
 const REBASE_INTER_KEY: Duration = Duration::from_millis(40);
 const BATCH_LIMIT: Duration = Duration::from_millis(140);
 const AFTER_ENTER_INTER_KEY: Duration = Duration::from_millis(72);
@@ -1359,6 +1373,8 @@ impl Pending {
             // For a replacement, leave time for the focus/reset events
             // from a page that moved focus while the selection was active.
             (REBASE_INTER_KEY, BATCH_LIMIT)
+        } else if RHYTHM.with(Cell::get).is_calm() && !code_profile() {
+            (CALM_INTER_KEY, BATCH_LIMIT)
         } else {
             (INTER_KEY, BATCH_LIMIT)
         }

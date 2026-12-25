@@ -6,6 +6,10 @@ mod chromium;
 mod code;
 #[path = "gui/firefox.rs"]
 mod firefox;
+#[path = "gui/gnome.rs"]
+mod gnome;
+#[path = "gui/latency.rs"]
+mod latency;
 #[path = "gui/office.rs"]
 mod office;
 #[path = "gui/sway.rs"]
@@ -148,6 +152,13 @@ unsafe fn test_field() {
             );
         }
     };
+    if latency::wanted() {
+        let place = format!("GTK 3 X11 {}", env::var("GTK_IM_MODULE").unwrap());
+        latency::entry(d, entry, &place);
+        gtk_widget_destroy(win);
+        XCloseDisplay(d);
+        return;
+    }
     if env::var_os("NBOARD_TEST_SETTINGS").is_some() {
         settings(d, entry, set, check);
         gtk_widget_destroy(win);
@@ -231,9 +242,14 @@ unsafe fn test_field() {
     set("🙂 mua dầu ăn");
     gtk_editable_set_position(entry, 9);
     check("d", "🙂 mua đầu ăn");
-    gtk_editable_select_region(entry, 6, 9);
-    check("s", "🙂 mua s ăn");
-    gtk_editable_select_region(entry, 0, -1);
+    // GTK 3 tells IBus about the caret, not about a selection.
+    if env::var("GTK_IM_MODULE").unwrap() != "ibus" {
+        gtk_editable_select_region(entry, 6, 9);
+        check("s", "🙂 mua s ăn");
+        gtk_editable_select_region(entry, 0, -1);
+    } else {
+        chromium::key(d, 'a' as usize, true);
+    }
     check(
         "masssachusetts, cofffee, asssistant.",
         "massachusetts, coffee, assistant.",
@@ -429,7 +445,9 @@ fn main() {
     if env::args().nth(1).as_deref() == Some("--wayland") {
         let home = PathBuf::from(env::var_os("HOME").unwrap());
         unsafe {
-            if env::var_os("NBOARD_TEST_KWIN").is_some() {
+            if env::var_os("NBOARD_TEST_GNOME").is_some() {
+                gnome::run(&home);
+            } else if env::var_os("NBOARD_TEST_KWIN").is_some() {
                 wayland::kwin(&home);
             } else if env::var_os("NBOARD_TEST_SWAY").is_some() {
                 sway::run(&home);
@@ -442,7 +460,11 @@ fn main() {
     if env::args().nth(1).as_deref() == Some("--chromium") {
         let home = PathBuf::from(env::var_os("HOME").unwrap());
         unsafe {
-            chromium::run(&home);
+            if latency::wanted() {
+                latency::chromium(&home);
+            } else {
+                chromium::run(&home);
+            }
         }
         return;
     }
@@ -451,11 +473,14 @@ fn main() {
         assert!(home.join("private-test").is_file());
         assert!(matches!(
             env::var("GTK_IM_MODULE").unwrap().as_str(),
-            "nboard" | "xim"
+            "nboard" | "xim" | "ibus"
         ));
         assert!(env::var_os("XAUTHORITY").is_some());
         unsafe {
             test_field();
+            if !latency::wanted() && env::var("GTK_IM_MODULE").unwrap() == "nboard" {
+                sway::stubborn(0, "GTK 3 on X11");
+            }
         }
         return;
     }
@@ -503,9 +528,15 @@ fn main() {
         .unwrap()
         .success());
     let cli = |cmd: &str| assert!(spawn(bin.as_os_str()).arg(cmd).status().unwrap().success());
-    if env::var_os("NBOARD_TEST_WAYLAND").is_some() || env::var_os("NBOARD_TEST_SWAY").is_some() {
+    let compositors = [
+        "NBOARD_TEST_WAYLAND",
+        "NBOARD_TEST_SWAY",
+        "NBOARD_TEST_GNOME",
+    ];
+    if compositors.iter().any(|v| env::var_os(v).is_some()) {
         assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "dbus-run-session", "--", "timeout", "90"])
+            .args(["-a", "-s", "-screen 0 1280x1024x24"])
+            .args(["dbus-run-session", "--", "timeout", "120"])
             .arg(env::current_exe().unwrap())
             .arg("--wayland")
             .status()
@@ -514,6 +545,55 @@ fn main() {
         cli("uninstall");
         assert!(!home.join("data/nboard-rust/nboard-wayland").exists());
         assert!(!home.join("data/applications/nboard-kwin.desktop").exists());
+        return;
+    }
+    if latency::wanted() && env::var_os("NBOARD_TEST_CHROMIUM").is_none() {
+        for mode in ["run", "xim"] {
+            assert!(spawn("xvfb-run".as_ref())
+                .args(["-a", "dbus-run-session", "--", "timeout", "120"])
+                .arg(&bin)
+                .arg(mode)
+                .arg(env::current_exe().unwrap())
+                .arg("--child")
+                .status()
+                .unwrap()
+                .success());
+        }
+        cli("uninstall");
+        return;
+    }
+    if env::var_os("NBOARD_TEST_PORTAL").is_some() {
+        // As a program in a sandbox: it only sees the session bus, which
+        // has to start NBoard.
+        cli("default");
+        let service = home.join("data/dbus-1/services/org.freedesktop.portal.IBus.service");
+        assert!(service.is_file());
+        assert!(spawn("xvfb-run".as_ref())
+            .args(["-a", "dbus-run-session", "--", "timeout", "60"])
+            .arg(env::current_exe().unwrap())
+            .arg("--child")
+            .env("GTK_IM_MODULE", "ibus")
+            .env("IBUS_USE_PORTAL", "1")
+            .status()
+            .unwrap()
+            .success());
+        println!("PASS GTK 3 through the IBus portal");
+        // GTK takes its IBus module where the one it was told to use is
+        // missing, and then finds the service meant for Qt.
+        assert!(spawn("xvfb-run".as_ref())
+            .args(["-a", "dbus-run-session", "--", "timeout", "60"])
+            .arg(&bin)
+            .arg("qt")
+            .arg(env::current_exe().unwrap())
+            .arg("--child")
+            .env("GTK_IM_MODULE", "ibus")
+            .status()
+            .unwrap()
+            .success());
+        println!("PASS GTK 3 through the service for Qt");
+        cli("uninstall");
+        assert!(!service.exists());
+        assert!(!home.join("config/autostart/nboard-portal.desktop").exists());
         return;
     }
     let app = [

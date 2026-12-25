@@ -3,8 +3,12 @@
 //! seat's virtual keyboard, never to another display or through uinput.
 use super::*;
 use crate::browser::{Browser, Reply};
+use nboard::compose::{Composer, Step};
+use nboard::patience::Patience;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -106,6 +110,8 @@ struct Field {
     /// Until when text waits after a key like Left. Firefox reports the new
     /// place some time before it deletes there.
     moved: Option<Instant>,
+    /// A key like Left went out and nothing was reported since.
+    stale: bool,
     disabled: bool,
     serial: u32,
     waiting: Option<Instant>,
@@ -121,6 +127,11 @@ struct Field {
     /// This application reports its text only when asked. Chromium does so
     /// after some starts.
     prompted: bool,
+    /// When the last key went out, and how soon such keys are reported.
+    typed: Option<Instant>,
+    patience: Patience,
+    /// It was asked once whether it reports its text at all.
+    probed: bool,
     /// It confirmed the last keys, so silence means that it is busy.
     steady: bool,
     /// The text between the deletion and the insertion of an edit. Firefox
@@ -134,6 +145,12 @@ struct Field {
     aside: Aside,
     /// Convert what was typed while off from memory at this time.
     blind: Option<Instant>,
+    /// The text as it is if the application inserts and does not delete.
+    ignored: Option<(String, u32, u32)>,
+    /// How many edits in a row were never confirmed, and how the words are
+    /// written after too many of them: as preedit text.
+    strikes: u8,
+    composer: Option<Composer>,
     /// Konsole handles text before the keys that came first. So all letters
     /// and Backspace go there as text.
     direct: bool,
@@ -150,6 +167,12 @@ impl Field {
             s.replace_range(start..at as usize, "");
             (at == anchor).then_some((s, start as u32, start as u32))
         });
+        self.ignored = self.seen.clone().and_then(|(mut s, at, anchor)| {
+            s.get(..at as usize)?;
+            s.insert_str(at as usize, text);
+            let end = at + text.len() as u32;
+            (at == anchor).then_some((s, end, end))
+        });
         let left = self
             .seen
             .as_ref()
@@ -159,6 +182,29 @@ impl Field {
         self.asked = 0;
         self.ask = Some(Instant::now() + Duration::from_millis(12));
         self.waiting = Some(Instant::now() + Duration::from_millis(300));
+    }
+    /// No report confirmed the last key in time.
+    fn missed(&mut self) {
+        if self.length != usize::MAX {
+            let ignored = self.ignored.is_some() && self.seen == self.ignored;
+            self.strikes = if ignored { STRIKES } else { self.strikes + 1 };
+        }
+        self.editor.reset();
+        self.steady = false;
+    }
+    /// Edits go wrong here. Compose from the next word on.
+    fn downgrade(&mut self, key: Key) {
+        let left = self.seen.as_ref();
+        let left = left.and_then(|(s, at, _)| s.get(..*at as usize));
+        let inside = left.map_or(true, |s| s.ends_with(char::is_alphanumeric));
+        if self.strikes >= STRIKES
+            && self.composer.is_none()
+            && self.surrounding
+            && !inside
+            && matches!(key, Key::Char(_))
+        {
+            self.composer = Some(Composer::default());
+        }
     }
     /// Applications count the bytes to delete in the text they reported.
     fn bytes(&self, action: &Action) -> usize {
@@ -205,6 +251,13 @@ impl Field {
             self.seen = None;
             self.pace = Pace::default();
             self.prompted = false;
+            self.typed = None;
+            self.patience = Patience::default();
+            self.probed = false;
+            self.ignored = None;
+            self.strikes = 0;
+            self.composer = None;
+            self.stale = false;
             self.steady = false;
             self.direct = false;
             self.repeat = None;
@@ -225,6 +278,7 @@ impl Field {
                 self.waiting = self.waiting.map(|t| t.min(soon));
             }
             self.seen.clone_from(&change.text);
+            self.stale = false;
         }
         if !listen || self.disabled {
             self.editor.reset();
@@ -260,10 +314,19 @@ impl Field {
                 }
                 return listen;
             }
-            if self.waiting.is_some() && self.asked == 0 && !self.refreshing {
-                self.prompted = false;
+            // An edit is reported by applications that say nothing about a
+            // key. Only a key tells whether this one has to be asked.
+            let plain_key = self.length == usize::MAX && !self.refreshing;
+            if let Some(typed) = self.typed.take().filter(|_| plain_key) {
+                self.prompted = self.asked > 0;
+                if !self.prompted {
+                    self.patience.answered(typed.elapsed());
+                }
             }
             self.steady |= self.waiting.is_some() && !self.refreshing;
+            if self.waiting.is_some() && self.length != usize::MAX {
+                self.strikes = 0;
+            }
             if self.asked > 0 {
                 // It does answer, even if it was too busy at first.
                 self.skip_refresh = false;
@@ -289,8 +352,13 @@ enum Event {
 }
 
 const TERMINAL: u32 = 13;
+/// So many edits in a row may stay unconfirmed.
+const STRIKES: u8 = 3;
 const HOLD: Duration = Duration::from_millis(600);
 const AGAIN: Duration = Duration::from_millis(40);
+/// When to ask for the text after a key, if another one waits for it.
+const ASK_LEAST: Duration = Duration::from_millis(3);
+const ASK_MOST: Duration = Duration::from_millis(25);
 
 /// Editable web pages use no-break spaces at the ends of the text.
 fn plain((text, cursor, anchor): (String, u32, u32)) -> (String, u32, u32) {
@@ -363,6 +431,8 @@ impl Pace {
 struct Flight {
     bytes: u32,
     text: CString,
+    /// The word being composed, once the field is written that way.
+    preedit: Option<CString>,
     before: Option<(String, u32, u32)>,
     /// Not sent before the application has handled earlier keys.
     held: bool,
@@ -466,10 +536,14 @@ impl Client {
         }
     }
     unsafe fn edit(&mut self, bytes: u32, text: CString) {
+        self.start(bytes, text, None);
+    }
+    unsafe fn start(&mut self, bytes: u32, text: CString, preedit: Option<CString>) {
         self.land();
         self.flight = Some(Flight {
             bytes,
             text,
+            preedit,
             before: self.field.seen.clone(),
             held: true,
             sync: null_mut(),
@@ -478,6 +552,13 @@ impl Client {
             key: None,
         });
         self.try_launch();
+    }
+    /// Show the word being composed, and write what is finished.
+    unsafe fn compose(&mut self, step: Step) {
+        let text = CString::new(step.commit).unwrap_or_default();
+        self.field.waiting = None;
+        self.field.ask = None;
+        self.start(0, text, CString::new(step.show).ok());
     }
     unsafe fn try_launch(&mut self) {
         if self.field.surrounding || self.field.pace.busy(Instant::now()).is_none() {
@@ -492,6 +573,10 @@ impl Client {
         }
         if !f.text.as_bytes().is_empty() {
             wl_proxy_marshal(self.method, 0, f.text.as_ptr());
+        }
+        if let Some(word) = &f.preedit {
+            let end = word.as_bytes().len() as i32;
+            wl_proxy_marshal(self.method, 1, word.as_ptr(), end, end);
         }
         wl_proxy_marshal(self.method, 3, self.field.serial);
         f.held = false;
@@ -771,8 +856,7 @@ impl Client {
                     self.field.skip_refresh = true;
                     self.field.refreshing = false;
                 } else if self.field.surrounding {
-                    self.field.editor.reset();
-                    self.field.steady = false;
+                    self.field.missed();
                 }
                 self.field.waiting = None;
             }
@@ -820,6 +904,16 @@ impl Client {
             if sym == 32 && flags == 4 {
                 self.field.disabled = !self.field.disabled;
                 self.eaten.insert(code);
+                if let Some(composer) = self.field.composer.as_mut().filter(|c| !c.idle()) {
+                    let step = Step {
+                        commit: composer.take(),
+                        show: String::new(),
+                        consumed: true,
+                    };
+                    self.field.editor.reset();
+                    self.compose(step);
+                    return;
+                }
                 let field = &mut self.field;
                 field.editor.reset();
                 field.blind = None;
@@ -852,6 +946,39 @@ impl Client {
                 let key = Key::from_sym(sym, flags);
                 if self.field.editor.vim_command(key) {
                     self.forward(time, code, down);
+                    return;
+                }
+                self.field.downgrade(key);
+                if let Some(composer) = &mut self.field.composer {
+                    let idle = composer.idle();
+                    let step = composer.key(key);
+                    if step.consumed {
+                        self.eaten.insert(code);
+                    } else if idle {
+                        self.forward(time, code, down);
+                        return;
+                    }
+                    let key = (!step.consumed).then_some((time, code));
+                    self.compose(step);
+                    if let Some(f) = &mut self.flight {
+                        f.key = key;
+                    }
+                    return;
+                }
+                // Chromium reports its text on some starts and keeps quiet on
+                // others until it is asked. Without a report every correction
+                // would take physical Backspaces, which are slow and flicker.
+                if !self.field.surrounding
+                    && !self.field.terminal
+                    && !self.field.direct
+                    && self.browser.is_none()
+                    && matches!(key, Key::Char(_))
+                    && !std::mem::replace(&mut self.field.probed, true)
+                {
+                    self.queue.push_front(Event::Key(time, code, down));
+                    self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
+                    wl_proxy_marshal(self.method, 0, name!(""));
+                    wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
                 }
                 let initial_delete = key == Key::Backspace && self.field.last_key.is_none();
@@ -888,7 +1015,7 @@ impl Client {
                         return;
                     }
                 }
-                if paused
+                if (paused || self.field.stale)
                     && self.field.surrounding
                     && !self.field.selecting
                     && !self.field.skip_refresh
@@ -912,8 +1039,9 @@ impl Client {
                     self.field.editor.press(Key::Select);
                 }
                 self.field.selecting = key == Key::Select;
-                self.field.moved = (!matches!(key, Key::Char(_) | Key::Backspace))
-                    .then(|| Instant::now() + Duration::from_millis(50));
+                let moves = !matches!(key, Key::Char(_) | Key::Backspace);
+                self.field.stale |= moves;
+                self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
                 let left = self.field.editor.left();
                 let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
@@ -946,7 +1074,13 @@ impl Client {
                     let slow = self.field.steady && self.field.prompted;
                     let ms = if slow { 600 } else { 100 };
                     self.field.waiting = Some(now + Duration::from_millis(ms));
-                    self.field.ask = self.field.prompted.then(|| now + Duration::from_millis(3));
+                    self.field.typed = Some(now);
+                    let ask = if self.field.prompted {
+                        ASK_LEAST
+                    } else {
+                        self.field.patience.limit(ASK_LEAST * 2, ASK_MOST)
+                    };
+                    self.field.ask = Some(now + ask);
                     if action.bytes != 0 {
                         self.field.expect(action.count, action.bytes, &action.text);
                     }
@@ -1132,7 +1266,31 @@ unsafe extern "C" fn keyboard(
     0
 }
 
+/// Held as long as this process serves the display. niri takes the keyboard
+/// from the first input method when a second one, which it refused, leaves.
+fn sole(runtime: &str, display: &str) -> io::Result<UnixListener> {
+    let name = format!("nboard-wayland {runtime} {display}");
+    let address = SocketAddr::from_abstract_name(name)?;
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        match UnixListener::bind_addr(&address) {
+            // The one before may still be on its way out.
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                return Err(io::Error::other(
+                    "Wayland input method unavailable: NBoard serves this display already",
+                ));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> io::Result<()> {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    let _sole = sole(&var("XDG_RUNTIME_DIR"), &var("WAYLAND_DISPLAY"))?;
     let mut client = Client::new();
     client.display = display;
     // Keep the allocation stable and do not hold Rust references into
@@ -1235,6 +1393,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn one_display_is_served_once() {
+        let runtime = format!("/test/{}", std::process::id());
+        let first = sole(&runtime, "wayland-1").unwrap();
+        let second = sole(&runtime, "wayland-1").unwrap_err();
+        assert!(second.to_string().contains("unavailable"));
+        assert!(sole(&runtime, "wayland-2").is_ok());
+        drop(first);
+        assert!(sole(&runtime, "wayland-1").is_ok());
+    }
     #[test]
     fn privacy_is_applied_before_surrounding_text() {
         let mut field = Field {

@@ -101,6 +101,22 @@ impl Editor {
                 }
             })
     }
+    /// The report shows the text as it will be, but it already was the same a
+    /// few keys ago: after a letter, Space and Backspace. Only the later one
+    /// of the two says that all keys arrived.
+    #[allow(dead_code)]
+    pub fn early(&mut self, text: &str, cursor: u32) -> bool {
+        let tail = suffix(text.get(..cursor as usize).unwrap_or_default());
+        let Some(first) = self.expected.iter().position(|v| v == tail) else {
+            return false;
+        };
+        let early = self.expected.back().is_some_and(|v| v == tail)
+            && self.expected.iter().skip(first).any(|v| v != tail);
+        if early {
+            self.expected.drain(..=first);
+        }
+        early
+    }
     /// The text known before the caret.
     #[allow(dead_code)]
     pub fn left(&self) -> &str {
@@ -294,6 +310,24 @@ mod tests {
         editor.sync("công ty\u{a0}", 10, 10);
         let undo = editor.press(Key::Backspace);
         assert_eq!((undo.bytes, undo.text.as_str()), (9, "oongty"));
+    }
+
+    #[test]
+    fn the_same_text_from_before_is_not_a_confirmation() {
+        let mut editor = Editor::default();
+        editor.sync("thuo", 4, 4);
+        for key in [Key::Char('w'), Key::Char(' '), Key::Backspace] {
+            editor.press(key);
+        }
+        assert!(editor.confirmed("thuơ", 5, 5));
+        assert!(editor.early("thuơ", 5));
+        assert!(!editor.early("thuơ ", 6));
+        assert!(!editor.early("thuơ", 5));
+        // A letter that is only reported twice is no reason to wait.
+        let mut editor = Editor::default();
+        editor.sync("th", 2, 2);
+        editor.press(Key::Char('u'));
+        assert!(!editor.early("thu", 3));
     }
 
     #[test]

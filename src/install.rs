@@ -1,4 +1,5 @@
 //! Per-user deployment. Only the explicit default command opts into X11 login.
+mod compositors;
 mod desktop;
 pub mod doctor;
 mod elf;

@@ -146,7 +146,21 @@ pub(super) unsafe fn kwin(home: &Path) {
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
     sway::gtk_test(window, "KWin");
+    sway::stubborn(window, "KWin");
     assert!(kwin.0.try_wait().unwrap().is_none());
+}
+
+fn compositor() -> &'static str {
+    let set = |name| env::var_os(name).is_some();
+    if set("NBOARD_TEST_GNOME") {
+        "GNOME"
+    } else if set("NBOARD_TEST_KWIN") {
+        "KWin"
+    } else if set("NBOARD_TEST_SWAY") {
+        "Sway"
+    } else {
+        "Weston"
+    }
 }
 
 pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version: usize) {
@@ -164,6 +178,12 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     } else {
         ""
     };
+    let extra = if latency::wanted() { "" } else { extra };
+    let measure = if latency::wanted() {
+        latency::SCRIPT
+    } else {
+        ""
+    };
     let url = format!(
         concat!(
             "data:text/html;charset=utf-8,",
@@ -175,9 +195,10 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             "f.addEventListener('input',()=>{{if(f.value==='xin da')setTimeout(()=>{{",
             "f.blur();setTimeout(()=>{{f.focus();console.log(tag+'refocused]')}},1)}},2)}});",
             "if(window.g)g.oninput=()=>console.log(tag+g.value+']');",
-            "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>"
+            "if(window.g)document.onmousemove=e=>console.log('NB-'+'OFF['+(235-e.clientY)+']');",
+            "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>{}"
         ),
-        extra
+        extra, measure
     );
     let mut launch = if paired {
         let mut cmd = Command::new(home.join("data/nboard-rust/nboard-wayland"));
@@ -258,6 +279,11 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         })
         .unwrap_or(500);
     sleep(startup_ms);
+    if latency::wanted() {
+        latency::page(d, &log, &format!("Chromium {}", compositor()));
+        XCloseDisplay(d);
+        return;
+    }
     check("daauf ", 30, "dầu ");
     check("\x08d", 0, "đầu");
     check(" cuoi", 10, "đầu cuoi");
@@ -298,7 +324,18 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     if mouse {
         // Click after "dầu" in a second field supplied by the HTML page.
         // We have never typed into it or moved the caret with the keyboard.
+        // The bars above the page differ between versions of Chromium, so the
+        // page tells how far the pointer is from the line of text.
         XTestFakeMotionEvent(d, -1, 102, 292, 0);
+        XSync(d, 0);
+        sleep(150);
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        let off = text
+            .rsplit("NB-OFF[")
+            .next()
+            .and_then(|t| t.split(']').next());
+        let off = off.and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+        XTestFakeMotionEvent(d, -1, 102, 292 + off as i32, 0);
         XTestFakeButtonEvent(d, 1, 1, 0);
         XTestFakeButtonEvent(d, 1, 0, 0);
         XSync(d, 0);

@@ -4,32 +4,32 @@ version = 3
 
 [[package]]
 name = "nboard"
-version = "0.2.29"
+version = "0.3.0"
 
 [[package]]
 name = "nboard-gtk"
-version = "0.2.29"
+version = "0.3.0"
 dependencies = [
  "nboard",
 ]
 
 [[package]]
 name = "nboard-qt"
-version = "0.2.29"
+version = "0.3.0"
 dependencies = [
  "nboard",
 ]
 
 [[package]]
 name = "nboard-wayland"
-version = "0.2.29"
+version = "0.3.0"
 dependencies = [
  "nboard",
 ]
 
 [[package]]
 name = "nboard-xim"
-version = "0.2.29"
+version = "0.3.0"
 dependencies = [
  "nboard",
 ]

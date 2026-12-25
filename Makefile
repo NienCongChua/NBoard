@@ -1,6 +1,6 @@
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 CODE ?= code
-.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-suggest browser-plain typing-test wayland kwin sway sway-browser check bench install rollback uninstall vscode vscode-remove
+.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-repeat browser-suggest browser-plain typing-test wayland kwin sway sway-browser gnome portal compositors latency check bench install rollback uninstall vscode vscode-remove
 all:
 	$(CARGO) build --offline --locked --workspace --release
 test:
@@ -35,6 +35,8 @@ browser:
 	NBOARD_TEST_CHROMIUM=1 $(MAKE) integration
 browser-startup:
 	NBOARD_TEST_STARTUP=1 $(MAKE) browser
+browser-repeat:
+	NBOARD_TEST_STARTUP=twice $(MAKE) browser
 browser-suggest:
 	NBOARD_TEST_SUGGEST=1 $(MAKE) browser
 browser-plain:
@@ -49,6 +51,18 @@ sway:
 	NBOARD_TEST_SWAY=1 $(MAKE) integration
 sway-browser:
 	NBOARD_TEST_SWAY_BROWSER=1 $(MAKE) sway
+gnome:
+	NBOARD_TEST_GNOME=1 $(MAKE) integration
+portal:
+	NBOARD_TEST_PORTAL=1 $(MAKE) integration
+compositors:
+	$(CARGO) build --offline --locked --workspace
+	$(CARGO) test --offline --locked --features gui-tests --test compositors
+latency:
+	NBOARD_TEST_LATENCY=1 $(MAKE) browser
+	NBOARD_TEST_LATENCY=1 $(MAKE) sway
+	NBOARD_TEST_LATENCY=1 $(MAKE) kwin
+	NBOARD_TEST_LATENCY=1 $(MAKE) gnome
 check:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets --all-features --offline --locked -- -D warnings

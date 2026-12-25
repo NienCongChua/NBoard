@@ -103,6 +103,8 @@ struct Context {
     app: Option<String>,
     disabled: bool,
     protected: bool,
+    /// GTK counts characters, Qt counts UTF-16 units.
+    characters: bool,
     snapshot: Option<(String, String, bool)>,
     queue: Queue,
 }
@@ -151,6 +153,14 @@ unsafe fn ask_app(bus: P, owner: &str) {
     });
 }
 impl Context {
+    unsafe fn protect(&mut self, content: P) {
+        let (mut purpose, mut hints) = (0u32, 0u32);
+        (api().g_variant_get)(content, c!("(uu)"), &mut purpose, &mut hints);
+        self.protected = matches!(purpose, 2..=4 | 8 | 9) || hints & 2048 != 0;
+        if self.protected {
+            self.reset();
+        }
+    }
     fn identify(&mut self) {
         if self.app.is_some() {
             return;
@@ -321,7 +331,13 @@ impl Request {
             };
             if !data.is_null() {
                 if let Ok(text) = CStr::from_ptr(data).to_str() {
-                    if let Some(index) = utf16_index(text, caret) {
+                    let index = if field.characters {
+                        let ends = text.char_indices().map(|(i, _)| i);
+                        ends.chain([text.len()]).nth(caret as usize)
+                    } else {
+                        utf16_index(text, caret)
+                    };
+                    if let Some(index) = index {
                         let (a, b) = text.split_at(index);
                         // A replacement yields intermediate delete and insert snapshots.
                         // Only the last one belongs to the next physical key.
@@ -354,10 +370,36 @@ fn utf16_index(text: &str, mut offset: u32) -> Option<usize> {
     (offset == 0).then_some(text.len())
 }
 
+/// A question. An answer without the value it asks for ends programs that use
+/// a recent libibus.
+fn asks(member: &str) -> bool {
+    let kinds = ["Get", "List", "Is", "Introspect", "Current"];
+    kinds.iter().any(|kind| member.starts_with(kind))
+}
+
+/// GTK asks after each key whether the service has events for it. An error
+/// would do, but libibus prints a warning for each.
+unsafe fn polls(msg: P) -> bool {
+    let args = (api().g_dbus_message_get_body)(msg);
+    if args.is_null() || (api().g_variant_is_of_type)(args, c!("(ss)")) == 0 {
+        return false;
+    }
+    let name = (api().g_variant_get_child_value)(args, 1);
+    let text = (api().g_variant_get_string)(name, nil());
+    let same = CStr::from_ptr(text).to_bytes() == b"PostProcessKeyEvent";
+    (api().g_variant_unref)(name);
+    same
+}
+
 unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
     let path = CStr::from_ptr(req.path).to_string_lossy();
     let owner = CStr::from_ptr(req.from).to_string_lossy();
     let has = |ty: Str| !req.args.is_null() && (api().g_variant_is_of_type)(req.args, ty) != 0;
+    if member == "Get" {
+        // Only what `polls` lets through: no events.
+        let none = (api().g_variant_new)(c!("a(yv)"), nil());
+        return (api().g_variant_new)(c!("(v)"), none);
+    }
     if member == "CreateInputContext" {
         ask_app(req.bus, &owner);
         service.next += 1;
@@ -368,6 +410,13 @@ unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
             id,
             Context {
                 owner: owner.into_owned(),
+                characters: has(c!("(s)")) && {
+                    let name = (api().g_variant_get_child_value)(req.args, 0);
+                    let text = (api().g_variant_get_string)(name, nil());
+                    let gtk = CStr::from_ptr(text).to_bytes().starts_with(b"gtk");
+                    (api().g_variant_unref)(name);
+                    gtk
+                },
                 ..Context::default()
             },
         );
@@ -405,12 +454,17 @@ unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
         }
         "SetSurroundingText" if has(c!("(vuu)")) => req.surrounding(field),
         "SetContentType" if has(c!("(uu)")) => {
-            let (mut purpose, mut hints) = (0u32, 0u32);
-            (api().g_variant_get)(req.args, c!("(uu)"), &mut purpose, &mut hints);
-            field.protected = matches!(purpose, 2..=4 | 8 | 9) || hints & 2048 != 0;
-            if field.protected {
-                field.reset();
+            field.protect(req.args);
+        }
+        // The same as a property, which is what libibus sends.
+        "Set" if has(c!("(ssv)")) => {
+            let boxed = (api().g_variant_get_child_value)(req.args, 2);
+            let value = (api().g_variant_get_child_value)(boxed, 0);
+            if (api().g_variant_is_of_type)(value, c!("(uu)")) != 0 {
+                field.protect(value);
             }
+            (api().g_variant_unref)(value);
+            (api().g_variant_unref)(boxed);
         }
         _ => {}
     }
@@ -459,7 +513,9 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
         || !CStr::from_ptr(path)
             .to_bytes()
             .starts_with(b"/org/freedesktop/IBus")
+        || CStr::from_ptr(name).to_str().map_or(true, asks) && !polls(msg)
     {
+        // GIO answers with an error.
         return msg;
     }
     let service = &*data.cast::<Mutex<Server>>();
@@ -652,6 +708,10 @@ fn main() -> io::Result<()> {
     if program == "--gnome" {
         let _ = API.set(unsafe { Api::load()? });
         return gnome::run();
+    }
+    if program == "--portal" {
+        let _ = API.set(unsafe { Api::load()? });
+        return gnome::portal();
     }
     let session = if program == "--login" || program == "--session" {
         let pid = args
