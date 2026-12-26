@@ -150,7 +150,7 @@ fn compositor(name: &str, program: &str, file: &str, before: Option<&str>) {
     std::thread::sleep(Duration::from_millis(300));
     assert!(home.served().is_some(), "{name} refused NBoard\n{log}");
     let doctor = home.nboard("doctor", &served);
-    assert!(doctor.contains("NBoard đang nhận phím"), "{doctor}");
+    assert!(doctor.contains("nboard-wayland đang chạy"), "{doctor}");
     assert!(home.nboard("status", &[]).contains(name));
 
     // Going back and forth works in the session that is open.

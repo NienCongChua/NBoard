@@ -6,6 +6,23 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io};
 
+/// Whether the session asks Chromium for an accessibility tree. Chromium
+/// goes by the first of these variables that is set. Debian, Ubuntu and
+/// Mint set the last one at login; Fedora, Arch and openSUSE set none.
+pub fn chromium_accessibility() -> bool {
+    static ANNOUNCED: OnceLock<bool> = OnceLock::new();
+    *ANNOUNCED.get_or_init(|| {
+        [
+            "ACCESSIBILITY_ENABLED",
+            "GNOME_ACCESSIBILITY",
+            "QT_ACCESSIBILITY",
+        ]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .is_some_and(|value| value == "1")
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Method {
     #[default]
