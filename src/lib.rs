@@ -1143,6 +1143,8 @@ impl Session {
     pub fn press(&mut self, key: Key) -> Edit {
         if self.selection {
             self.clear();
+            // Shift with an arrow again only selects more.
+            self.selection = key == Key::Select;
             if let Key::Char(c) = key {
                 self.left.push(c);
                 if c.is_ascii_alphabetic() {

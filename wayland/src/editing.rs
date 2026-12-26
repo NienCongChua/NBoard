@@ -439,4 +439,68 @@ mod tests {
         let a = e.press(Key::Char('d'));
         assert_eq!((a.bytes, a.text.as_str()), (5, "đầu"));
     }
+
+    /// An application that is any number of keys behind, and leaves out some
+    /// of its reports, still gets the text that a quick one gets.
+    #[test]
+    fn reports_from_before_never_change_the_result() {
+        let mut seed = 0x1a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let keys: Vec<char> = "aaeeoouwwddsfrxjnghtivyc  \u{8}\u{8}.🙂".chars().collect();
+        for _ in 0..4_000 {
+            let start = ["", "đã gõ ", "🙂 tiê", "a"][random(4)];
+            let rest = ["", " sau", "ng"][random(3)];
+            let (mut quick, mut slow) = (Editor::default(), Editor::default());
+            let (mut a, mut b) = (start.to_owned(), start.to_owned());
+            let n = start.len() as u32;
+            quick.sync(&format!("{start}{rest}"), n, n);
+            slow.sync(&format!("{start}{rest}"), n, n);
+            let mut reports = VecDeque::new();
+            let mut typed = String::new();
+            for _ in 0..random(40) {
+                let c = keys[random(keys.len())];
+                typed.push(c);
+                let key = if c == '\u{8}' {
+                    Key::Backspace
+                } else {
+                    Key::Char(c)
+                };
+                for (editor, text, lags) in [(&mut quick, &mut a, false), (&mut slow, &mut b, true)]
+                {
+                    let action = editor.press(key);
+                    assert!(action.bytes <= text.len(), "{typed:?}");
+                    let kept = text.len() - action.bytes;
+                    assert!(text.is_char_boundary(kept), "{typed:?}");
+                    assert_eq!(text[kept..].chars().count(), action.count);
+                    text.truncate(kept);
+                    if lags && action.bytes > 0 {
+                        reports.push_back(text.clone());
+                    }
+                    text.push_str(&action.text);
+                    if action.forward {
+                        match key {
+                            Key::Char(c) => text.push(c),
+                            _ => drop(text.pop()),
+                        }
+                    }
+                    if lags {
+                        reports.push_back(text.clone());
+                    }
+                }
+                assert_eq!(a, b, "{start:?} {typed:?}");
+                while !reports.is_empty() && random(3) > 0 {
+                    let text = reports.pop_front().unwrap();
+                    if random(4) > 0 {
+                        let n = text.len() as u32;
+                        slow.sync(&(text + rest), n, n);
+                    }
+                }
+            }
+        }
+    }
 }

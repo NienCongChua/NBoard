@@ -108,4 +108,44 @@ mod tests {
         ahead.edit(0, "a", now);
         assert!(!ahead.hear("", now) && ahead.hear("", now + LATE * 2));
     }
+
+    /// Whatever is typed, only the text after all of it is news.
+    #[test]
+    fn only_the_last_of_many_texts_is_news() {
+        let mut seed = 0x2a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let now = Instant::now();
+        for _ in 0..2_000 {
+            let mut ahead = Ahead::default();
+            let mut text = String::new();
+            assert!(ahead.hear("", now));
+            let mut states = Vec::new();
+            for _ in 0..random(60) + 1 {
+                let remove = random(3).min(text.chars().count());
+                let new = ["a", "ê", "🙂", "", " "][random(5)];
+                ahead.edit(remove, new, now);
+                if remove > 0 {
+                    for _ in 0..remove {
+                        text.pop();
+                    }
+                    states.push(text.clone());
+                }
+                text += new;
+                states.push(text.clone());
+            }
+            for old in &states {
+                // The same text may come up twice on the way.
+                let news = ahead.hear(old, now);
+                assert!(!news || *old == text, "{old:?} before {text:?}");
+                if news {
+                    break;
+                }
+            }
+        }
+    }
 }

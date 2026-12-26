@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn frames_are_padded_without_changing_the_key_or_reply_order() {
-        for size in 0..=40 {
+        for size in 0..=1000 {
             let data = vec![7; size];
             let packet = frame(60, &data);
             assert_eq!(packet[0..2], [60, 0]);

@@ -194,4 +194,43 @@ mod tests {
         assert!(crate::masked("●●") && !crate::masked("") && !crate::masked("• a"));
         assert!(is_tab((0xfe20, 1)) && !is_tab((0xff09, 4)));
     }
+
+    /// "Keys after Tab never end up in the old field": nothing is composed
+    /// before the application shows the text from before Tab, or time is up.
+    #[test]
+    fn no_key_is_taken_before_the_old_text_arrived() {
+        let mut seed = 0x3a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let ms = |n: usize| Duration::from_millis(n as u64);
+        for _ in 0..5_000 {
+            let start = Instant::now();
+            let mut turn = Turn::default();
+            turn.leave(Some("tiếng"), start);
+            let mut now = start;
+            for _ in 0..random(20) {
+                now += ms(random(300));
+                if now - start >= Turn::MOST {
+                    break;
+                }
+                match random(3) {
+                    0 => turn.hear(["", "ti", "một tiến"][random(3)], now),
+                    1 => turn.send(now),
+                    _ => turn.answer(now),
+                }
+                assert!(turn.key(now), "{:?}", now - start);
+            }
+            // It does not wait for ever either.
+            now += Turn::MOST + ms(100);
+            assert!(!turn.key(now));
+            // Another field starts anew.
+            turn.leave(Some("tiếng"), now);
+            turn.field();
+            assert!(!turn.key(now));
+        }
+    }
 }

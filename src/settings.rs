@@ -528,4 +528,63 @@ mod tests {
         assert_eq!(edited(&c, None, "method", None).lines().nth(1), Some(""));
         assert_eq!(edited("", None, "tone", Some("new")), "tone = new\n");
     }
+
+    /// A change is found again, and no other line of the file is touched.
+    #[test]
+    fn any_change_is_read_back_and_leaves_the_rest() {
+        let mut seed = 0x5a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let lines = [
+            "# mine",
+            "",
+            "method = vni",
+            " tone=new",
+            "[code]",
+            "[Zed]",
+            "vim = on",
+            "noise",
+            "chat=off",
+            "[code]",
+            "  # chat = on",
+        ];
+        for _ in 0..5_000 {
+            let text: String = (0..random(9))
+                .map(|_| format!("{}\n", lines[random(11)]))
+                .collect();
+            let app = [None, Some("code"), Some("zed"), Some("gedit")][random(4)];
+            let (key, value) = [
+                ("chat", "on"),
+                ("chat", "off"),
+                ("vim", "on"),
+                ("method", "vni"),
+            ][random(4)];
+            let new = edited(&text, app, key, Some(value));
+            let parsed = Settings::parse(&new, "");
+            let found = match app {
+                Some(app) => parsed.for_app(app).get(key),
+                None => parsed.get(key),
+            };
+            assert_eq!(found, Some(value), "{app:?} {key} in {text:?}: {new:?}");
+            assert_eq!(edited(&new, app, key, Some(value)), new);
+            // Besides this line, only a missing section may be new.
+            let header = app
+                .filter(|a| !text.to_lowercase().contains(&format!("[{a}]")))
+                .map(|a| format!("[{a}]"));
+            let rest = |t: &str| -> Vec<String> {
+                let other = |l: &&str| l.split('=').next().unwrap().trim() != key;
+                let named = |l: &&str| !l.trim().is_empty() && Some(l.trim()) != header.as_deref();
+                t.lines()
+                    .filter(other)
+                    .filter(named)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(rest(&new), rest(&text));
+        }
+    }
 }
