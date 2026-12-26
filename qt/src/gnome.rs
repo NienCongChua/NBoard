@@ -1096,11 +1096,7 @@ fn address_files() -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
-    let machine = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-        .iter()
-        .find_map(|f| fs::read_to_string(f).ok())
-        .unwrap_or_default();
-    let machine = machine.trim();
+    let ids = machines(&["/var/lib/dbus/machine-id", "/etc/machine-id"]);
     let wayland = env::var("WAYLAND_DISPLAY").ok();
     let x11 = env::var("DISPLAY").ok().and_then(|d| {
         let (_, number) = d.rsplit_once(':')?;
@@ -1113,8 +1109,26 @@ fn address_files() -> Vec<PathBuf> {
     displays
         .into_iter()
         .filter(|d| !d.is_empty() && !d.contains('/'))
-        .map(|d| dir.join(format!("{machine}-unix-{d}")))
+        .flat_map(|d| {
+            let file = |id: &String| dir.join(format!("{id}-unix-{d}"));
+            ids.iter().map(file).collect::<Vec<_>>()
+        })
         .collect()
+}
+/// The names of this computer. libibus takes the first, but on a system that
+/// was upgraded or copied the two can differ, and other clients the second.
+fn machines(files: &[&str]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for file in files {
+        let id = fs::read_to_string(file).unwrap_or_default();
+        let id = id.trim();
+        let new = !id.is_empty() && !id.contains('/') && !ids.iter().any(|old| old == id);
+        ids.extend(new.then(|| id.to_owned()));
+    }
+    if ids.is_empty() {
+        ids.push("machine-id".to_owned());
+    }
+    ids
 }
 
 /// The displays of this session, for a start without their names: a
@@ -1319,6 +1333,22 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(sockets(Some(dir)).is_empty());
         assert!(sockets(None).is_empty());
+    }
+
+    #[test]
+    fn every_name_of_the_computer_counts() {
+        let dir = env::temp_dir().join(format!("nboard-machine-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let files = [a.to_str().unwrap(), b.to_str().unwrap()];
+        assert_eq!(machines(&files), ["machine-id"]);
+        fs::write(&b, "new\n").unwrap();
+        assert_eq!(machines(&files), ["new"]);
+        fs::write(&a, "old\n").unwrap();
+        assert_eq!(machines(&files), ["old", "new"]);
+        fs::write(&a, "new").unwrap();
+        assert_eq!(machines(&files), ["new"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
