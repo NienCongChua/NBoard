@@ -69,8 +69,8 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Hỗ trợ GTK, Qt, Chromium, Electron, Firefox, VS Code, terminal VTE, LibreOffice, WebKitGTK và ứng dụng X11 dùng XIM.
 - Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river, COSMIC và Weston, không cần daemon của IBus hay Fcitx.
 - Gõ được trong ứng dụng Flatpak mà không cần `flatpak override`.
-- Khi một ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard tự chuyển ô đó sang kiểu gạch chân từ đang gõ thay vì tiếp tục ghi thừa chữ.
-- Bật tiếng Việt muộn vẫn kịp: gõ `tieengs`, bấm Ctrl+Space, chữ vừa gõ thành “tiếng”.
+- Khi ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard có thể chuyển sang soạn tạm để tránh ghi thừa chữ. Mô-đun GTK thử lại cách ghi trực tiếp khi chuyển ô.
+- Khi bật tiếng Việt bằng Ctrl+Space, NBoard có thể đổi `tieengs` thành “tiếng”. Trên Qt, nếu vị trí con trỏ chưa được xác nhận hoặc đã đổi, NBoard chỉ bật tiếng Việt cho lần gõ tiếp theo.
 - Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
 - `nboard doctor` chỉ ra vì sao một máy chưa gõ được.
 - Dùng chung máy với IBus hoặc Fcitx 5, đổi bằng cài đặt Input Method của hệ thống hoặc lệnh `nboard use`.
@@ -155,7 +155,7 @@ Menu ứng dụng cũng có mục **NBoard – Tắt bộ gõ** và **NBoard –
 | <kbd>a</kbd><kbd>a</kbd> <kbd>a</kbd><kbd>w</kbd> <kbd>e</kbd><kbd>e</kbd> <kbd>o</kbd><kbd>o</kbd> <kbd>o</kbd><kbd>w</kbd> <kbd>u</kbd><kbd>w</kbd> <kbd>d</kbd><kbd>d</kbd> | â ă ê ô ơ ư đ |
 | <kbd>Ctrl</kbd> + <kbd>Space</kbd> | bật hoặc tắt tiếng Việt |
 
-Với kiểu gõ VNI, các phím <kbd>1</kbd> đến <kbd>5</kbd> là sắc, huyền, hỏi, ngã, nặng, <kbd>6</kbd> là dấu mũ, <kbd>7</kbd> là dấu râu, <kbd>8</kbd> là ă, <kbd>9</kbd> là đ và <kbd>0</kbd> bỏ dấu thanh. Số đứng riêng như `2026` không đổi.
+Với kiểu gõ VNI, các phím <kbd>1</kbd> đến <kbd>5</kbd> là sắc, huyền, hỏi, ngã, nặng, <kbd>6</kbd> là dấu mũ, <kbd>7</kbd> là dấu râu, <kbd>8</kbd> là ă, <kbd>9</kbd> là đ và <kbd>0</kbd> bỏ dấu thanh. Có thể dùng cả hàng số và cụm phím số khi Num Lock bật. Số đứng riêng như `2026` không đổi.
 
 Một số ví dụ:
 
@@ -174,6 +174,10 @@ Một số ví dụ:
 | `asssistant`, `cofffee` | assistant, coffee |
 
 Space bắt đầu từ mới. Để sửa lại từ vừa gõ, xóa khoảng trắng sau từ hoặc đặt con trỏ sát từ đó.
+
+**Thử sửa chữ trong một ứng dụng** bằng cách dán “🙂 tiếng kia” rồi đặt con trỏ giữa “i” và “ế”. Ở ô báo đủ văn bản và cho thay chữ cả hai phía, bấm `f` sẽ được “🙂 tiềng kia”. Con trỏ nằm ngay sau “ề”. Nếu ứng dụng chỉ cho sửa bên trái, hãy đặt con trỏ ở cuối từ rồi thêm dấu. NBoard xử lý cả chữ Unicode dựng sẵn và chữ tách dấu trong ô hỗ trợ thay đúng phạm vi. Với ứng dụng chỉ cho mô phỏng Backspace, NBoard có thể giữ nguyên phím để tránh xóa lố sang chữ bên cạnh.
+
+**Ghi trực tiếp và soạn tạm** có thể trông giống nhau. Khi ghi trực tiếp, chữ đã thuộc văn bản của ứng dụng. Khi soạn tạm, ứng dụng hiển thị từ trước khi nhận chữ hoàn chỉnh. Mô-đun GTK không yêu cầu gạch chân và NBoard yêu cầu kiểu không trang trí qua giao thức Wayland v1. Ứng dụng vẫn có thể tự vẽ gạch chân. Chế độ soạn tạm không cho sửa một từ đã ghi sau khi bấm chuột sang vị trí khác.
 
 Từ vừa là tiếng Anh vừa là cách gõ tiếng Việt được chọn theo câu. Khi NBoard giữ tiếng Anh mà bạn cần chữ Việt, xóa phím cuối rồi gõ lại phím đó: `is`, Backspace, `s` cho “í”. Khi cần chữ Anh, gõ lặp phím dấu như trước.
 
@@ -266,7 +270,7 @@ Nếu trình duyệt chưa bật trợ năng cho trang, có thể mở Chromium 
 ~/.local/bin/nboard run chromium --gtk-version=3 --force-renderer-accessibility
 ~~~
 
-Chromium chỉ dựng cây trợ năng khi phiên đăng nhập yêu cầu. Debian, Ubuntu và Linux Mint đặt sẵn `QT_ACCESSIBILITY=1`; Fedora, Arch và openSUSE thì không. Khi không có cây trợ năng, Chromium và ứng dụng Electron được gõ bằng chuỗi soạn của GTK: từ đang gõ hiện gạch chân cho tới khi bấm Space, và NBoard không sửa được từ đã ghi. Muốn gõ thẳng vào ô nhập, mở trình duyệt với `ACCESSIBILITY_ENABLED=1`:
+Chromium chỉ dựng cây trợ năng khi phiên đăng nhập yêu cầu. Debian, Ubuntu và Linux Mint đặt sẵn `QT_ACCESSIBILITY=1`; Fedora, Arch và openSUSE thì không. Khi không có cây trợ năng, Chromium và ứng dụng Electron có thể dùng chuỗi soạn tạm của GTK. Ứng dụng có thể gạch chân từ đang soạn. Khi đó NBoard chưa sửa được từ đã ghi. Muốn gõ thẳng vào ô nhập, mở trình duyệt với `ACCESSIBILITY_ENABLED=1`:
 
 ~~~sh
 ACCESSIBILITY_ENABLED=1 chromium
@@ -358,7 +362,7 @@ GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river và COSMIC được `nboar
 
 `nboard default` chọn **NBoard Telex (Wayland)** làm bàn phím ảo của KDE và lưu lựa chọn cũ để `nboard rollback` trả lại. Cũng có thể chọn bằng tay trong **System Settings → Virtual Keyboard**. Đăng nhập lại sau khi đổi.
 
-Ứng dụng GTK và Qt sửa chữ ngay trong ô nhập. Firefox và Chromium không báo lại chữ kịp thời cho KWin, nên từ đang gõ hiện gạch chân cho tới khi xong từ. Trong Firefox, thêm dấu vào một từ cũ sau khi di chuyển con trỏ có thể không có tác dụng: phím dấu hiện ra như chữ thường.
+Ứng dụng GTK và Qt sửa chữ ngay trong ô nhập. Nếu Firefox hoặc Chromium báo chữ cho KWin quá chậm, NBoard cần soạn tạm và trình duyệt có thể tự gạch chân từ đang gõ. Trong Firefox, thêm dấu vào một từ cũ sau khi di chuyển con trỏ có thể không có tác dụng: phím dấu hiện ra như chữ thường.
 
 Chromium cần được bật giao thức nhập liệu Wayland:
 
@@ -376,7 +380,7 @@ GNOME Shell chỉ nói chuyện với bộ gõ bằng giao thức của IBus. `n
 
 Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được giao thức nhập liệu của GNOME. `nboard default` thêm một dịch vụ nhỏ đặt `QT_IM_MODULE` cho các ứng dụng này. Riêng chúng cần đăng nhập lại một lần.
 
-NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như terminal, từ đang gõ hiện gạch chân cho tới khi bấm Space. Ô mật khẩu giữ nguyên phím.
+NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như một số terminal, NBoard soạn tạm và ứng dụng có thể gạch chân từ đang gõ. Ô mật khẩu giữ nguyên phím.
 
 </details>
 
@@ -468,6 +472,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | Lệnh | Phạm vi |
 | --- | --- |
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
+| `make widgets` | Ô GTK 3 và Qt 5 thật trên Xvfb, sửa chữ NFC và NFD, cứu từ sau nhấp chuột, thuộc tính gạch chân, gõ tắt dài và quyền tệp. Cần Python 3 với PyGObject, GTK 3 và PyQt5. Dùng `NBOARD_TEST_QT=6 make widgets` với PyQt6. Có thể đặt `NBOARD_TEST_PYTHON` để chọn trình thông dịch |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |
@@ -485,7 +490,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make sway-stall` | Sway khi chính trình quản lý cửa sổ bị khựng |
 | `make sway-browser` | Chromium trong Sway |
 | `make portal` | GTK 3 qua cổng IBus như trong Flatpak, và qua dịch vụ dành cho Qt, kể cả ở vị trí mà Snap truy cập được |
-| `make latency` | Thời gian từ lúc bấm phím tới lúc chữ hiện trong ô (p50, p95, p99) và số lần chữ sai |
+| `make latency` | Đo lúc nội dung ô khớp với phím đã gửi hoặc một phím sau đó, ở cả chế độ tắt và Telex. Báo số mẫu, p50, p95, p99. Để chỉ đo Chromium X11, chạy `NBOARD_TEST_LATENCY=1 make browser` |
 | `make dictionary` | Đối chiếu danh sách từ tiếng Anh cục bộ |
 
 Đặt `NBOARD_TEST_COMPOSITOR=labwc` (hoặc `river`, `niri`, `cosmic-comp`) để `make sway` dùng chương trình đó, và `NBOARD_TEST_BROWSER=brave` để `make browser`, `make sway-browser` và các bài thử Chromium khác dùng trình duyệt đó. Đã thử Chrome 159, Brave 1.101, Edge 159 và Vivaldi 8.3. Lệnh sau dựng và thử NBoard trong một bản phân phối khác, giống như CI:
