@@ -1,7 +1,7 @@
 //! `nboard zed` binds the key chord with which nboard-xim asks Zed for the
 //! word before the caret (see xim/src/probe.rs). The user's own bindings and
 //! comments stay byte for byte as they are.
-use super::{invalid, write};
+use super::{invalid, write_config};
 use std::{env, fs, io, os::unix::fs::PermissionsExt, path::PathBuf};
 
 const START: &str = "\n  // >>> NBoard Telex (managed) >>>\n";
@@ -67,13 +67,16 @@ fn keymap() -> io::Result<PathBuf> {
 fn update(change: impl Fn(&str) -> Option<String>) -> io::Result<bool> {
     let path = keymap()?;
     let (old, mode) = match fs::read_to_string(&path) {
-        Ok(text) => (text, fs::metadata(&path)?.permissions().mode() & 0o777),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), 0o644),
+        Ok(text) => (
+            text,
+            Some(fs::metadata(&path)?.permissions().mode() & 0o777),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => return Err(e),
     };
     match change(&old) {
         Some(new) if new.trim() == "[]" && !old.is_empty() => fs::remove_file(path)?,
-        Some(new) if new != old => write(&path, new.as_bytes(), mode)?,
+        Some(new) if new != old => write_config(&path, new.as_bytes(), mode)?,
         Some(_) => {}
         None => return Ok(false),
     }

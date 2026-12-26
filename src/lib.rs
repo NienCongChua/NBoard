@@ -493,7 +493,6 @@ impl Session {
         shown: &str,
         start: usize,
     ) -> Option<(usize, String)> {
-        let small = shown.to_lowercase();
         if !rules.guess
             || self.marking
             || !shown.is_ascii()
@@ -505,6 +504,7 @@ impl Session {
         if shown.len() > 1 && !shown.bytes().any(|b| b.is_ascii_lowercase()) {
             return None;
         }
+        let small = shown.to_ascii_lowercase();
         let line = &self.left[..start];
         let last = line.strip_suffix(' ').map(tail).filter(|w| !w.is_empty());
         let ahead = last.map(|w| &line[..line.len() - 1 - w.len()]);
@@ -544,21 +544,26 @@ impl Session {
         let mut from = body.len();
         let mut changed = false;
         // Reach back over words that are Vietnamese once converted.
-        for (count, word) in body.rsplit(' ').enumerate() {
+        for (count, word) in body.rsplit(' ').take(12).enumerate() {
+            if !word.is_ascii() {
+                break;
+            }
+            // After the first word, `from` also includes the separating
+            // space. Use the same boundary for context and replacement.
+            let start = from - word.len() - usize::from(count > 0);
             let keys = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
             let mut one = Session::with(self.rules());
-            one.follow(&body[..from.saturating_sub(word.len())]);
+            one.follow(&body[..start]);
             for c in keys.chars() {
                 one.press(Key::Char(c));
             }
             one.finish_word();
             let turned = one.left != keys;
-            let fits = word.is_ascii() && telex::native(&one.left.to_lowercase());
-            if count >= 12 || !fits || count == 0 && !turned {
+            if !telex::native(&one.left.to_lowercase()) || count == 0 && !turned {
                 break;
             }
             changed |= turned;
-            from = from.saturating_sub(word.len() + usize::from(count > 0));
+            from = start;
         }
         let old = body[from..].trim_start_matches(' ').to_owned();
         if !changed || old.is_empty() {
@@ -627,8 +632,8 @@ impl Session {
         let before = &self.before(start);
         let same = typed == shown;
         if rules.english
-            && !english::phrase(typed, before)
             && (english::always(typed) || !same && english::in_context(typed, before))
+            && !english::phrase(typed, before)
         {
             return (!same).then(|| typed.clone());
         }

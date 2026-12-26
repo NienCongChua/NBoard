@@ -623,6 +623,7 @@ pub struct Pending {
     selection: Option<(i32, i32)>,
     replacing_all: bool,
     rebase: bool,
+    next_message: bool,
     selecting: Option<i32>,
     editor_selection: Option<Box<EditorSelection>>,
     editor_commit: Option<EditorCommit>,
@@ -1094,12 +1095,16 @@ impl Field {
             alternate_offset = -1;
         }
         let start = end - n;
+        let after_enter = s.after_enter.take().map(|t| t.elapsed());
         let mut p = Pending {
-            rebase: s
-                .after_enter
-                .take()
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+            rebase: after_enter.is_some_and(|age| age < Duration::from_millis(200))
                 || self.unresolved,
+            // A chat box may already be empty while its renderer is still
+            // processing Enter. Keep a fast follow-up together without
+            // relaxing the normal caret checks on an empty field.
+            next_message: after_enter.is_some_and(|age| age < AFTER_ENTER_LIMIT)
+                && !RHYTHM.with(Cell::get).is_calm()
+                && self.is_empty(),
             field: self,
             end,
             start,
@@ -1385,7 +1390,7 @@ impl Pending {
         // catching up. Use the normal short delay as soon as it changes.
         if code_profile() && matches!(self.text.as_str(), "d" | "D" | "ư" | "Ư") {
             (EDITOR_PAIR_GAP, BATCH_LIMIT)
-        } else if self.previous_message_visible() {
+        } else if self.next_message || self.previous_message_visible() {
             (AFTER_ENTER_INTER_KEY, AFTER_ENTER_LIMIT)
         } else if self.rebase && !self.field.unresolved {
             (REBASE_INTER_KEY, AFTER_ENTER_LIMIT)
@@ -1864,6 +1869,7 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         selection: None,
         replacing_all: false,
         rebase: false,
+        next_message: false,
         selecting: None,
         editor_selection: None,
         editor_commit: None,
@@ -2055,7 +2061,7 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
     if !ENABLED.load(Relaxed) || sensitive(ctx, s.widget.get()) {
         return 0;
     }
-    if s.cached.get() != p.field.obj && p.field.code_editor() {
+    if s.cached.get() != p.field.obj && (p.batch.is_some() || p.field.code_editor()) {
         s.input.borrow_mut().clear();
         return 0;
     }

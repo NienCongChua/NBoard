@@ -141,6 +141,7 @@ struct State {
     timer_ms: Cell<u32>,
     busy: Cell<bool>,
     after_enter: Cell<Option<std::time::Instant>>,
+    function_key: Cell<Option<std::time::Instant>>,
     missed: Cell<Option<std::time::Instant>>,
     breaking: Cell<bool>,
     deferred: RefCell<String>,
@@ -183,6 +184,7 @@ impl Default for State {
             timer_ms: Cell::new(0),
             busy: Cell::new(false),
             after_enter: Cell::new(None),
+            function_key: Cell::new(None),
             missed: Cell::new(None),
             breaking: Cell::new(false),
             deferred: RefCell::default(),
@@ -302,6 +304,7 @@ unsafe extern "C" fn leave(ctx: Ptr) {
     State::track(&state(ctx).cached, nil());
     state(ctx).web_edit.set(None);
     state(ctx).after_enter.set(None);
+    state(ctx).function_key.set(None);
     state(ctx).missed.set(None);
     state(ctx).breaking.set(false);
     state(ctx).deferred.borrow_mut().clear();
@@ -533,6 +536,22 @@ unsafe fn process(
             }
             replacing_all = matches!(k, Key::Char(_)) && select_all;
             s.select_all_until.set(None);
+        }
+    }
+    // A page can move focus asynchronously on a function key. Keep an
+    // immediately following printable key in the same native event stream:
+    // a delayed ATK replacement could land in the newly focused field.
+    if s.widget.get().is_null() && startup::Startup::chromium() {
+        let function = (0xffbe..=0xffe0).contains(&sym);
+        let previous = s
+            .function_key
+            .replace(function.then(std::time::Instant::now));
+        if matches!(k, Key::Char(_))
+            && previous.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(40))
+        {
+            s.pending.take();
+            s.input.borrow_mut().clear();
+            return false;
         }
     }
     if s.widget.get().is_null() && accessible::code_terminal(ctx, s, k, event, native) {

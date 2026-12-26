@@ -144,13 +144,25 @@ impl File {
     }
 }
 /// The text without the block of NBoard, or nothing if there is none.
-fn cut(text: &str) -> Option<String> {
-    let (at, end) = (text.find(BEGIN)?, text.find(END)?);
+fn cut(text: &str) -> io::Result<Option<String>> {
+    let (at, end) = match (text.find(BEGIN), text.find(END)) {
+        (None, None) => return Ok(None),
+        (Some(at), Some(end))
+            if at < end && text.rfind(BEGIN) == Some(at) && text.rfind(END) == Some(end) =>
+        {
+            (at, end)
+        }
+        _ => {
+            return Err(invalid(
+                "Invalid NBoard markers. Leaving the configuration untouched.",
+            ))
+        }
+    };
     let last = text[end..].find('\n');
     let line = text[..at].rfind('\n');
     let from = line.map_or(0, |i| if last.is_some() { i + 1 } else { i });
     let to = last.map_or(text.len(), |i| end + i + 1);
-    (at < end).then(|| format!("{}{}", &text[..from], &text[to..]))
+    Ok(Some(format!("{}{}", &text[..from], &text[to..])))
 }
 /// Every one of these files quotes in its own way. Ordinary paths need none.
 fn plain(path: &Path) -> Option<&str> {
@@ -245,8 +257,8 @@ impl Layout {
         };
         let path = self.config().join(file.path);
         let (text, mode, include) = match read(&path) {
-            Ok(Some((text, mode))) => (text, mode, None),
-            Ok(None) => (String::new(), 0o644, old(file).map(|(_, line)| line)),
+            Ok(Some((text, mode))) => (text, Some(mode), None),
+            Ok(None) => (String::new(), None, old(file).map(|(_, line)| line)),
             Err(e) => {
                 if !fs::read_to_string(&path).is_ok_and(|text| file.by_hand(&text)) {
                     self.advise(c, file, &e.to_string());
@@ -255,7 +267,7 @@ impl Layout {
                 return Ok(true);
             }
         };
-        let own = cut(&text);
+        let own = cut(&text)?;
         // Keep the line that reads the file of the system.
         let include = include.or_else(|| {
             let (_, line) = file.system?;
@@ -273,7 +285,7 @@ impl Layout {
         };
         let new = file.insert(&rest, &file.block(program, include));
         if new != text {
-            write(&path, new.as_bytes(), mode)?;
+            write_config(&path, new.as_bytes(), mode)?;
         }
         Ok(true)
     }
@@ -286,10 +298,13 @@ impl Layout {
             let Ok(Some((text, mode))) = read(&path) else {
                 continue;
             };
-            match cut(&text) {
-                Some(rest) if rest.is_empty() => fs::remove_file(&path)?,
-                Some(rest) => write(&path, rest.as_bytes(), mode)?,
-                None => {}
+            // Leave customized or incomplete blocks alone during rollback.
+            if let Ok(Some(rest)) = cut(&text) {
+                if rest.is_empty() {
+                    fs::remove_file(&path)?;
+                } else {
+                    write_config(&path, rest.as_bytes(), Some(mode))?;
+                }
             }
         }
         Ok(())
@@ -402,7 +417,7 @@ mod tests {
                 for text in ["", "a\n", "a\nb", "#!/bin/sh", "#!/bin/sh\na\nexec b\n"] {
                     let new = file.insert(text, &file.block(program, None));
                     assert!(file.by_hand(&new), "{new}");
-                    assert_eq!(cut(&new).as_deref(), Some(text));
+                    assert_eq!(cut(&new).unwrap().as_deref(), Some(text));
                     assert_eq!(text.starts_with("#!"), new.starts_with("#!"));
                 }
             }
@@ -421,7 +436,19 @@ mod tests {
         assert!(sway.by_hand("exec ~/.local/share/nboard-rust/nboard-wayland\n"));
         assert!(!sway.by_hand("  # exec nboard-wayland\n"));
         assert!(!file("niri/config.kdl").by_hand("// spawn-at-startup \"nboard-wayland\"\n"));
-        assert_eq!(cut("no block here\n"), None);
+        assert_eq!(cut("no block here\n").unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_blocks_are_not_removed() {
+        for text in [
+            format!("# {END}\n# {BEGIN}\n"),
+            format!("# {BEGIN}\n# {BEGIN}\n# {END}\n"),
+            format!("# {BEGIN}\n# {END}\n# {END}\n"),
+            format!("# {BEGIN}\n"),
+        ] {
+            assert!(cut(&text).is_err());
+        }
     }
 
     #[test]

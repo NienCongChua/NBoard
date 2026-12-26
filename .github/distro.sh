@@ -21,6 +21,10 @@ debian | ubuntu)
         xvfb xauth x11-utils xclip fontconfig fonts-dejavu-core sway >/dev/null
     # Ubuntu has Chromium only as a snap.
     [ "$ID" = ubuntu ] || apt-get install -qqy --no-install-recommends chromium >/dev/null
+    # Exercise a terminal without surrounding text on the Debian 13 runners.
+    if [ "$ID:$VERSION_ID" = debian:13 ] && [ "${1:-}" != package ]; then
+        apt-get install -qqy --no-install-recommends foot >/dev/null
+    fi
     # The Rust of these is older than 1.74.
     case "$VERSION_ID" in
     12 | 22.04) rust=1.74.0 ;;
@@ -111,6 +115,14 @@ for only in $suites; do
     echo "== gui $only"
     env "$only" cargo test --offline --locked --features gui-tests --test gui
 done
+if command -v foot >/dev/null; then
+    echo "== Sway stalls with GTK and foot"
+    NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_STALL=1 cargo test --offline --locked --features gui-tests --test gui
+fi
+if command -v chromium >/dev/null; then
+    echo "== Chromium startup and automatic focus change"
+    NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_STARTUP=1 cargo test --offline --locked --features gui-tests --test gui
+fi
 echo "== compositors"
 cargo test --offline --locked --features gui-tests --test compositors
 RUN

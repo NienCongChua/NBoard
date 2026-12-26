@@ -231,6 +231,9 @@ fn words_typed_before_switching_on_are_rescued() {
     for (before, after) in [
         ("tieengs vieetj", "tiếng việt"),
         ("tieengs vieetj ", "tiếng việt "),
+        ("đi tieengs", "đi tiếng"),
+        ("đã ở vieetj ", "đã ở việt "),
+        ("🙂 tieengs vieetj ", "🙂 tiếng việt "),
         ("open file tooi ddi hocj", "open file tôi đi học"),
         ("I have a car", "I have a car"),
         ("git push origin main", "git push origin main"),
@@ -239,6 +242,35 @@ fn words_typed_before_switching_on_are_rescued() {
         ("", ""),
     ] {
         assert_eq!(rescue(before), after, "{before:?}");
+    }
+}
+
+#[test]
+fn rescue_preserves_unicode_context_and_limits_undo_to_the_last_twelve_words() {
+    for (method, keys) in [(Method::Telex, "vieetj"), (Method::Vni, "viet65")] {
+        let rules = Arc::new(Settings {
+            method,
+            ..Settings::default()
+        });
+        for prefix in ["đi ", "đã ở ", "🙂 ", "a\u{301}  "] {
+            for count in 1..=13 {
+                let mut s = Session::with(rules.clone());
+                let raw = format!("{keys} ");
+                let original = format!("{prefix}{}", raw.repeat(count));
+                s.sync(&original, "sau", false);
+                let edit = s.rescue();
+                let changed = count.min(12);
+                let untouched = format!("{prefix}{}", raw.repeat(count - changed));
+                let expected = format!("{untouched}{}", "việt ".repeat(changed));
+                assert_eq!(s.prefix(), expected);
+                assert!(edit.remove <= changed * raw.len());
+                assert!(!edit.forward);
+                let undo = s.press(Key::Backspace);
+                assert!(!undo.forward);
+                assert_eq!(s.prefix(), original);
+                assert_eq!(s.suffix(), "sau");
+            }
+        }
     }
 }
 
