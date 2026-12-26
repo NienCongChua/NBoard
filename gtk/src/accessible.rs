@@ -503,6 +503,23 @@ impl Field {
             s.input.borrow_mut().clear();
         }
     }
+    // Read only the remainder of the syllable near the known caret.
+    // Never extend an unresolved range or an autocomplete selection.
+    pub unsafe fn suffix(&self) -> Option<String> {
+        if self.selected || self.unresolved || code_profile() || self.caret < 0 {
+            return None;
+        }
+        let count = symbol!(
+            "atk_text_get_character_count",
+            unsafe extern "C" fn(Ptr) -> i32
+        )?(self.target);
+        if self.caret >= count {
+            return None;
+        }
+        let end = count.min(self.caret.saturating_add(40));
+        self.read(self.caret, end, str::to_owned)
+    }
+
     // Some Chromium releases convert the already-scalar selection
     // offsets from UTF-16 a second time. Accept that precise echo only
     // when the independently reported caret still equals our end.
@@ -1069,6 +1086,7 @@ impl Field {
         ctx: Ptr,
         s: &State,
         n: i32,
+        after: i32,
         text: String,
         replacing_all: bool,
     ) -> bool {
@@ -1138,7 +1156,23 @@ impl Field {
             resumed: false,
             held: None,
         };
-        if n > 0 {
+        if after > 0 {
+            // The same acknowledgement code verifies both endpoints
+            // before committing the replacement into the selection.
+            let Some(to) = end.checked_add(after) else {
+                return false;
+            };
+            if replacing_all
+                || p.field.selected
+                || p.field.unresolved
+                || start < 0
+                || !p.field.request(start, to)
+            {
+                return false;
+            }
+            p.end = to;
+            p.selecting = Some(start);
+        } else if n > 0 {
             p.editor_selection = EditorSelection::capture(&p.field);
             let Some(end) = p.field.select_from(start) else {
                 return false;

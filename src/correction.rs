@@ -1,6 +1,6 @@
 //! Corrections to existing text. Keep the widget's exact spelling for all
 //! offsets, and normalize only the short syllable passed to the Telex rules.
-use super::{charset, letter, telex, Change, Edit, Key, Method, Session};
+use super::{charset, letter, telex, Change, Edit, Key, Method, Session, HISTORY};
 
 fn combining(c: char) -> bool {
     matches!(
@@ -46,6 +46,33 @@ impl Session {
         self.press_inner(key, true)
     }
 
+    fn inside_vowels(&self, c: char) -> bool {
+        matches!(
+            c.to_ascii_lowercase(),
+            's' | 'f' | 'r' | 'x' | 'j' | 'z' | '0'..='5'
+        ) && self.left.ends_with(|v| telex::is_vowel(v) || combining(v))
+    }
+
+    /// For a prefix-only snapshot which can be extended on demand. Skip
+    /// the second query during ordinary typing and at word boundaries.
+    pub fn press_with_suffix(
+        &mut self,
+        key: Key,
+        read: impl FnOnce() -> Option<String>,
+    ) -> (Edit, usize) {
+        if !self.selection && !self.tracked && matches!(key, Key::Char(c) if self.inside_vowels(c))
+        {
+            if let Some(right) = read() {
+                self.right.clear();
+                self.right.extend(right.chars().take(HISTORY));
+                self.right.reverse();
+                self.end_known = false;
+                return self.press_range(key);
+            }
+        }
+        (self.press(key), 0)
+    }
+
     pub(super) fn correction(&mut self, key: Key, across: bool) -> Option<(Edit, usize)> {
         let Key::Char(c) = key else { return None };
         if self.selection
@@ -61,13 +88,8 @@ impl Session {
             return None;
         }
         let next = self.right.last().copied();
-        let tone = matches!(
-            c.to_ascii_lowercase(),
-            's' | 'f' | 'r' | 'x' | 'j' | 'z' | '0'..='5'
-        );
-        let middle = tone
-            && next.is_some_and(|v| telex::is_vowel(v) || combining(v))
-            && self.left.ends_with(|v| telex::is_vowel(v) || combining(v));
+        let middle =
+            self.inside_vowels(c) && next.is_some_and(|v| telex::is_vowel(v) || combining(v));
         let raw = self.left.rsplit(|ch| !part(ch)).next()?;
         // A Vietnamese base plus shape and tone is at most three
         // scalars (at most seven bytes with a precomposed base).

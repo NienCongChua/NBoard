@@ -671,6 +671,7 @@ unsafe fn process(
         && !w.is_null()
         && (g_type_check_instance_is_a(w, gtk_editable_get_type()) != 0
             || g_type_check_instance_is_a(w, gtk_text_view_get_type()) != 0);
+    let mut right = 0;
     let edit = if ranged {
         let (mut edit, after) = s.input.borrow_mut().press_range(k);
         if after > 0 {
@@ -681,7 +682,11 @@ unsafe fn process(
             edit.remove = 0;
         }
         edit
-    } else if web {
+    } else if let Some(f) = field.as_ref().filter(|_| !replacing_all) {
+        let (edit, after) = s.input.borrow_mut().press_with_suffix(k, || f.suffix());
+        right = after as i32;
+        edit
+    } else if web || is_widget(w, cstr!("VteTerminal")) {
         s.input.borrow_mut().press_backspace_client(k)
     } else {
         s.input.borrow_mut().press(k)
@@ -692,15 +697,15 @@ unsafe fn process(
             if edit.forward {
                 text.push(c);
             }
-            return f.submit(ctx, s, edit.remove as i32, text, replacing_all);
+            return f.submit(ctx, s, edit.remove as i32, right, text, replacing_all);
         }
         if undo && !edit.forward {
-            return f.submit(ctx, s, edit.remove as i32, edit.text, false);
+            return f.submit(ctx, s, edit.remove as i32, 0, edit.text, false);
         }
         // An invalid syllable can need restoring even after its last
         // commit was acknowledged, e.g. "vieet" followed by Enter.
         if k == Key::Break && edit.remove != 0 {
-            if f.submit(ctx, s, edit.remove as i32, edit.text, false) {
+            if f.submit(ctx, s, edit.remove as i32, 0, edit.text, false) {
                 accessible::extend(ctx, s, k, false);
             }
             return false;
@@ -777,7 +782,7 @@ unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
     }
     s.input.replace(input);
     if let Some(f) = field {
-        f.submit(ctx, s, edit.remove as i32, edit.text, false);
+        f.submit(ctx, s, edit.remove as i32, 0, edit.text, false);
     } else {
         apply(ctx, event, s, edit, known, web);
         s.web_edit.set(web.then(std::time::Instant::now));
