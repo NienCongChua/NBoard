@@ -1113,7 +1113,7 @@ impl Field {
             next_message: after_enter.is_some_and(|age| age < AFTER_ENTER_LIMIT)
                 && !RHYTHM.with(Cell::get).is_calm()
                 && self.is_empty(),
-            confirmed_all: !self.unresolved && self.all_selected(),
+            confirmed_all: !replacing_all && !self.unresolved && self.all_selected(),
             field: self,
             end,
             start,
@@ -1420,11 +1420,12 @@ impl Pending {
         } else if self.rebase && !self.field.unresolved {
             (REBASE_INTER_KEY, AFTER_ENTER_LIMIT)
         } else if self.rebase
-            || ((self.field.selected || self.replacing_all)
-                && (!self.confirmed_all || code_profile()))
+            || self.replacing_all
+            || (self.field.selected && (!self.confirmed_all || code_profile()))
         {
-            // For a replacement, leave time for the focus/reset events
-            // from a page that moved focus while the selection was active.
+            // Even a matching ATK selection can predate a recent Ctrl+A.
+            // Keep the first burst together until the shortcut settles:
+            // splitting dd before F8 can leave only the first d.
             (REBASE_INTER_KEY, BATCH_LIMIT)
         } else if code_profile() {
             (INTER_KEY, BATCH_LIMIT)
