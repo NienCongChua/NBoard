@@ -131,9 +131,11 @@ struct Field {
     typed: Option<Instant>,
     patience: Patience,
     /// It was asked once whether it reports its text at all.
-    probed: bool,
+    probed: u8,
     /// It confirmed the last keys, so silence means that it is busy.
     steady: bool,
+    /// It fell silent and caught up later, and was not quick since.
+    late: bool,
     /// The text between the deletion and the insertion of an edit. Firefox
     /// can report it as if the user had changed something.
     halfway: Option<(String, u32, u32)>,
@@ -225,6 +227,7 @@ impl Field {
     /// The application has caught up: what turns its text into the right one?
     fn heal(&mut self) -> Option<Action> {
         let have = self.lost.take()?.have;
+        self.late = true;
         let want = self.editor.left();
         let start = common(&have, want);
         let (old, new) = (&have[start..], &want[start..]);
@@ -302,9 +305,19 @@ impl Field {
         self.old = self.seen.clone();
         self.doubt = false;
         self.slow = self.patience.usual().unwrap_or_default() * 5 / 2;
-        self.slow = self.slow.min(SLOWEST / 2);
+        if self.late || self.slow > SLOWEST / 2 {
+            self.slow = SLOWEST / 2;
+        }
         self.ask = Some(now + Duration::from_millis(12));
         self.waiting = Some(now + self.slow + Duration::from_millis(300));
+    }
+    /// Whether to ask for the text before this key: at the start, and again
+    /// when there is some, as nothing is told about an empty field.
+    fn ask_text(&mut self) -> bool {
+        let first = self.probed == 0;
+        let ask = first || self.probed == 1 && !self.editor.left().is_empty();
+        self.probed += u8::from(ask);
+        ask
     }
     /// No report confirmed the last key in time.
     fn missed(&mut self) {
@@ -387,10 +400,11 @@ impl Field {
             self.prompted = false;
             self.typed = None;
             self.patience = Patience::default();
-            self.probed = false;
+            self.probed = 0;
             self.ignored = None;
             self.strikes = 0;
             self.composer = None;
+            self.late = false;
             self.stale = false;
             self.steady = false;
             self.direct = false;
@@ -532,6 +546,10 @@ impl Field {
             // An edit is reported by applications that say nothing about a
             // key. Only a key tells whether this one has to be asked.
             let plain_key = self.length == usize::MAX && !self.refreshing;
+            let sent = if plain_key { self.typed } else { self.edited };
+            if self.waiting.is_some() && sent.is_some_and(|t| t.elapsed() < EXTRA) {
+                self.late = false;
+            }
             if let Some(typed) = self.typed.take().filter(|_| plain_key) {
                 // Firefox marks what it reports by itself.
                 self.prompted = self.asked > 0 && !change.external;
@@ -649,7 +667,9 @@ impl Pace {
             // One reply for several keys: this was probably the last.
             Some(heard) if self.frames => heard + self.lag.max(FRAME),
             Some(heard) => heard + Duration::from_millis(15),
-            None if self.shared.is_some_and(|t| t > sent) => sent + Duration::from_millis(60),
+            None if self.replies && self.shared.is_some_and(|t| t > sent) => {
+                sent + Duration::from_millis(60)
+            }
             // It says nothing at all, like Chromium.
             None => sent + Duration::from_millis(if self.replies { 600 } else { 20 }),
         })
@@ -843,11 +863,14 @@ impl Client {
     unsafe fn try_launch(&mut self) {
         let now = Instant::now();
         let over = self.field.pace.until().is_some_and(|t| now >= t);
-        if !self.field.surrounding && over && !self.field.pace.arrived {
+        if !self.field.surrounding && !self.field.pace.arrived {
+            // Ask at once: an answer after the wait would start it anew.
             if self.pulse.is_null() {
                 self.ping();
             }
-            return;
+            if over {
+                return;
+            }
         }
         if self.field.surrounding || self.field.pace.busy(now).is_none() {
             self.launch();
@@ -1435,10 +1458,12 @@ impl Client {
                     && !self.field.direct
                     && self.browser.is_none()
                     && matches!(key, Key::Char(_))
-                    && !std::mem::replace(&mut self.field.probed, true)
+                    && self.field.ask_text()
                 {
                     self.queue.push_front(Event::Key(time, code, down));
                     self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
+                    // What it answers does not tell that it answers keys.
+                    self.field.pace.texts += 1;
                     wl_proxy_marshal(self.method, 0, name!(""));
                     wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
@@ -1988,6 +2013,13 @@ mod tests {
         assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(60)));
         assert!(pace.busy(sent + ms(60)).is_none());
         assert!(pace.replies);
+        // One that never answers keys only answers the text.
+        pace.replies = false;
+        pace.texts = 1;
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(1));
+        assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(20)));
     }
 
     #[test]
@@ -2090,6 +2122,18 @@ mod tests {
             (action.count, action.bytes, action.text.as_str()),
             (4, 5, "ược")
         );
+        // The next edit takes long as well: "ơ" is as long as the "o" that
+        // the application still shows, and that does not mean it is done.
+        field.editor.press(Key::Char(' '));
+        report(&mut field, "nói được o");
+        assert_eq!(field.editor.press(Key::Char('w')).text, "ơ");
+        field.expect(1, 1, "ơ");
+        field.asked = 3;
+        field.edited = Some(Instant::now() - Duration::from_millis(250));
+        report(&mut field, "nói được o");
+        assert!(field.waiting.is_some());
+        report(&mut field, "nói được ơ");
+        assert!(field.waiting.is_none());
     }
 
     #[test]
