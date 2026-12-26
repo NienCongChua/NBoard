@@ -430,12 +430,12 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Gói đồ họa dựng sẵn có cho x86-64 và ARM64, với glibc 2.34 trở lên hoặc musl. ARMv7, i686 và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
 - Snap được thử trên X11 trong máy ảo Ubuntu 24.04 có AppArmor: Firefox 162, Chromium và QOwnNotes (Qt 6.10) gõ đúng. Ứng dụng GTK 4 bản Snap (như GNOME Text Editor) và ứng dụng dựng bằng Qt 5 đời cũ (như FeatherPad) chưa gõ được tiếng Việt, vì gói của chúng không có mô-đun IBus dùng được. Bản 0.3.0 chưa gõ được trong ứng dụng Snap khi AppArmor đang bật.
 - Trên X11, Firefox bản Snap và Flatpak hiện từ đang gõ rồi mới ghi vào ô khi gõ xong, và chưa sửa được dấu của từ đã gõ trước đó.
-- KDE Plasma trên máy rất chậm: bấm Tab rồi gõ ngay có thể làm vài phím đầu ở ô sau bị đảo thứ tự hoặc mất, vì KWin không giao bàn phím cho bộ gõ trong lúc đổi ô.
+- KDE Plasma khi KWin gần như đứng hẳn: bấm Tab rồi gõ ngay có thể làm vài phím đầu ở ô sau bị đảo thứ tự hoặc mất, vì KWin không giao bàn phím cho bộ gõ trong lúc đổi ô. Với KWin 5.27 và ứng dụng GTK 3, lỗi chỉ gặp khi KWin chạy được 1 đến 3 ms giữa các lần đứng 60 đến 150 ms. Từ 5 ms trở lên, hoặc khi chỉ ứng dụng chậm 200 ms, mật khẩu gõ ngay sau Tab vẫn đúng.
 - Trang web treo nhiều giây trong khi vẫn gõ có thể làm mất vài chữ gõ ngay sau phím Tab.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
 - Giao diện được thử trên X11 với Linux Mint 22. Trong máy ảo có trình quản lý đăng nhập, các phiên sau được thử từ lúc đăng nhập tới khi gõ: Plasma và labwc (SDDM), GNOME (GDM), COSMIC (greetd) và Hyprland. Ô mật khẩu trên màn hình khóa được thử với GNOME và Plasma. Sway, river, niri, cosmic-comp và GNOME Shell của Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13 được thử trong container. Chưa có phép thử nào trên màn hình và GPU thật.
 - Biên dịch, cài đặt và gõ trong GTK 3 được thử trong Docker với Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine 3.25. Trên Alpine chưa thử Chromium, vì gói của Alpine không khởi động được trong container.
-- niri trong máy ảo khởi động và chạy được NBoard nhưng không vẽ được gì, vì niri từ chối đồ họa phần mềm. Việc gõ trong niri mới được thử trong container. Máy ARM hoặc i686 thật chưa được thử.
+- niri từ chối đồ họa phần mềm nên được thử trong máy ảo có GPU ảo (virgl): đăng nhập, rồi gõ đúng trong foot, Firefox 162 và Chromium 159. Máy ARM hoặc i686 thật chưa được thử.
 
 ## Phát triển
 

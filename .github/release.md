@@ -37,10 +37,12 @@ Tự động trên Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, A
 
 Trong máy ảo Ubuntu 24.04 có AppArmor (phiên X11): Firefox 162, Chromium và QOwnNotes (Qt 6.10) bản Snap, với tốc độ gõ từ 25 đến 120 ms mỗi phím.
 
+Trong máy ảo Arch có GPU ảo: đăng nhập vào niri rồi gõ trong foot, Firefox và Chromium.
+
 ## Giới hạn đã biết
 
-- Mọi phép thử chạy trên màn hình ảo, chưa có GPU thật. niri mới được thử gõ trong container.
+- Mọi phép thử chạy trên màn hình ảo, chưa có GPU thật.
 - Trên X11, ứng dụng GTK 4 bản Snap và ứng dụng Snap dựng bằng Qt 5 đời cũ (như FeatherPad) chưa gõ được tiếng Việt.
 - Trên X11, Firefox bản Snap và Flatpak chưa sửa được dấu của từ đã gõ xong.
-- KDE Plasma trên máy rất chậm: vài phím gõ ngay sau Tab có thể bị đảo thứ tự hoặc mất.
+- KDE Plasma khi trình quản lý cửa sổ gần như đứng hẳn: vài phím gõ ngay sau Tab có thể bị đảo thứ tự hoặc mất.
 - Firefox và Chromium trên KDE Plasma (Wayland): từ đang gõ hiện gạch chân cho tới khi gõ xong.
