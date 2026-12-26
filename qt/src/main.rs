@@ -104,6 +104,10 @@ struct Context {
     disabled: bool,
     protected: bool,
     snapshot: Option<(String, String, bool)>,
+    // In plain mode keep only the expected caret and the fact that the
+    // latest report agrees. Do not copy the rest of the field into history.
+    plain_caret: Option<u32>,
+    confirmed_plain: bool,
     queue: Queue,
     /// Only for a program that may not wait for the answer to a key.
     ahead: Option<ahead::Ahead>,
@@ -185,8 +189,38 @@ impl Context {
     fn reset(&mut self) {
         self.session.clear();
         self.snapshot = None;
+        self.plain_caret = None;
+        self.confirmed_plain = false;
         self.ahead = self.ahead.take().map(|_| ahead::Ahead::default());
         self.queue = Queue::Idle;
+    }
+
+    fn plain_key(&mut self, key: Key) {
+        self.confirmed_plain = false;
+        self.session.observe(key);
+        self.plain_caret = match key {
+            Key::Char(c) => self
+                .plain_caret
+                .and_then(|n| n.checked_add(c.len_utf16() as u32)),
+            Key::Backspace => self.plain_caret.and_then(|n| n.checked_sub(1)),
+            _ => None,
+        };
+    }
+
+    fn plain_report(&mut self, left: &str, caret: u32, anchor: u32) {
+        let typed = self.session.prefix();
+        let same = caret == anchor
+            && self.plain_caret.map_or(true, |pos| pos == caret)
+            && left.strip_suffix(typed).is_some_and(|before| {
+                !(before.ends_with(char::is_alphanumeric)
+                    && typed.starts_with(char::is_alphanumeric))
+            });
+        self.confirmed_plain = same && !typed.is_empty();
+        if !same {
+            // Even an identical suffix elsewhere is not our original edit.
+            self.session.clear();
+        }
+        self.plain_caret = (caret == anchor).then_some(caret);
     }
 
     fn press(&mut self, sym: u32, state: u32) -> Edit {
@@ -289,6 +323,7 @@ impl Request {
         if sym == 32 && state & 13 == 4 {
             field.off = !field.off;
             nboard::settings::toggled(field.app.as_deref().unwrap_or(""), !field.off);
+            let confirmed = field.confirmed_plain;
             let mut typed = std::mem::take(&mut field.session);
             field.reset();
             if let Some(app) = &field.app {
@@ -297,6 +332,11 @@ impl Request {
             }
             if !field.off {
                 self.signal(c!("RequireSurroundingText"), nil());
+                // This request is asynchronous. Never delete on the strength
+                // of a request that has not even reached the client yet.
+                if !confirmed {
+                    return true;
+                }
                 let edit = typed.rescue();
                 if edit.remove > 0 {
                     field.session = typed;
@@ -307,7 +347,7 @@ impl Request {
             return true;
         }
         if field.off {
-            field.session.observe(Key::from_sym(sym, state));
+            field.plain_key(Key::from_sym(sym, state));
             if let Some(ahead) = &mut field.ahead {
                 *ahead = ahead::Ahead::default();
             }
@@ -335,11 +375,12 @@ impl Request {
         !edit.forward
     }
     unsafe fn surrounding(&self, field: &mut Context) {
+        // An invalid or partial report cannot authorize a previous edit.
+        field.confirmed_plain = false;
         let (mut value, mut caret, mut anchor) = (nil(), 0u32, 0u32);
         (api().g_variant_get)(self.args, c!("(vuu)"), &mut value, &mut caret, &mut anchor);
         if !field.protected
             && !field.disabled
-            && !field.off
             && (api().g_variant_is_container)(value) != 0
             && (api().g_variant_n_children)(value) >= 3
         {
@@ -353,6 +394,12 @@ impl Request {
                 if let Ok(text) = CStr::from_ptr(data).to_str() {
                     if let Some(index) = utf16_index(text, caret) {
                         let (a, b) = text.split_at(index);
+                        if field.off {
+                            field.plain_report(a, caret, anchor);
+                            (api().g_variant_unref)(string);
+                            (api().g_variant_unref)(value);
+                            return;
+                        }
                         // A replacement yields intermediate delete and insert snapshots.
                         // Only the last one belongs to the next physical key.
                         // Pass more than a session keeps, so that it can see that
@@ -973,6 +1020,28 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescue_requires_the_latest_text_at_the_original_caret() {
+        let mut field = Context::default();
+        for c in "tieengs".chars() {
+            field.plain_key(Key::Char(c));
+        }
+        assert!(!field.confirmed_plain);
+        field.plain_report("tieengs tieengs", 15, 15);
+        assert!(field.confirmed_plain);
+        field.plain_report("tieengs", 7, 7);
+        assert!(!field.confirmed_plain);
+        assert!(field.session.prefix().is_empty());
+        for (left, caret, anchor) in [("tieengs", 7, 4), ("1234567", 7, 7), ("atieengs", 8, 8)] {
+            field.reset();
+            for c in "tieengs".chars() {
+                field.plain_key(Key::Char(c));
+            }
+            field.plain_report(left, caret, anchor);
+            assert!(!field.confirmed_plain);
+        }
+    }
 
     fn type_text(field: &mut Context, keys: &str) {
         for c in keys.chars() {

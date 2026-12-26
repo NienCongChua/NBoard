@@ -57,11 +57,11 @@ impl Composer {
                 if self.shown.ends_with(' ') {
                     commit = self.take();
                 }
-                self.input.press(key);
+                self.input.press_untrimmed(key);
                 true
             }
             Key::Char(' ') | Key::Backspace if composing => {
-                self.input.press(key);
+                self.input.press_untrimmed(key);
                 if self.input.prefix().is_empty() {
                     self.input.commit();
                 }
@@ -86,6 +86,17 @@ impl Composer {
                 false
             }
         };
+        if self.input.prefix().len() > crate::HISTORY {
+            if self.input.prefix().ends_with(' ') {
+                // A macro can be larger than the whole history. It is
+                // already finished, including its separator.
+                commit.push_str(self.input.prefix());
+                self.input.commit();
+            } else {
+                // Keep the editable tail of a long uninterrupted run.
+                self.input.trim(Some(&mut commit));
+            }
+        }
         self.shown.clear();
         self.shown.push_str(self.input.prefix());
         Step {
@@ -93,5 +104,39 @@ impl Composer {
             show: self.shown.clone(),
             consumed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn preedit_never_discards_an_uncommitted_prefix() {
+        let expansion = "đầu 🙂 ".repeat(120);
+        let mut settings = Settings::default();
+        settings.table.insert("abc".into(), expansion.clone());
+        let mut c = Composer {
+            input: Session::with(settings.into()),
+            ..Composer::default()
+        };
+        for n in [511, 512, 513, 1536] {
+            let keys = "b".repeat(n);
+            let mut got = String::new();
+            for k in keys.chars() {
+                let step = c.key(Key::Char(k));
+                got += &step.commit;
+                assert!(step.show.len() <= crate::HISTORY);
+            }
+            got += &c.key(Key::Break).commit;
+            assert_eq!(got, keys);
+        }
+        let mut got = String::new();
+        for k in "abc .".chars() {
+            got += &c.key(Key::Char(k)).commit;
+        }
+        got += &c.take();
+        assert_eq!(got, expansion + " .");
     }
 }

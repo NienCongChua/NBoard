@@ -419,13 +419,16 @@ impl Session {
         self.end_known = false;
         true
     }
-    fn trim(&mut self) {
+    fn trim(&mut self, overflow: Option<&mut String>) {
         if self.left.len() > HISTORY {
             let mut start = self.left.len() - HISTORY * 3 / 4;
             while !self.left.is_char_boundary(start) {
                 start += 1
             }
             self.replacement = self.replacement.map(|index| index.saturating_sub(start));
+            if let Some(commit) = overflow {
+                commit.push_str(&self.left[..start]);
+            }
             self.left.drain(..start);
             self.start_known = false;
         }
@@ -593,7 +596,7 @@ impl Session {
                 self.forget_spelling();
                 self.undo = None;
                 self.left.push(c);
-                self.trim();
+                self.trim(None);
             }
             Key::Backspace => {
                 self.forget_spelling();
@@ -1128,6 +1131,14 @@ impl Session {
     }
 
     pub fn press(&mut self, key: Key) -> Edit {
+        let edit = self.press_untrimmed(key);
+        self.trim(None);
+        edit
+    }
+
+    // Composer must commit overflow before trimming: unlike normal edits,
+    // its prefix is still the only copy of the uncommitted text.
+    fn press_untrimmed(&mut self, key: Key) -> Edit {
         if self.selection {
             self.clear();
             if let Key::Char(c) = key {
@@ -1270,7 +1281,6 @@ impl Session {
                 }
             }
         }
-        self.trim();
         edit
     }
 }
