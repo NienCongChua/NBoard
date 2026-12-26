@@ -103,13 +103,34 @@ struct Context {
     app: Option<String>,
     disabled: bool,
     protected: bool,
-    /// GTK counts characters, Qt counts UTF-16 units.
-    characters: bool,
     snapshot: Option<(String, String, bool)>,
     queue: Queue,
 }
 // The program behind each connection, by its unique bus name.
 static APPS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The process behind a name on the bus. Not for the thread of a filter.
+unsafe fn process(bus: P, name: &CStr) -> Option<u32> {
+    let answer = (api().g_dbus_connection_call_sync)(
+        bus,
+        c!("org.freedesktop.DBus"),
+        c!("/org/freedesktop/DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("GetConnectionUnixProcessID"),
+        (api().g_variant_new)(c!("(s)"), name.as_ptr()),
+        c!("(u)"),
+        0,
+        2000,
+        nil(),
+        nil(),
+    );
+    if answer.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    (api().g_variant_get)(answer, c!("(u)"), &mut pid);
+    (api().g_variant_unref)(answer);
+    Some(pid)
+}
 /// Ask the bus who `owner` is. Filters run on GIO's own thread, where a
 /// synchronous call would never see its answer.
 unsafe fn ask_app(bus: P, owner: &str) {
@@ -125,25 +146,9 @@ unsafe fn ask_app(bus: P, owner: &str) {
         let Ok(name) = CString::new(owner.as_str()) else {
             return;
         };
-        let answer = (api().g_dbus_connection_call_sync)(
-            bus as P,
-            c!("org.freedesktop.DBus"),
-            c!("/org/freedesktop/DBus"),
-            c!("org.freedesktop.DBus"),
-            c!("GetConnectionUnixProcessID"),
-            (api().g_variant_new)(c!("(s)"), name.as_ptr()),
-            c!("(u)"),
-            0,
-            2000,
-            nil(),
-            nil(),
-        );
-        if answer.is_null() {
+        let Some(pid) = process(bus as P, &name) else {
             return;
-        }
-        let mut pid = 0u32;
-        (api().g_variant_get)(answer, c!("(u)"), &mut pid);
-        (api().g_variant_unref)(answer);
+        };
         let app = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .and_then(|p| Some(p.file_name()?.to_str()?.to_owned()));
@@ -331,13 +336,7 @@ impl Request {
             };
             if !data.is_null() {
                 if let Ok(text) = CStr::from_ptr(data).to_str() {
-                    let index = if field.characters {
-                        let ends = text.char_indices().map(|(i, _)| i);
-                        ends.chain([text.len()]).nth(caret as usize)
-                    } else {
-                        utf16_index(text, caret)
-                    };
-                    if let Some(index) = index {
+                    if let Some(index) = utf16_index(text, caret) {
                         let (a, b) = text.split_at(index);
                         // A replacement yields intermediate delete and insert snapshots.
                         // Only the last one belongs to the next physical key.
@@ -410,13 +409,6 @@ unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
             id,
             Context {
                 owner: owner.into_owned(),
-                characters: has(c!("(s)")) && {
-                    let name = (api().g_variant_get_child_value)(req.args, 0);
-                    let text = (api().g_variant_get_string)(name, nil());
-                    let gtk = CStr::from_ptr(text).to_bytes().starts_with(b"gtk");
-                    (api().g_variant_unref)(name);
-                    gtk
-                },
                 ..Context::default()
             },
         );
@@ -496,6 +488,7 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
                     server
                         .fields
                         .retain(|_, f| f.owner.as_bytes() != CStr::from_ptr(id).to_bytes());
+                    gnome::gone(&CStr::from_ptr(id).to_string_lossy());
                     if let Ok(mut apps) = APPS.lock() {
                         if let Some(apps) = apps.as_mut() {
                             apps.remove(&*CStr::from_ptr(id).to_string_lossy());
@@ -505,6 +498,9 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
             }
         }
         return msg;
+    }
+    if kind == 1 && !name.is_null() && !from.is_null() && gnome::takes(msg) {
+        return gnome::filter(bus, msg, incoming, nil());
     }
     if kind != 1
         || path.is_null()
@@ -593,8 +589,46 @@ unsafe fn serve(address: &str) -> io::Result<P> {
     Ok(bus)
 }
 
+/// Be known on the session bus as well: the module for GTK 3 and 4 in newer
+/// versions of IBus gives no key to a service without its name there. Only a
+/// bus that runs already; another service that asks for the name gets it.
+unsafe fn announce() -> P {
+    let address = env::var("DBUS_SESSION_BUS_ADDRESS").ok().or_else(|| {
+        let path = format!("/run/user/{}/bus", getuid());
+        let found = fs::metadata(&path).is_ok();
+        found.then(|| format!("unix:path={path}"))
+    });
+    let Some(address) = address.and_then(|s| CString::new(s).ok()) else {
+        return nil();
+    };
+    let new = api().g_dbus_connection_new_for_address_sync;
+    let bus = new(address.as_ptr(), 9, nil(), nil(), nil());
+    if bus.is_null() {
+        return nil();
+    }
+    let answer = (api().g_dbus_connection_call_sync)(
+        bus,
+        c!("org.freedesktop.DBus"),
+        c!("/org/freedesktop/DBus"),
+        c!("org.freedesktop.DBus"),
+        c!("RequestName"),
+        (api().g_variant_new)(c!("(su)"), c!("org.freedesktop.IBus"), 1u32),
+        c!("(u)"),
+        0,
+        2000,
+        nil(),
+        nil(),
+    );
+    if !answer.is_null() {
+        (api().g_variant_unref)(answer);
+    }
+    bus
+}
+
 struct Private {
     dir: PathBuf,
+    /// The socket and the address, where a Snap may reach them too.
+    shared: Option<(PathBuf, PathBuf)>,
     bus: Option<Child>,
 }
 impl Drop for Private {
@@ -602,6 +636,10 @@ impl Drop for Private {
         if let Some(child) = &mut self.bus {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some((socket, address)) = &self.shared {
+            let _ = fs::remove_file(address);
+            let _ = fs::remove_file(socket);
         }
         for name in ["address", "pending", "bus.conf"] {
             let _ = fs::remove_file(self.dir.join(name));
@@ -652,6 +690,45 @@ fn directory(id: u32, nonce: u64) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     root.join(format!("nboard-qt-{id}-{nonce:x}"))
 }
+/// Where snapd lets programs reach an input method: its socket has to be at
+/// ~/.cache/ibus/dbus-* and its address in ~/.config/ibus/bus.
+fn shared(id: u32, nonce: u64) -> Option<(PathBuf, PathBuf)> {
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let plain = |s: &str| {
+        let good = |c: u8| c.is_ascii_alphanumeric() || b"/_-.".contains(&c);
+        s.len() < 50 && s.bytes().all(good)
+    };
+    if !home.is_absolute() || !home.to_str().is_some_and(plain) {
+        return None;
+    }
+    Some((
+        home.join(format!(".cache/ibus/dbus-nboard-{id}-{nonce:x}")),
+        home.join(format!(".config/ibus/bus/nboard-{id}-{nonce:x}")),
+    ))
+}
+/// Make the folders for them, and remove what a killed process left there.
+fn prepare(shared: &(PathBuf, PathBuf)) -> bool {
+    [&shared.0, &shared.1].into_iter().all(|path| {
+        let dir = path.parent().unwrap();
+        let made = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+        let own = dir.metadata().is_ok_and(|m| m.uid() == unsafe { getuid() });
+        for old in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = old.file_name();
+            let name = name.to_str().unwrap_or_default();
+            let rest = name.strip_prefix("dbus-").unwrap_or(name);
+            let id = rest
+                .strip_prefix("nboard-")
+                .and_then(|s| s.split('-').next());
+            if id.is_some_and(|id| !PathBuf::from("/proc").join(id).exists()) {
+                let _ = fs::remove_file(old.path());
+            }
+        }
+        made.is_ok() && own
+    })
+}
 fn login(pid: u32) -> io::Result<()> {
     let nonce = instance();
     let mut worker = Command::new(env::current_exe()?)
@@ -674,6 +751,8 @@ fn login(pid: u32) -> io::Result<()> {
                 m.is_dir() && m.uid() == unsafe { getuid() } && m.mode() & 0o077 == 0
             })
         {
+            let shared = shared(worker.id(), nonce).map(|(_, address)| address);
+            let path = shared.filter(|p| p.is_file()).unwrap_or(path);
             println!("{}", path.display());
             return Ok(());
         }
@@ -740,14 +819,20 @@ fn main() -> io::Result<()> {
     };
     let dir = directory(id, nonce);
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let mut guard = Private { dir, bus: None };
+    let shared = shared(id, nonce).filter(prepare);
+    let socket = (shared.as_ref()).map_or(dir.join("bus"), |(socket, _)| socket.clone());
+    let mut guard = Private {
+        dir,
+        shared,
+        bus: None,
+    };
     fs::write(guard.dir.join("bus.conf"), BUS)?;
     let mut daemon = Command::new("dbus-daemon");
     daemon
         .arg(format!("--config-file={}/bus.conf", guard.dir.display()))
         .arg("--nofork")
         .arg("--print-address=1")
-        .arg(format!("--address=unix:path={}/bus", guard.dir.display()))
+        .arg(format!("--address=unix:path={}", socket.display()))
         .stdout(Stdio::piped());
     // Linux PR_SET_PDEATHSIG protects against an orphaned private bus when
     // the session is terminated abruptly. Only async-signal-safe calls here.
@@ -767,25 +852,31 @@ fn main() -> io::Result<()> {
     let mut address = String::new();
     BufReader::new(guard.bus.as_mut().unwrap().stdout.take().unwrap()).read_line(&mut address)?;
     let address = address.trim();
+    gnome::serve_gtk()?;
     let connection = unsafe { serve(address)? };
-    let file = guard.dir.join("address");
-    fs::write(
-        guard.dir.join("pending"),
-        format!(
-            "IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={}\n",
-            std::process::id()
-        ),
-    )?;
+    let mut file = guard.dir.join("address");
+    let text = format!("IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={id}\n");
+    if let Some((_, address)) = &guard.shared {
+        fs::write(address, &text)?;
+    }
+    fs::write(guard.dir.join("pending"), &text)?;
     fs::rename(guard.dir.join("pending"), &file)?;
+    if let Some((_, address)) = &guard.shared {
+        file.clone_from(address);
+    }
     if let Some((path, inode)) = session {
-        // LightDM execs the desktop in its session shell's PID. Keep no
-        // connection to the real session bus and stop on logout or PID reuse.
+        // LightDM execs the desktop in its session shell's PID. Stop on
+        // logout or PID reuse, whatever becomes of the session bus.
+        let name = unsafe { announce() };
         while path.metadata().is_ok_and(|m| m.ino() == inode)
             && guard.bus.as_mut().unwrap().try_wait()?.is_none()
         {
             thread::sleep(Duration::from_secs(1));
         }
         unsafe {
+            if !name.is_null() {
+                (api().g_object_unref)(name);
+            }
             (api().g_object_unref)(connection);
         }
         return Ok(());

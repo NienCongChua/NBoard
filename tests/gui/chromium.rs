@@ -198,14 +198,22 @@ unsafe fn history_completion(d: P, window: usize) {
     address();
     key(d, 'd' as usize, false);
     sleep(350);
-    assert_eq!(selected_text(d), url, "missing inline completion");
+    // Vivaldi leaves out what is before and after the name.
+    let shown = selected_text(d);
+    let short = url.trim_start_matches("http://").trim_end_matches('/');
+    assert!(
+        shown == url || shown == short,
+        "inline completion {shown:?}"
+    );
     // Try both a long pause with the suggestion visible and an immediate
     // burst after it appears. Do not navigate to any of these strings.
     for (pause, rest, delay, want) in [
         (750, "daauf", 120, "đầu"),
         (55, "aauf \x08ds", 0, "đấu"),
         (120, "d", 0, "đ"),
-        (150, "\x08d", 0, "đ"),
+        // Backspace takes only the suggestion away. Vivaldi has none yet by
+        // then, and it takes the letter.
+        (150, "\x08d", 0, if shown == url { "đ" } else { "d" }),
     ] {
         address();
         key(d, 'd' as usize, false);
@@ -626,7 +634,7 @@ pub unsafe fn run(home: &std::path::Path) {
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
     let mut browser = Browser(
-        Command::new(env::var_os("NBOARD_TEST_BROWSER").unwrap_or_else(|| "chromium".into()))
+        Command::new(super::browser())
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",

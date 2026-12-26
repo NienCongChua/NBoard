@@ -61,6 +61,10 @@ pub unsafe fn run(home: &Path) {
     key(d, 0xff1b, false);
     thread::sleep(Duration::from_millis(500));
     XCloseDisplay(d);
+    if super::slow::wanted() {
+        super::slow::firefox(home, window, display);
+        return;
+    }
     browser(home, window, display, 3);
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");

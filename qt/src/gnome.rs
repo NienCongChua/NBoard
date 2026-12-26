@@ -13,8 +13,11 @@
 use super::*;
 use editing::Editor;
 use nboard::compose::{Composer, Step};
-use std::collections::VecDeque;
+use nboard::patience::Patience;
+use nboard::turn::{is_tab, tail, Turn};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::MutexGuard;
 
 #[allow(dead_code)]
@@ -64,6 +67,16 @@ const REFRESH: Duration = Duration::from_millis(15);
 /// How long the reports after Ctrl+A may belong to it.
 const SELECT: Duration = Duration::from_millis(150);
 
+/// An application that takes longer for a key is a slow one.
+const SLOW: Duration = Duration::from_millis(30);
+/// How long an edit that keeps the length may go without a new report. That
+/// of an application whose speed is not known yet, and of any.
+const EVEN: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(900)];
+
+/// The screen is locked: all that is typed now is a password. GNOME Shell says
+/// so of its field, but not again to an NBoard that was started since.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
 /// So many edits in a row may go wrong before the words are composed.
 const STRIKES: u8 = 2;
 
@@ -82,6 +95,8 @@ struct Field {
     /// GNOME Shell and GTK count characters, Qt counts UTF-16 units.
     utf16: bool,
     shell: bool,
+    /// It waits for the answer to a key before it does anything else.
+    prompt: bool,
     /// The bridge to X11 programs passes a key on before the text ahead of it.
     bridge: bool,
     editor: Editor,
@@ -97,6 +112,12 @@ struct Field {
     /// for a field that reports nothing itself, such as a terminal.
     left: Option<(String, u32, u32)>,
     protected: bool,
+    /// It shows dots instead of its text.
+    masked: bool,
+    /// What kind of field it is, as the client says it.
+    kind: (u32, u32),
+    /// Keys after Tab belong to another field.
+    turn: Turn,
     queue: VecDeque<Press>,
     deadline: Option<Instant>,
     /// The application has not reported the predicted text yet.
@@ -124,6 +145,13 @@ struct Field {
     /// The last edit kept the length of the text. Firefox does not notice
     /// such an edit and goes on reporting the text before it.
     even: bool,
+    /// Letters it has not reported yet, with no edit among them.
+    flying: Option<String>,
+    /// It was taken as done without a report: the old text means nothing.
+    assumed: bool,
+    /// How long it takes to report a key, and since when it is being asked.
+    pace: Patience,
+    asking: Option<Instant>,
     /// The next edit goes by the bytes of the text reported last.
     blind: bool,
     /// How often it was asked for its text, and whether it said anything.
@@ -145,6 +173,9 @@ struct Service {
     /// The clients on the session bus.
     guests: HashMap<String, u64>,
     fields: HashMap<String, Field>,
+    /// The guests that are Firefox or made from it. With this module of IBus
+    /// it tells an old text and deletes by that, so words are composed there.
+    gecko: HashSet<u64>,
     engine: String,
     off: bool,
 }
@@ -250,9 +281,30 @@ impl Field {
         }
     }
     unsafe fn answer(&self, press: Press, taken: bool) {
+        if press.msg.is_null() {
+            return;
+        }
         let body = (api().g_variant_new)(c!("(b)"), i32::from(taken));
         reply(self.bus, press.msg, self.sender(), body);
         (api().g_object_unref)(press.msg);
+    }
+    unsafe fn forward(&self, press: &Press) {
+        let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
+        self.signal(c!("ForwardKeyEvent"), body);
+    }
+    /// Answer the keys that have to wait, for an application that would
+    /// otherwise not tell what they wait for.
+    unsafe fn hurry(&mut self) {
+        for press in self.queue.iter_mut().filter(|p| !p.msg.is_null()) {
+            let body = (api().g_variant_new)(c!("(b)"), 1i32);
+            let sender = self
+                .peer
+                .as_ref()
+                .map_or(OWN.as_ptr(), |_| std::ptr::null());
+            reply(self.bus, press.msg, sender, body);
+            (api().g_object_unref)(press.msg);
+            press.msg = nil();
+        }
     }
     fn forget(&mut self) {
         self.editor.reset();
@@ -266,6 +318,8 @@ impl Field {
         self.asked = 0;
         self.heard = false;
         self.even = false;
+        self.assumed = false;
+        self.flying = Some(String::new());
         self.blind = false;
     }
     /// The time to wait for a report is over.
@@ -283,10 +337,19 @@ impl Field {
             self.give_up();
         } else if self.heard {
             if self.even && self.asked > 2 {
-                // What it still counts by has as many characters.
-                self.pending = false;
-                self.asked = 0;
-                self.heard = false;
+                // What it still counts by has as many characters. But a slow
+                // one that has yet to make the edit mixes it with the next.
+                let mut wait = self.pace.limit(Duration::ZERO, EVEN[0]);
+                if wait > SLOW {
+                    // It then does report the edit, and that ends this.
+                    wait = (wait * 3).min(EVEN[1]);
+                }
+                if self.last.map_or(true, |last| last.elapsed() >= wait) {
+                    self.pending = false;
+                    self.asked = 0;
+                    self.heard = false;
+                    self.assumed = true;
+                }
             } else if self.asked > 10 {
                 self.give_up();
             }
@@ -331,6 +394,8 @@ impl Field {
     unsafe fn ask(&mut self) {
         if self.asked > 0 {
             self.poke();
+        } else {
+            self.asking = Some(Instant::now());
         }
         self.asked += 1;
         self.until(self.patience());
@@ -375,6 +440,14 @@ impl Field {
             known && self.pending && (self.early && !new || self.editor.early(&text, cursor));
         known &= !self.early;
         let late = self.editor.echoes(&text, cursor, anchor);
+        if known && self.pending {
+            // Firefox may have been ready long before it was asked.
+            let since = if self.heard { self.last } else { self.asking };
+            if let Some(since) = since.filter(|_| self.asked > 0) {
+                self.pace.answered(since.elapsed());
+            }
+        }
+        let stale = self.heard && self.pending;
         self.heard = self.asked > 1;
         if known && self.pending && !self.heard {
             self.tells[usize::from(self.edit)] = true;
@@ -388,10 +461,18 @@ impl Field {
                 unsafe { self.until(patience) };
             }
         }
+        if known {
+            self.turn.answer(Instant::now());
+        }
+        self.turn.hear(&text, Instant::now());
         self.blind = false;
         self.shy &= !self.even;
         self.even &= !new;
         self.text = report;
+        self.assumed &= !new;
+        if self.assumed && !self.pending {
+            return self.deadline.is_none();
+        }
         if self.settle && !new {
             return self.deadline.is_none();
         }
@@ -403,6 +484,21 @@ impl Field {
             return self.deadline.is_none();
         }
         self.selecting = None;
+        if self.pending && !known && new && !late && !self.early && cursor == anchor {
+            // An answer to what was asked before these letters.
+            let mut limit = self.pace.limit(SLOW, SELECT * 3);
+            if stale {
+                // It said something old since then: it is behind.
+                limit = limit.max(Duration::from_secs(2));
+            }
+            let recent = self.last.is_some_and(|last| last.elapsed() < limit);
+            let flying = self.flying.as_ref().filter(|_| recent);
+            if let (Some((text, at, _)), Some(flying)) = (&self.text, flying) {
+                if self.editor.rebase(text, *at, flying) {
+                    return self.deadline.is_none();
+                }
+            }
+        }
         // Neither expected nor said before: something else changed the text.
         if known || !self.pending || (new && !late && !self.early) {
             self.give_up();
@@ -418,7 +514,9 @@ impl Field {
         self.asked = 0;
         self.heard = false;
         self.even = false;
+        self.assumed = false;
         self.blind = false;
+        self.flying = Some(String::new());
         if let Some((text, cursor, anchor)) = &self.text {
             self.editor.press_plain();
             self.editor.sync(text, *cursor, *anchor);
@@ -489,7 +587,8 @@ impl Field {
             // The first report after a change of the focus is still to come.
             self.selecting = Some(Instant::now());
         }
-        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || self.protected {
+        let secret = self.protected || self.masked || LOCKED.load(Ordering::Relaxed);
+        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || secret {
             return Some(false);
         }
         if sym == 32 && state & 13 == 4 {
@@ -514,6 +613,10 @@ impl Field {
             return Some(true);
         }
         let key = Key::from_sym(sym, state);
+        if self.turn.key(Instant::now()) {
+            self.editor.reset();
+            return Some(false);
+        }
         if *off {
             self.typed.observe(key);
             self.editor.press_plain();
@@ -579,6 +682,16 @@ impl Field {
             self.editor = before;
             return None;
         }
+        if is_tab((sym, state)) {
+            self.turn.leave(Some(tail(before.left())), Instant::now());
+        } else {
+            self.turn.send(Instant::now());
+        }
+        match (key, &mut self.flying) {
+            (Key::Char(c), Some(flying)) if action.forward && action.count == 0 => flying.push(c),
+            _ if typing => self.flying = None,
+            _ => self.flying = Some(String::new()),
+        }
         if typing {
             self.pending = true;
             self.settle = false;
@@ -586,7 +699,11 @@ impl Field {
             self.even = action.count > 0 && self.editor.length() == before.length();
         } else {
             self.settle = true;
-            self.until(SETTLE);
+            // The keys after Tab go out as they are. One that waits here while
+            // the field changes would be overtaken by the next.
+            if self.turn.tab.is_none() {
+                self.until(SETTLE);
+            }
         }
         Some(!action.forward)
     }
@@ -596,6 +713,7 @@ impl Field {
                 return;
             };
             self.typed_out = false;
+            let busy = self.pending || press.msg.is_null();
             let Some(mut taken) = self.press(press.sym, press.state, off) else {
                 self.queue.push_front(press);
                 return;
@@ -606,27 +724,43 @@ impl Field {
                 self.fresh = false;
             }
             if self.bridge && self.typed_out && !taken {
-                let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
-                self.signal(c!("ForwardKeyEvent"), body);
+                self.forward(&press);
                 taken = true;
             }
+            let busy = busy || self.typed_out;
+            taken |= self.prompt && self.relay(&press, taken, busy);
             self.answer(press, taken);
         }
+    }
+    /// An application that waits for the answer sees a key left to it before
+    /// the texts that were sent ahead of it. So send the key like those.
+    unsafe fn relay(&self, press: &Press, taken: bool, busy: bool) -> bool {
+        match Key::from_sym(press.sym, press.state) {
+            _ if taken => return true,
+            Key::Char(c) => self.commit(c.encode_utf8(&mut [0; 4])),
+            _ if busy => self.forward(press),
+            _ => return false,
+        }
+        true
     }
     /// The keyboard leaves this field: let the queued keys go untouched.
     unsafe fn flush(&mut self) {
         while let Some(press) = self.queue.pop_front() {
-            self.answer(press, false);
+            let taken = self.prompt && self.relay(&press, false, true);
+            self.answer(press, taken);
         }
         self.forget();
         if let Some(text) = self.text.take() {
             self.left = Some(text);
         }
         self.surrounding = false;
+        self.masked = false;
+        self.turn = Turn::default();
         self.mute = false;
         self.shy = false;
         self.answers = false;
         self.tells = [false; 2];
+        self.pace = Patience::default();
         self.ignored = None;
         self.strikes = 0;
         self.last = None;
@@ -777,6 +911,7 @@ unsafe fn properties(all: &mut Service, id: u64, path: &str, member: &str, args:
                     let (mut purpose, mut hints) = (0u32, 0u32);
                     (api().g_variant_get)(value, c!("(uu)"), &mut purpose, &mut hints);
                     protect(field, purpose, hints);
+                    field.drain(&mut all.off);
                 }
             }
             (api().g_variant_unref)(value);
@@ -794,9 +929,13 @@ fn protect(field: &mut Field, purpose: u32, hints: u32) {
         field.text = None;
     }
     field.protected = protected;
+    if field.kind != (purpose, hints) {
+        field.kind = (purpose, hints);
+        field.turn.tab = None;
+    }
 }
 
-unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
+unsafe fn surrounding(field: &mut Field, args: P, composed: bool) -> Option<bool> {
     let (mut value, mut cursor, mut anchor) = (nil(), 0u32, 0u32);
     (api().g_variant_get)(args, c!("(vuu)"), &mut value, &mut cursor, &mut anchor);
     let mut text = None;
@@ -809,6 +948,18 @@ unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
     }
     (api().g_variant_unref)(value);
     let text = text.filter(|_| !field.protected && !field.mute)?;
+    field.masked = nboard::masked(&text);
+    if composed && !field.masked {
+        return None;
+    }
+    if field.masked {
+        field.surrounding = true;
+        field.composer.forget();
+        field.preedit("");
+        field.forget();
+        field.text = None;
+        return Some(true);
+    }
     // Editable web pages end a line with a no-break space.
     let text = text.replace('\u{a0}', " ");
     let cursor = offset(&text, cursor, field.utf16)?;
@@ -844,6 +995,9 @@ unsafe fn call(
     let has = |ty: Str| !args.is_null() && (api().g_variant_is_of_type)(args, ty) != 0;
     match member {
         "CreateInputContext" => {
+            if let Some(name) = &peer {
+                recognize(bus, name.clone(), id);
+            }
             all.next += 1;
             let path = format!("/org/freedesktop/IBus/InputContext_{}", all.next);
             let client = strings(args).into_iter().next().unwrap_or_default();
@@ -854,6 +1008,7 @@ unsafe fn call(
                 path: CString::new(path.as_str()).unwrap_or_default(),
                 utf16: client.starts_with('Q'),
                 shell: client == "gnome-shell",
+                prompt: PROMPT.load(Ordering::Relaxed),
                 bridge: client == "xim",
                 editor: Editor::default(),
                 typed: Session::default(),
@@ -863,6 +1018,9 @@ unsafe fn call(
                 text: None,
                 left: None,
                 protected: false,
+                masked: false,
+                kind: (0, 0),
+                turn: Turn::default(),
                 queue: VecDeque::new(),
                 deadline: None,
                 pending: false,
@@ -877,6 +1035,10 @@ unsafe fn call(
                 tells: [false; 2],
                 edit: false,
                 even: false,
+                flying: Some(String::new()),
+                assumed: false,
+                pace: Patience::default(),
+                asking: None,
                 blind: false,
                 asked: 0,
                 heard: false,
@@ -915,6 +1077,10 @@ unsafe fn call(
         "ProcessKeyEvent" if has(c!("(uuu)")) => {
             let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
             (api().g_variant_get)(args, c!("(uuu)"), &mut sym, &mut code, &mut state);
+            let silent = state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym);
+            if field.prompt && silent {
+                return Ok(Some((api().g_variant_new)(c!("(b)"), 0i32)));
+            }
             field.queue.push_back(Press {
                 msg: (gio().g_object_ref)(msg),
                 sym,
@@ -922,10 +1088,14 @@ unsafe fn call(
                 state,
             });
             field.drain(off);
+            if field.prompt {
+                field.hurry();
+            }
             return Err(());
         }
         "SetSurroundingText" if has(c!("(vuu)")) => {
-            if surrounding(field, args) == Some(true) {
+            let composed = all.gecko.contains(&id);
+            if surrounding(field, args, composed) == Some(true) {
                 field.drain(off);
             }
         }
@@ -933,6 +1103,7 @@ unsafe fn call(
             let (mut purpose, mut hints) = (0u32, 0u32);
             (api().g_variant_get)(args, c!("(uu)"), &mut purpose, &mut hints);
             protect(field, purpose, hints);
+            field.drain(off);
         }
         // Also after a daemon was replaced, when the focus does not change.
         "SetCapabilities" if !field.surrounding => {
@@ -972,27 +1143,79 @@ unsafe fn guest(all: &mut Service, msg: P) -> Option<(u64, CString)> {
     });
     Some((id, peer))
 }
+/// Find out whether a guest is Firefox. The filter must not wait for the bus.
+fn recognize(bus: P, name: CString, id: u64) {
+    let bus = bus as usize;
+    std::thread::spawn(move || unsafe {
+        let Some(pid) = process(bus as P, &name) else {
+            return;
+        };
+        let maps = fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+        if maps.windows(10).any(|w| w == b"/libxul.so") {
+            if let Some(all) = service().as_mut() {
+                all.gecko.insert(id);
+                for field in all.fields.values_mut().filter(|f| f.owner == id) {
+                    if std::mem::take(&mut field.surrounding) {
+                        field.forget();
+                    }
+                }
+            }
+        }
+    });
+}
 unsafe fn leave(all: &mut Service, id: u64) {
+    all.gecko.remove(&id);
     all.fields.retain(|_, f| {
         if f.owner == id {
-            for press in f.queue.drain(..) {
+            for press in f.queue.drain(..).filter(|p| !p.msg.is_null()) {
                 (api().g_object_unref)(press.msg);
             }
         }
         f.owner != id
     });
 }
+/// GTK programs that use the service meant for Qt, as those in a Snap do.
+static PROMPT: AtomicBool = AtomicBool::new(false);
+pub fn serve_gtk() -> io::Result<()> {
+    let _ = GIO.set(unsafe { Api::load()? });
+    PROMPT.store(true, Ordering::Relaxed);
+    *service() = Some(Service {
+        off: !nboard::settings::starts_vietnamese(""),
+        ..Service::default()
+    });
+    std::thread::spawn(|| unsafe {
+        (gio().g_main_loop_run)((gio().g_main_loop_new)(nil(), 0));
+    });
+    Ok(())
+}
+/// Whether this call comes from such a program.
+pub unsafe fn takes(msg: P) -> bool {
+    let sender = CStr::from_ptr((api().g_dbus_message_get_sender)(msg)).to_string_lossy();
+    let member = CStr::from_ptr((api().g_dbus_message_get_member)(msg));
+    let new = member.to_bytes() == b"CreateInputContext" && {
+        let names = strings((api().g_dbus_message_get_body)(msg));
+        names.first().is_some_and(|name| name.starts_with("gtk"))
+    };
+    let guard = service();
+    let known = |all: &Service| all.guests.contains_key(&*sender);
+    new || guard.as_ref().is_some_and(known)
+}
+pub unsafe fn gone(name: &str) {
+    if let Some(all) = service().as_mut() {
+        if let Some(id) = all.guests.remove(name) {
+            leave(all, id);
+        }
+    }
+}
 unsafe extern "C" fn renamed(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
     if let [name, _, new] = strings(args).as_slice() {
-        if let Some(all) = service().as_mut().filter(|_| new.is_empty()) {
-            if let Some(id) = all.guests.remove(name) {
-                leave(all, id);
-            }
+        if new.is_empty() {
+            gone(name);
         }
     }
 }
 
-unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
+pub unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
     if incoming == 0 || (api().g_dbus_message_get_message_type)(msg) != 1 {
         return msg;
     }
@@ -1096,11 +1319,7 @@ fn address_files() -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
-    let machine = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-        .iter()
-        .find_map(|f| fs::read_to_string(f).ok())
-        .unwrap_or_default();
-    let machine = machine.trim();
+    let ids = machines(&["/var/lib/dbus/machine-id", "/etc/machine-id"]);
     let wayland = env::var("WAYLAND_DISPLAY").ok();
     let x11 = env::var("DISPLAY").ok().and_then(|d| {
         let (_, number) = d.rsplit_once(':')?;
@@ -1113,8 +1332,26 @@ fn address_files() -> Vec<PathBuf> {
     displays
         .into_iter()
         .filter(|d| !d.is_empty() && !d.contains('/'))
-        .map(|d| dir.join(format!("{machine}-unix-{d}")))
+        .flat_map(|d| {
+            let file = |id: &String| dir.join(format!("{id}-unix-{d}"));
+            ids.iter().map(file).collect::<Vec<_>>()
+        })
         .collect()
+}
+/// The names of this computer. libibus takes the first, but on a system that
+/// was upgraded or copied the two can differ, and other clients the second.
+fn machines(files: &[&str]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for file in files {
+        let id = fs::read_to_string(file).unwrap_or_default();
+        let id = id.trim();
+        let new = !id.is_empty() && !id.contains('/') && !ids.iter().any(|old| old == id);
+        ids.extend(new.then(|| id.to_owned()));
+    }
+    if ids.is_empty() {
+        ids.push("machine-id".to_owned());
+    }
+    ids
 }
 
 /// The displays of this session, for a start without their names: a
@@ -1175,6 +1412,56 @@ unsafe fn take_name(session: P, name: Str, replace: bool) -> bool {
     (api().g_variant_get)(answer, c!("(u)"), &mut code);
     (api().g_variant_unref)(answer);
     matches!(code, 1 | 4)
+}
+/// The screen was locked, or unlocked.
+unsafe extern "C" fn locked(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
+    if (api().g_variant_is_of_type)(args, c!("(b)")) != 0 {
+        let mut active = 0i32;
+        (api().g_variant_get)(args, c!("(b)"), &mut active);
+        LOCKED.store(active != 0, Ordering::Relaxed);
+        for field in service().iter_mut().flat_map(|all| all.fields.values_mut()) {
+            field.forget();
+            field.text = None;
+        }
+    }
+}
+unsafe fn watch_lock(session: P) {
+    const PATH: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"/org/gnome/ScreenSaver\0") };
+    const NAME: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"org.gnome.ScreenSaver\0") };
+    (gio().g_dbus_connection_signal_subscribe)(
+        session,
+        std::ptr::null(),
+        NAME.as_ptr(),
+        c!("ActiveChanged"),
+        PATH.as_ptr(),
+        std::ptr::null(),
+        0,
+        locked as P,
+        nil(),
+        nil(),
+    );
+    // The shell may wait for this process meanwhile, so another thread asks.
+    let session = session as usize;
+    thread::spawn(move || {
+        let answer = (api().g_dbus_connection_call_sync)(
+            session as P,
+            NAME.as_ptr(),
+            PATH.as_ptr(),
+            NAME.as_ptr(),
+            c!("GetActive"),
+            nil(),
+            std::ptr::null(),
+            2, // Do not start it.
+            5000,
+            nil(),
+            nil(),
+        );
+        if !answer.is_null() {
+            let none = std::ptr::null();
+            locked(nil(), none, none, none, none, answer, nil());
+            (api().g_variant_unref)(answer);
+        }
+    });
 }
 /// Another copy has the name now. As a service of its own this one is done.
 unsafe extern "C" fn lost(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
@@ -1250,13 +1537,17 @@ pub fn run() -> io::Result<()> {
             ..Service::default()
         });
         let id = std::process::id();
-        let dir = directory(id, instance());
+        let nonce = instance();
+        let dir = directory(id, nonce);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let shared = shared(id, nonce).filter(prepare);
+        let socket = (shared.as_ref()).map_or(dir.join("bus"), |(socket, _)| socket.clone());
         let _guard = Private {
             dir: dir.clone(),
+            shared,
             bus: None,
         };
-        let address = CString::new(format!("unix:path={}/bus", dir.display()))
+        let address = CString::new(format!("unix:path={}", socket.display()))
             .map_err(|_| io::Error::other("Invalid bus address"))?;
         let guid = (gio().g_dbus_generate_guid)();
         let server = (gio().g_dbus_server_new_sync)(address.as_ptr(), 0, guid, nil(), nil(), nil());
@@ -1290,6 +1581,7 @@ pub fn run() -> io::Result<()> {
         // it is taken: replace the owner, and let a newer NBoard replace this.
         let session = (gio().g_bus_get_sync)(2, nil(), nil());
         if !session.is_null() {
+            watch_lock(session);
             open_portal(session, true);
             take_name(session, c!("org.freedesktop.IBus"), true);
         }
@@ -1319,6 +1611,22 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(sockets(Some(dir)).is_empty());
         assert!(sockets(None).is_empty());
+    }
+
+    #[test]
+    fn every_name_of_the_computer_counts() {
+        let dir = env::temp_dir().join(format!("nboard-machine-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let files = [a.to_str().unwrap(), b.to_str().unwrap()];
+        assert_eq!(machines(&files), ["machine-id"]);
+        fs::write(&b, "new\n").unwrap();
+        assert_eq!(machines(&files), ["new"]);
+        fs::write(&a, "old\n").unwrap();
+        assert_eq!(machines(&files), ["old", "new"]);
+        fs::write(&a, "new").unwrap();
+        assert_eq!(machines(&files), ["new"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

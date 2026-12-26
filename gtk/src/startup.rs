@@ -124,6 +124,8 @@ pub(super) struct Startup {
     deadline: Cell<Option<Instant>>,
     document: Cell<bool>,
     pending: Cell<Option<Box<Pending>>>,
+    /// What was written last, until the field shows it.
+    written: Cell<Option<(String, Instant)>>,
 }
 
 impl Startup {
@@ -137,7 +139,34 @@ impl Startup {
             deadline: Cell::new(Self::chromium().then(|| Instant::now() + Duration::from_secs(2))),
             document: Cell::new(false),
             pending: Cell::new(None),
+            written: Cell::new(None),
         }
+    }
+
+    unsafe fn commit(&self, ctx: Ptr, input: Session) {
+        self.written
+            .set(Some((input.prefix().to_owned(), Instant::now())));
+        commit(ctx, input);
+    }
+
+    /// The field turned up right after a commit and does not show it yet. The
+    /// next letter would start a new word there.
+    pub(super) unsafe fn unseen(&self, s: &State) -> bool {
+        let Some((text, since)) = self.written.take() else {
+            return false;
+        };
+        let pending = self.pending.take();
+        let composing = pending.is_some();
+        self.pending.set(pending);
+        if composing || text.is_empty() || since.elapsed() > Duration::from_millis(400) {
+            return false;
+        }
+        let shown = accessible::focused(s).map(|field| field.shows(&text));
+        // Without a field the next burst goes the same way.
+        if shown == Some(false) {
+            self.written.set(Some((text, since)));
+        }
+        shown == Some(false)
     }
 
     pub(super) fn close(&self) {
@@ -157,6 +186,7 @@ impl Startup {
     // this burst. Never emit anything from a focus callback.
     pub(super) unsafe fn leave(&self, ctx: Ptr) {
         let pending = self.pending.take();
+        self.written.set(None);
         self.close();
         if let Some(mut p) = pending {
             if !ENABLED.load(Relaxed) || sensitive(ctx, nil()) || p.left.is_some() {
@@ -244,7 +274,7 @@ impl Startup {
                 let now = Instant::now();
                 if now >= p.deadline {
                     p.burst.input.press(key);
-                    commit(ctx, p.burst.input);
+                    self.commit(ctx, p.burst.input);
                 } else if let Some(completed) = p.burst.push(key, now) {
                     p.before = p
                         .anchor
@@ -253,9 +283,9 @@ impl Startup {
                     p.expected.clear();
                     p.expected.push_str(completed.prefix());
                     self.pending.set(Some(p));
-                    commit(ctx, completed);
+                    self.commit(ctx, completed);
                 } else if p.burst.full() {
-                    commit(ctx, p.burst.input);
+                    self.commit(ctx, p.burst.input);
                 } else if !p.burst.input.prefix().is_empty() {
                     self.pending.set(Some(p));
                 }
@@ -266,7 +296,7 @@ impl Startup {
                 Some(false)
             }
             _ => {
-                commit(ctx, p.burst.finish(key));
+                self.commit(ctx, p.burst.finish(key));
                 Some(false)
             }
         }
@@ -281,7 +311,7 @@ impl Startup {
                 self.pending.set(Some(p));
                 accessible::schedule(ctx, s, delay);
             } else {
-                commit(ctx, p.burst.input);
+                self.commit(ctx, p.burst.input);
             }
         }
     }

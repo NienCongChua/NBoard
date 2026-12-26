@@ -5,13 +5,14 @@ use crate::{
     keyboard::Layout,
 };
 use nboard::compose::Composer;
+use nboard::turn::{is_tab, tail, Turn};
 use nboard::Key;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::FromRawFd;
 use std::ptr::null_mut;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Obj = *mut c_void;
 type Str = *const c_char;
@@ -53,6 +54,7 @@ type Handler = unsafe extern "C" fn(Obj, Obj, u32, *const Message, *const Arg) -
 extern "C" {
     static wl_registry_interface: Interface;
     static wl_keyboard_interface: Interface;
+    static wl_callback_interface: Interface;
     fn wl_display_connect(name: Str) -> Obj;
     fn wl_display_dispatch(display: Obj) -> i32;
     fn wl_display_roundtrip(display: Obj) -> i32;
@@ -210,6 +212,52 @@ enum Event {
     Modifiers(u32, u32, u32, u32, u32),
 }
 
+/// Keys the compositor may not have taken. It drops what is sent for a field
+/// that lost the focus meanwhile: a key would be missing, and one that is never
+/// released stays down, so that the next press of it does nothing.
+#[derive(Default)]
+struct Way {
+    sent: std::collections::VecDeque<(Event, Instant)>,
+    lost: Vec<(Event, Instant)>,
+}
+impl Way {
+    /// The compositor has read everything up to the first of these.
+    fn arrived(&mut self) {
+        self.sent.pop_front();
+    }
+    fn is_key(event: Event) -> bool {
+        matches!(event, Event::Key(..))
+    }
+    /// The field is gone, with these keys still waiting for it.
+    fn leave(&mut self, waiting: impl Iterator<Item = Event>, now: Instant) {
+        self.lost.extend(self.sent.drain(..));
+        let waiting = waiting.filter(|e| Self::is_key(*e));
+        self.lost.extend(waiting.map(|e| (e, now)));
+    }
+    /// What the next field gets. A release always counts, a press only if the
+    /// focus moved on at once. No key stays down: between two fields KWin does
+    /// not send keys here, so its release may have passed unseen, and the key
+    /// would repeat for ever. A second release does nothing.
+    fn again(&mut self, now: Instant) -> Vec<Event> {
+        let soon = |t: Instant| now.saturating_duration_since(t) < Duration::from_millis(500);
+        let lost = std::mem::take(&mut self.lost).into_iter();
+        let mut keys: Vec<_> = lost
+            .filter(|(e, t)| matches!(e, Event::Key(_, _, _, 0)) || soon(*t))
+            .map(|(e, _)| e)
+            .collect();
+        for i in 0..keys.len() {
+            let Event::Key(serial, time, code, 1) = keys[i] else {
+                continue;
+            };
+            let up = |e: &Event| matches!(e, Event::Key(_, _, c, 0) if *c == code);
+            if !keys[i..].iter().any(up) {
+                keys.push(Event::Key(serial, time, code, 0));
+            }
+        }
+        keys
+    }
+}
+
 #[path = "kwin.rs"]
 mod kwin;
 
@@ -220,6 +268,10 @@ mod sway;
 mod v2;
 
 struct Input {
+    display: Obj,
+    way: Way,
+    /// Answers of the compositor for fields that are gone.
+    stale: usize,
     method: Obj,
     context: Obj,
     keyboard: Obj,
@@ -228,6 +280,8 @@ struct Input {
     serial: u32,
     protected: bool,
     terminal: bool,
+    /// It shows dots instead of its text.
+    masked: bool,
     /// Some text was reported in this field.
     reports: bool,
     /// Words went into this field, and it still reports none.
@@ -235,6 +289,8 @@ struct Input {
     /// The last word that was composed, until a report confirms it.
     word: String,
     moved: bool,
+    /// The application has told some text of this field.
+    heard: bool,
     /// A text-input-v2 client (Qt), which applies a deletion only together
     /// with text. KWin sends the language for these.
     whole: bool,
@@ -250,6 +306,7 @@ struct Input {
     aside: Aside,
     backspace: bool,
     kwin: Option<kwin::Queue>,
+    turn: Turn,
     eaten: std::collections::HashSet<u32>,
 }
 
@@ -260,8 +317,11 @@ fn allowed(hint: u32, purpose: u32) -> bool {
 const TERMINAL: u32 = 12;
 
 impl Input {
-    fn new(backspace: bool) -> Self {
+    fn new(display: Obj, backspace: bool) -> Self {
         Self {
+            display,
+            way: Way::default(),
+            stale: 0,
             method: null_mut(),
             context: null_mut(),
             keyboard: null_mut(),
@@ -270,10 +330,12 @@ impl Input {
             serial: 0,
             protected: true,
             terminal: false,
+            masked: false,
             reports: false,
             mute: false,
             word: String::new(),
             moved: false,
+            heard: false,
             whole: false,
             failed: false,
             composer: Composer::default(),
@@ -284,6 +346,7 @@ impl Input {
             aside: Aside::default(),
             backspace,
             kwin: None,
+            turn: Turn::default(),
             eaten: Default::default(),
         }
     }
@@ -298,18 +361,73 @@ impl Input {
             self.context = null_mut();
         }
         self.serial = 0;
+        self.turn.field();
+        self.stale += self.way.sent.len();
+        let waiting = self.kwin.iter().flat_map(|q| q.waiting_keys());
+        self.way.leave(waiting, Instant::now());
         if let Some(q) = &mut self.kwin {
             *q = kwin::Queue::default();
         }
         self.protected = true;
+        self.masked = false;
         self.eaten.clear();
         self.editor.focus();
         self.layout = Layout::default();
     }
 
+    /// Pass on what the field before did not get.
+    unsafe fn hand_over(&mut self) {
+        let lost = self.way.again(Instant::now());
+        if lost.is_empty() || self.kwin.is_none() {
+            return;
+        }
+        // KWin only takes keys while the keyboard is grabbed, and not every
+        // version can take it back before the field is left. If this one is for
+        // a password, its keys are passed on as they are.
+        if self.grab() < 0 {
+            return;
+        }
+        for event in lost {
+            self.forward(event);
+        }
+    }
+
+    unsafe fn grab(&mut self) -> i32 {
+        self.keyboard = wl_proxy_marshal_constructor_versioned(
+            self.context,
+            9,
+            &wl_keyboard_interface,
+            1,
+            null_mut::<c_void>(),
+        );
+        listen(
+            self.keyboard,
+            std::ptr::addr_of_mut!(*self).cast(),
+            keyboard,
+        )
+    }
+
+    /// Pass a key on as it is.
+    unsafe fn forward(&mut self, event: Event) {
+        let Event::Key(serial, time, code, pressed) = event else {
+            return;
+        };
+        wl_proxy_marshal(self.context, 10, serial, time, code, pressed);
+        let answer = wl_proxy_marshal_constructor_versioned(
+            self.display,
+            0,
+            &wl_callback_interface,
+            1,
+            null_mut::<c_void>(),
+        );
+        if listen(answer, std::ptr::addr_of_mut!(*self).cast(), arrived) >= 0 {
+            self.way.sent.push_back((event, Instant::now()));
+        }
+    }
+
     unsafe fn deliver(&mut self, event: Event) {
         match event {
-            Event::Key(serial, time, code, pressed) => {
+            Event::Key(_, time, code, pressed) => {
                 if self.key(code, pressed, time) {
                     return;
                 }
@@ -317,7 +435,7 @@ impl Input {
                     let mask = q.before_forward(self.layout.key(code));
                     self.tell(mask);
                 }
-                wl_proxy_marshal(self.context, 10, serial, time, code, pressed);
+                self.forward(event);
                 let mask = self.kwin.as_mut().and_then(|q| q.after_forward());
                 self.tell(mask);
             }
@@ -385,12 +503,14 @@ impl Input {
         }
         step.consumed
     }
-    unsafe fn commit(&self, text: &str) {
+    unsafe fn commit(&mut self, text: &str) {
+        self.turn.send(Instant::now());
         if let Ok(text) = CString::new(text) {
             wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
         }
     }
-    unsafe fn show(&self, text: &str) {
+    unsafe fn show(&mut self, text: &str) {
+        self.turn.send(Instant::now());
         let end = text.len() as u32;
         if let Ok(text) = CString::new(text) {
             wl_proxy_marshal(self.context, 3, 0u32, end, 5u32);
@@ -400,7 +520,8 @@ impl Input {
         }
     }
 
-    unsafe fn replace(&self, action: &Action, time: u32) -> bool {
+    unsafe fn replace(&mut self, action: &Action, time: u32) -> bool {
+        self.turn.send(Instant::now());
         if self.terminal {
             // A terminal hands the text to its program as it is.
             let all = "\x7f".repeat(action.count) + &action.text;
@@ -432,7 +553,7 @@ impl Input {
         if pressed == 0 {
             return self.eaten.remove(&code);
         }
-        if self.protected {
+        if self.protected || self.masked {
             return false;
         }
         let Some((sym, flags)) = self.layout.key(code) else {
@@ -460,7 +581,7 @@ impl Input {
             } else if self.kwin.is_some() && self.aside.asks() {
                 // Firefox reports late, or when text is committed.
                 let now = Instant::now();
-                self.late = Some(now + std::time::Duration::from_millis(1500));
+                self.late = Some(now + Duration::from_millis(1500));
                 // Qt always reports, though sometimes later than this. Only
                 // Konsole never does.
                 let soon = now + self.aside.patience(!self.mute);
@@ -477,6 +598,15 @@ impl Input {
                 self.aside.key(key);
                 return false;
             }
+            if self.turn.key(Instant::now()) {
+                self.editor.reset();
+                return false;
+            }
+            if is_tab((sym, flags)) && !self.terminal {
+                let known = self.heard && !self.composing();
+                let word = known.then(|| tail(self.editor.left()));
+                self.turn.leave(word, Instant::now());
+            }
             if self.mute && self.reports && matches!(key, Key::Char(_)) {
                 // Edit directly only within a word that is already there.
                 // The reports may stop at any time in such an application.
@@ -484,6 +614,9 @@ impl Input {
             }
             if self.composing() {
                 if self.composer.vim_command(key) || !self.compose(key) {
+                    if is_tab((sym, flags)) && self.heard {
+                        self.turn.leave(Some(&self.word), Instant::now());
+                    }
                     return false;
                 }
                 self.eaten.insert(code);
@@ -573,6 +706,23 @@ unsafe extern "C" fn registry(
     }
     0
 }
+/// The compositor has read the key that was sent before this question.
+unsafe extern "C" fn arrived(
+    state: Obj,
+    answer: Obj,
+    _: u32,
+    _: *const Message,
+    _: *const Arg,
+) -> i32 {
+    let im = &mut *state.cast::<Input>();
+    wl_proxy_destroy(answer);
+    if im.stale > 0 {
+        im.stale -= 1;
+    } else {
+        im.way.arrived();
+    }
+    0
+}
 unsafe extern "C" fn activation(
     state: Obj,
     _: Obj,
@@ -589,9 +739,11 @@ unsafe extern "C" fn activation(
         im.composer.forget();
         (im.reports, im.mute, im.composed) = (false, false, false);
         im.word.clear();
-        (im.failed, im.whole) = (false, false);
+        (im.failed, im.whole, im.heard) = (false, false, false);
         im.context = ctx;
-        return listen(ctx, state, context);
+        let result = listen(ctx, state, context);
+        im.hand_over();
+        return result;
     }
     if ctx == im.context {
         im.close();
@@ -616,7 +768,25 @@ unsafe extern "C" fn context(
             if let Ok(value) = CStr::from_ptr((*a).text).to_str() {
                 let cursor = (*a.add(1)).u;
                 let anchor = (*a.add(2)).u;
+                if !value.is_empty() {
+                    im.masked = nboard::masked(value);
+                }
+                if im.masked {
+                    let rest = im.composer.take();
+                    if !rest.is_empty() {
+                        im.show("");
+                        im.commit(&rest);
+                    }
+                    im.aside.clear();
+                    im.editor.reset();
+                    if let Some(q) = &mut im.kwin {
+                        q.reset();
+                    }
+                    return 0;
+                }
                 im.believe(value, cursor);
+                im.heard |= !value.is_empty();
+                im.turn.hear(value, Instant::now());
                 if im.late.is_some_and(|t| Instant::now() < t) {
                     im.aside.hear(value, cursor, anchor);
                     if let Some(action) = im.aside.finish(&mut im.editor) {
@@ -656,19 +826,13 @@ unsafe extern "C" fn context(
                     *q = kwin::Queue::default();
                 }
             } else if im.keyboard.is_null() {
-                im.keyboard = wl_proxy_marshal_constructor_versioned(
-                    ctx,
-                    9,
-                    &wl_keyboard_interface,
-                    1,
-                    null_mut::<c_void>(),
-                );
-                return listen(im.keyboard, state, keyboard);
+                return im.grab();
             }
         }
         5 => im.whole = true,
         4 => {
             im.serial = (*a).u;
+            im.turn.answer(Instant::now());
             if let Some(q) = &mut im.kwin {
                 q.commit(&mut im.editor);
             }
@@ -706,6 +870,9 @@ unsafe extern "C" fn keyboard(
         4 => Event::Modifiers(u(0), u(1), u(2), u(3), u(4)),
         _ => return 0,
     };
+    if let Event::Key(_, time, _, 1) = event {
+        im.turn.stamp(time, Instant::now());
+    }
     if let Some(q) = &mut im.kwin {
         q.push(event);
         let mask = q.released();
@@ -739,7 +906,7 @@ pub fn run() -> io::Result<()> {
             wl_display_disconnect(display);
             return result;
         }
-        let mut im = Input::new(backspace);
+        let mut im = Input::new(display, backspace);
         if kwin {
             im.kwin = Some(kwin::Queue::default());
         }
@@ -798,6 +965,31 @@ pub fn run() -> io::Result<()> {
     }
 }
 
+#[test]
+fn keys_for_a_field_that_is_gone_go_to_the_next() {
+    let key = |code, down| Event::Key(0, 0, code, down);
+    let codes = |way: &mut Way, now| {
+        let list = way.again(now).into_iter();
+        list.map(|e| match e {
+            Event::Key(_, _, code, down) => (code, down),
+            Event::Modifiers(..) => unreachable!(),
+        })
+        .collect::<Vec<_>>()
+    };
+    let now = Instant::now();
+    let mut way = Way::default();
+    way.sent.extend([(key(15, 1), now), (key(15, 0), now)]);
+    way.sent.push_back((key(50, 1), now));
+    way.arrived();
+    let mask = Event::Modifiers(0, 1, 0, 0, 0);
+    way.leave([mask, key(50, 0), key(30, 1)].into_iter(), now);
+    let soon = now + Duration::from_millis(100);
+    let all = [(15, 0), (50, 1), (50, 0), (30, 1), (30, 0)];
+    assert_eq!(codes(&mut way, soon), all);
+    assert!(codes(&mut way, soon).is_empty());
+    way.leave([key(30, 1), key(30, 0)].into_iter(), now);
+    assert_eq!(codes(&mut way, now + Duration::from_secs(2)), [(30, 0)]);
+}
 #[test]
 fn protected_fields_are_excluded() {
     for purpose in [2, 3, 4, 8, 9, 10, 11, 12, 999] {

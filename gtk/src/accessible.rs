@@ -466,6 +466,15 @@ impl Field {
                 ends_apart(found, text)
             }) == Some(true)
     }
+    /// The caret stands right after `text`, also within a word.
+    pub unsafe fn shows(&self, text: &str) -> bool {
+        let n = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+        let plain = |text: &str| text.replace('\u{a0}', " ");
+        self.caret >= n
+            && self.read(self.caret - n, self.caret, |found| {
+                plain(found) == plain(text)
+            }) == Some(true)
+    }
     pub unsafe fn sync(&self, s: &State, completion: Option<(i32, i32)>) {
         let suggested = completion.is_some() && completion == self.completion();
         if self.unresolved
@@ -536,15 +545,26 @@ impl Field {
             "atk_text_get_character_count",
             unsafe extern "C" fn(Ptr) -> i32
         )?;
-        if start != self.caret
-            || end <= start
-            || end != count(self.target)
-            || !Self::has_class(self.obj, "OmniboxViewViews")
-        {
+        if start != self.caret || end <= start || end != count(self.target) {
+            return None;
+        }
+        // The address bar of Vivaldi is a web page.
+        if Self::has_class(self.obj, "vivaldi-addressfield") {
+            return Some((start, end));
+        }
+        if !Self::is_view(self.obj, "OmniboxViewViews") {
             return None;
         }
         let parent = symbol!("atk_object_get_parent", unsafe extern "C" fn(Ptr) -> Ptr)?(self.obj);
-        (!parent.is_null() && Self::has_class(parent, "LocationBarView")).then_some((start, end))
+        (!parent.is_null() && Self::is_view(parent, "LocationBarView")).then_some((start, end))
+    }
+    /// Brave puts its name before the class of a view it extends.
+    unsafe fn is_view(obj: Ptr, class: &str) -> bool {
+        Self::attribute(obj, "class", |classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|c| c.strip_prefix("Brave").unwrap_or(c) == class)
+        })
     }
     unsafe fn set_range(&self, start: i32, end: i32) -> bool {
         symbol!(
@@ -1539,6 +1559,16 @@ impl Pending {
         if let Some(pos) = self.selecting {
             if !current.confirms(pos, self.end) {
                 self.ranged = None;
+                // A suggestion came up before the selection was made. It
+                // would stay behind the new text.
+                if let Some((from, to)) = current.completion() {
+                    if from == self.end && current.target == self.field.target {
+                        self.end = to;
+                        self.selecting = Some(self.start);
+                        self.since = Instant::now();
+                        return current.set_range(self.start, to);
+                    }
+                }
                 if (1..MAX_REPAIRS).contains(&self.repairs) && self.since.elapsed() > RANGE_LOST {
                     // The editor can miss the request of a repair. Asking
                     // for the same range again changes no text.
@@ -2088,6 +2118,27 @@ pub unsafe fn resume_after_boundary(ctx: Ptr) {
         0
     }
     g_timeout_add_full(0, 1, resume, g_object_ref(ctx), g_object_unref);
+}
+
+// The same for letters that wait for the field to show what is before them.
+pub unsafe fn resume_when_shown(ctx: Ptr) {
+    unsafe extern "C" fn resume(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        if s.busy.get() {
+            return 1;
+        }
+        if s.deferred.borrow().is_empty() {
+            return 0;
+        }
+        s.busy.set(true);
+        let wait = s.startup.unseen(s);
+        if !wait {
+            drain_chars(ctx, s);
+        }
+        s.busy.set(false);
+        i32::from(wait)
+    }
+    g_timeout_add_full(0, 4, resume, g_object_ref(ctx), g_object_unref);
 }
 
 #[repr(C)]

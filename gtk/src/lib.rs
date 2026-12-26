@@ -911,6 +911,15 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
     if pin {
         g_object_ref(ctx);
     }
+    if s.widget.get().is_null()
+        && ENABLED.load(Relaxed)
+        && !(0xffe1..=0xffee).contains(&sym)
+        && s.startup.unseen(s)
+        && wait_for_field(ctx, s, sym, flags)
+    {
+        s.busy.set(false);
+        return 1;
+    }
     if !s.deferred.borrow().is_empty() {
         accessible::drain_chars(ctx, s);
     }
@@ -939,6 +948,21 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         g_object_unref(ctx);
     }
     i32::from(consumed && !native)
+}
+// Keep a letter until the field shows the text before it. Backspace takes the
+// last one back.
+unsafe fn wait_for_field(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {
+    let mut chars = s.deferred.borrow_mut();
+    let waiting = !chars.is_empty();
+    match Key::from_sym(sym, flags) {
+        Key::Char(c) if c.is_ascii() => chars.push(c),
+        Key::Backspace if waiting => return chars.pop().is_some(),
+        _ => return false,
+    }
+    if !waiting {
+        accessible::resume_when_shown(ctx);
+    }
+    true
 }
 // Like GtkIMContextSimple, commit a printable key that has no modifier.
 unsafe fn commit_plain(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {

@@ -182,8 +182,10 @@ impl Layout {
         }
         write(&self.marker(), MARKER.as_bytes(), 0o600)?;
         write(&self.library(), &so, 0o755)?;
+        // GTK 2 takes GTK_IM_MODULE for one name, not for a list.
         let cache = format!(
-            "\"{}\"\n\"nboard\" \"NBoard Telex\" \"nboard\" \"\" \"vi\"\n\n",
+            "\"{}\"\n\"nboard\" \"NBoard Telex\" \"nboard\" \"\" \"vi\"\n\
+             \"nboard:ibus\" \"NBoard Telex\" \"nboard\" \"\" \"\"\n\n",
             self.library().display()
         );
         write(&self.base.join("immodules.cache"), cache.as_bytes(), 0o600)?;

@@ -1,6 +1,6 @@
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 CODE ?= code
-.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-repeat browser-suggest browser-plain typing-test wayland kwin sway sway-browser gnome portal compositors latency check bench install rollback uninstall vscode vscode-remove
+.PHONY: all test code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-repeat browser-suggest browser-plain typing-test wayland kwin sway sway-stall slow-firefox sway-browser gnome portal compositors latency check bench install rollback uninstall vscode vscode-remove
 all:
 	$(CARGO) build --offline --locked --workspace --release
 test:
@@ -49,6 +49,12 @@ kwin:
 	NBOARD_TEST_KWIN=1 $(MAKE) wayland
 sway:
 	NBOARD_TEST_SWAY=1 $(MAKE) integration
+sway-stall:
+	NBOARD_TEST_SWAY_STALL=1 $(MAKE) sway
+slow-firefox:
+	NBOARD_TEST_SLOW_FIREFOX=1 $(MAKE) sway
+	NBOARD_TEST_SLOW_FIREFOX=1 $(MAKE) kwin
+	NBOARD_TEST_SLOW_FIREFOX=1 $(MAKE) gnome
 sway-browser:
 	NBOARD_TEST_SWAY_BROWSER=1 $(MAKE) sway
 gnome:

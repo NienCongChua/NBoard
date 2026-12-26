@@ -131,20 +131,38 @@ struct Field {
     typed: Option<Instant>,
     patience: Patience,
     /// It was asked once whether it reports its text at all.
-    probed: bool,
+    probed: u8,
     /// It confirmed the last keys, so silence means that it is busy.
     steady: bool,
+    /// It fell silent and caught up later, and was not quick since.
+    late: bool,
     /// The text between the deletion and the insertion of an edit. Firefox
     /// can report it as if the user had changed something.
     halfway: Option<(String, u32, u32)>,
     length: usize,
+    /// When an edit went out, and the time until it is surely done: Firefox
+    /// lets the page handle the deletion and the insertion like two keys.
+    edited: Option<Instant>,
+    slow: Duration,
+    /// The text before that edit. A report that still shows it says nothing.
+    old: Option<(String, u32, u32)>,
     /// The report is outdated, but as long as the text really is.
     outdated: bool,
+    /// The compositor may have dropped the edit. The old text then is news.
+    doubt: bool,
+    lost: Option<Lost>,
+    /// The text before the caret when Enter or Tab went out. A word does not
+    /// go on after that, even if a slow application still shows it.
+    ended: Option<String>,
+    /// Letters typed since the last confirmed text, with no edit among them.
+    flying: Option<String>,
     /// The word before the caret when the last key arrived.
     before: String,
     aside: Aside,
     /// Convert what was typed while off from memory at this time.
     blind: Option<Instant>,
+    /// Keys went out before the one ahead of them was confirmed.
+    outrun: bool,
     /// The text as it is if the application inserts and does not delete.
     ignored: Option<(String, u32, u32)>,
     /// How many edits in a row were never confirmed, and how the words are
@@ -158,7 +176,108 @@ struct Field {
     repeat: Option<(u32, char, Instant)>,
     pending: Update,
 }
+/// The application fell silent. Keys go to it as they are, while the editor
+/// goes on with the text as it should be. An edit now would hit other letters.
+struct Lost {
+    /// The text it will have once it has caught up.
+    have: String,
+    /// The text of the old field, if Tab was pressed.
+    tab: Option<String>,
+    /// The last report shows `have`.
+    found: bool,
+    /// The text last changed then.
+    news: Instant,
+}
+impl Lost {
+    fn new(have: &str, tab: Option<String>) -> Self {
+        let (have, news) = (have.to_owned(), Instant::now());
+        Self {
+            have,
+            tab,
+            found: false,
+            news,
+        }
+    }
+    /// Whether an application with this text before the caret has caught up.
+    fn matches(&self, left: &str) -> bool {
+        // Web pages keep a space at the end as U+00A0.
+        let plain = |text: &str| text.replace('\u{a0}', " ");
+        let (left, have) = (plain(left), plain(&self.have));
+        let start = have.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
+        let end = &have[start..];
+        match &self.tab {
+            None => left.ends_with(end) && (!end.is_empty() || left.is_empty()),
+            Some(old) => {
+                let old = plain(old);
+                let common = common(&old, &left);
+                let same = !old.is_empty() && common * 2 >= old.len();
+                !end.is_empty() && left.ends_with(end) && !same
+                    || left.ends_with(&format!("\t{end}"))
+            }
+        }
+    }
+}
+/// How many bytes both begin with.
+fn common(a: &str, b: &str) -> usize {
+    let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
+    same.map(|(a, _)| a.len_utf8()).sum()
+}
+
 impl Field {
+    /// The application has caught up: what turns its text into the right one?
+    fn heal(&mut self) -> Option<Action> {
+        let have = self.lost.take()?.have;
+        self.late = true;
+        let want = self.editor.left();
+        let start = common(&have, want);
+        let (old, new) = (&have[start..], &want[start..]);
+        let count = old.chars().count();
+        if have == want || start == 0 && count > 32 || want.is_empty() {
+            return None;
+        }
+        let mut action = Action {
+            bytes: old.len(),
+            count,
+            text: new.to_owned(),
+            forward: false,
+        };
+        self.before.clear();
+        action.bytes = self.bytes(&action);
+        Some(action)
+    }
+    /// The text was another one than known, for instance because the page has
+    /// just emptied the field, and the letters typed since then come after it.
+    /// Returns whether some of them are still on their way.
+    fn follow(&mut self, text: &str, cursor: u32) -> bool {
+        let Some(typed) = self.flying.as_ref().filter(|typed| !typed.is_empty()) else {
+            return false;
+        };
+        let Some(lost) = &mut self.lost else {
+            return self.editor.rebase(text, cursor, typed);
+        };
+        if lost.tab.is_some() {
+            return false;
+        }
+        let left = text.get(..cursor as usize).unwrap_or_default();
+        let mut starts = typed.char_indices().map(|(i, _)| i);
+        let expected = starts.any(|i| {
+            let have = lost.have.strip_suffix(&typed[i..]);
+            have.is_some_and(|have| Lost::new(have, None).matches(left))
+        });
+        if expected {
+            return true;
+        }
+        let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
+        let done = ends.rfind(|&i| left.ends_with(&typed[..i])).unwrap_or(0);
+        let base = &left[..left.len() - done];
+        lost.have = base.to_owned() + typed;
+        self.editor.reset();
+        self.editor.sync(base, base.len() as u32, base.len() as u32);
+        for c in typed.chars() {
+            self.editor.press(Key::Char(c));
+        }
+        true
+    }
     /// Follow an edit until the application confirms it.
     fn expect(&mut self, count: usize, bytes: usize, text: &str) {
         self.halfway = self.seen.clone().and_then(|(mut s, at, anchor)| {
@@ -180,8 +299,25 @@ impl Field {
         let before = left.map_or(0, |s| s.chars().count());
         self.length = (before + text.chars().count()).saturating_sub(count);
         self.asked = 0;
-        self.ask = Some(Instant::now() + Duration::from_millis(12));
-        self.waiting = Some(Instant::now() + Duration::from_millis(300));
+        let now = Instant::now();
+        self.edited = Some(now);
+        self.flying = None;
+        self.old = self.seen.clone();
+        self.doubt = false;
+        self.slow = self.patience.usual().unwrap_or_default() * 5 / 2;
+        if self.late || self.slow > SLOWEST / 2 {
+            self.slow = SLOWEST / 2;
+        }
+        self.ask = Some(now + Duration::from_millis(12));
+        self.waiting = Some(now + self.slow + Duration::from_millis(300));
+    }
+    /// Whether to ask for the text before this key: at the start, and again
+    /// when there is some, as nothing is told about an empty field.
+    fn ask_text(&mut self) -> bool {
+        let first = self.probed == 0;
+        let ask = first || self.probed == 1 && !self.editor.left().is_empty();
+        self.probed += u8::from(ask);
+        ask
     }
     /// No report confirmed the last key in time.
     fn missed(&mut self) {
@@ -189,8 +325,17 @@ impl Field {
             let ignored = self.ignored.is_some() && self.seen == self.ignored;
             self.strikes = if ignored { STRIKES } else { self.strikes + 1 };
         }
-        self.editor.reset();
         self.steady = false;
+        self.outrun = false;
+        self.doubt = false;
+        if self.strikes >= STRIKES {
+            self.lost = None;
+        } else if self.lost.is_none() && !self.editor.left().is_empty() {
+            self.lost = Some(Lost::new(self.editor.left(), None));
+        }
+        if self.lost.is_none() {
+            self.editor.reset();
+        }
     }
     /// Edits go wrong here. Compose from the next word on.
     fn downgrade(&mut self, key: Key) {
@@ -223,6 +368,8 @@ impl Field {
     /// The report is not the expected text but as long as it, repeatedly.
     fn even(&self) -> bool {
         self.asked >= 3
+            && !self.doubt
+            && self.edited.map_or(true, |t| t.elapsed() >= self.slow)
             && self.seen.as_ref().is_some_and(|(s, at, anchor)| {
                 at == anchor
                     && s.get(..*at as usize)
@@ -253,14 +400,20 @@ impl Field {
             self.prompted = false;
             self.typed = None;
             self.patience = Patience::default();
-            self.probed = false;
+            self.probed = 0;
             self.ignored = None;
             self.strikes = 0;
             self.composer = None;
+            self.late = false;
             self.stale = false;
             self.steady = false;
             self.direct = false;
             self.repeat = None;
+            self.outrun = false;
+            self.doubt = false;
+            self.lost = None;
+            self.flying = Some(String::new());
+            self.ended = None;
         }
         if let Some(allowed) = change.allowed {
             self.allowed = allowed;
@@ -271,8 +424,15 @@ impl Field {
         let halfway =
             self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
         let listen = self.active && self.allowed;
+        let news = change.text.is_some() && change.text != self.seen;
+        // It is slow, but works through the keys that went ahead.
+        let behind = self.outrun
+            && change
+                .text
+                .as_ref()
+                .is_some_and(|(text, at, anchor)| self.editor.echoes(text, *at, *anchor));
         if change.text.is_some() {
-            if self.steady && change.text != self.seen {
+            if self.steady && news && !behind {
                 // Not busy, whatever the text is.
                 let soon = Instant::now() + Duration::from_millis(100);
                 self.waiting = self.waiting.map(|t| t.min(soon));
@@ -302,23 +462,97 @@ impl Field {
                 self.waiting = None;
             }
             self.surrounding = true;
+            if let Some(lost) = &mut self.lost {
+                if news {
+                    lost.news = Instant::now();
+                }
+                let single = cursor == anchor;
+                if news && single {
+                    self.follow(&text, cursor);
+                }
+                let Some(lost) = &mut self.lost else {
+                    return listen;
+                };
+                let left = text.get(..cursor as usize).unwrap_or_default();
+                lost.found = single && lost.matches(left);
+                // Or it did something else with the keys, and is done.
+                let idle = lost.news.elapsed() >= SLOWEST;
+                if !lost.found && !idle {
+                    return listen;
+                }
+                self.length = usize::MAX;
+                self.waiting = None;
+                self.refreshing = false;
+                self.outdated = false;
+                self.last_key = Some(Instant::now());
+                if !lost.found {
+                    self.lost = None;
+                    self.flying = Some(String::new());
+                    self.editor.reset();
+                    self.editor.sync(&text, cursor, anchor);
+                }
+                return listen;
+            }
+            let left = text.get(..cursor as usize).unwrap_or_default();
+            let ended = self.ended.as_ref().is_some_and(|old| {
+                !left.is_empty() && (old.starts_with(left) || left.ends_with(old.as_str()))
+            });
+            if ended && self.refreshing {
+                self.last_key = Some(Instant::now());
+                self.refreshing = false;
+                self.waiting = None;
+                self.editor.reset();
+                return listen;
+            }
+            if self.outdated && self.seen == self.old {
+                if self.refreshing {
+                    self.last_key = Some(Instant::now());
+                    self.refreshing = false;
+                    self.waiting = None;
+                } else if self.length != usize::MAX && self.even() {
+                    self.waiting = None;
+                }
+                return listen;
+            }
             if self.waiting.is_some()
                 && !self.refreshing
-                && (halfway || !change.external)
+                && (halfway || !change.external || behind)
                 && !self.editor.confirmed(&text, cursor, anchor)
             {
                 // Replacement may echo the deletion before the insertion.
                 if self.even() {
                     self.waiting = None;
                     self.outdated = true;
+                } else if news && behind {
+                    let soon = Instant::now() + EXTRA * 3;
+                    self.waiting = self.waiting.map(|t| t.max(soon));
                 }
+                return listen;
+            }
+            let recent = |t: Instant| Instant::now() < t + SLOWEST / 2;
+            if self.waiting.is_some_and(recent)
+                && !self.refreshing
+                && news
+                && cursor == anchor
+                && !self.editor.confirmed(&text, cursor, anchor)
+                && self.follow(&text, cursor)
+            {
+                let soon = Instant::now() + EXTRA * 3;
+                self.waiting = self.waiting.map(|t| t.max(soon));
+                self.outrun = true;
+                self.outdated = false;
                 return listen;
             }
             // An edit is reported by applications that say nothing about a
             // key. Only a key tells whether this one has to be asked.
             let plain_key = self.length == usize::MAX && !self.refreshing;
+            let sent = if plain_key { self.typed } else { self.edited };
+            if self.waiting.is_some() && sent.is_some_and(|t| t.elapsed() < EXTRA) {
+                self.late = false;
+            }
             if let Some(typed) = self.typed.take().filter(|_| plain_key) {
-                self.prompted = self.asked > 0;
+                // Firefox marks what it reports by itself.
+                self.prompted = self.asked > 0 && !change.external;
                 if !self.prompted {
                     self.patience.answered(typed.elapsed());
                 }
@@ -337,6 +571,8 @@ impl Field {
                 self.refreshing = false;
             }
             self.outdated = false;
+            self.outrun = false;
+            self.flying = Some(String::new());
             if self.blind.is_some() {
                 self.aside.hear(&text, cursor, anchor);
             }
@@ -354,8 +590,21 @@ enum Event {
 const TERMINAL: u32 = 13;
 /// So many edits in a row may stay unconfirmed.
 const STRIKES: u8 = 3;
+/// A terminal has drawn a picture after that, if the computer is not slow.
+const FRAME: Duration = Duration::from_millis(25);
+/// After this long the caret may have moved without a report.
+const PAUSE: Duration = Duration::from_millis(120);
+/// An application that takes this long may still be busy with older keys.
+const SLOW: Duration = Duration::from_millis(30);
+/// Nobody types on for so long without an answer.
+const SLOWEST: Duration = Duration::from_millis(1000);
 const HOLD: Duration = Duration::from_millis(600);
 const AGAIN: Duration = Duration::from_millis(40);
+/// A compositor that takes longer to answer was busy, perhaps with a picture.
+const BUSY: Duration = Duration::from_millis(20);
+/// What an application gets to answer after that, and how often.
+const EXTRA: Duration = Duration::from_millis(100);
+const EXTRAS: u8 = 6;
 /// When to ask for the text after a key, if another one waits for it.
 const ASK_LEAST: Duration = Duration::from_millis(3);
 const ASK_MOST: Duration = Duration::from_millis(25);
@@ -376,6 +625,8 @@ fn plain((text, cursor, anchor): (String, u32, u32)) -> (String, u32, u32) {
 #[derive(Default)]
 struct Pace {
     owed: u32,
+    /// The compositor has passed on the last key.
+    arrived: bool,
     /// Committed texts, which are answered too.
     texts: u32,
     sent: Option<Instant>,
@@ -386,10 +637,13 @@ struct Pace {
     /// A terminal answers once per frame, and foot drops text that crosses
     /// its answer on the way. So wait for more than one frame.
     frames: bool,
+    /// About the longest that such an answer took lately.
+    lag: Duration,
 }
 impl Pace {
     fn send(&mut self) {
         self.owed += 1;
+        self.arrived = false;
         self.sent = Some(Instant::now());
     }
     fn reply(&mut self, now: Instant) {
@@ -398,20 +652,31 @@ impl Pace {
             self.shared = Some(now);
             return;
         }
+        if let Some(sent) = self.sent.filter(|_| self.owed > 0) {
+            let lag = now.saturating_duration_since(sent);
+            self.lag = lag.max(self.lag * 3 / 4).min(FRAME * 10);
+        }
         self.replies |= self.owed > 0;
         self.owed = self.owed.saturating_sub(1);
         self.heard = Some(now);
     }
-    /// Until when text has to wait.
-    fn busy(&mut self, now: Instant) -> Option<Instant> {
+    /// Until when text has to wait, unless there is a reply before.
+    fn until(&self) -> Option<Instant> {
         let sent = self.sent.filter(|_| self.owed > 0)?;
-        let until = match self.heard.filter(|heard| *heard > sent) {
+        Some(match self.heard.filter(|heard| *heard > sent) {
             // One reply for several keys: this was probably the last.
-            Some(heard) => heard + Duration::from_millis(if self.frames { 25 } else { 15 }),
-            None if self.shared.is_some_and(|t| t > sent) => sent + Duration::from_millis(60),
+            Some(heard) if self.frames => heard + self.lag.max(FRAME),
+            Some(heard) => heard + Duration::from_millis(15),
+            None if self.replies && self.shared.is_some_and(|t| t > sent) => {
+                sent + Duration::from_millis(60)
+            }
             // It says nothing at all, like Chromium.
             None => sent + Duration::from_millis(if self.replies { 600 } else { 20 }),
-        };
+        })
+    }
+    /// The same, but giving up on the replies after that.
+    fn busy(&mut self, now: Instant) -> Option<Instant> {
+        let (sent, until) = (self.sent?, self.until()?);
         if now < until {
             return Some(until);
         }
@@ -438,8 +703,13 @@ struct Flight {
     held: bool,
     /// Pending until the compositor has read the commit.
     sync: Obj,
+    sent: Instant,
     /// The state changed before that.
     raced: bool,
+    /// The application told its text after that.
+    heard: bool,
+    /// How often it was asked to.
+    asked: u8,
     tries: u8,
     /// A key for the application, to follow the edit.
     key: Option<(u32, u32)>,
@@ -447,7 +717,19 @@ struct Flight {
 
 struct Client {
     flight: Option<Flight>,
-    /// Whether this compositor drops outdated commits, once known.
+    /// Pending until the compositor has read everything up to here. The
+    /// silence of an application means nothing before that.
+    pulse: Obj,
+    pulsed: Instant,
+    /// When the compositor was last asked and answered at once.
+    awake: Option<Instant>,
+    /// How often the current key was given more time.
+    extras: u8,
+    /// When Tab was passed on. The keys after it belong to the next field.
+    tabbed: Option<Instant>,
+    /// Whether this compositor drops outdated commits, once known. wlroots
+    /// does. Hyprland ignores the serial, and Smithay leaves the decision to
+    /// the application, which should take the text.
     strict: Option<bool>,
     browser: Option<Browser>,
     seat_name: Option<u32>,
@@ -509,12 +791,27 @@ unsafe extern "C" fn registry(
     0
 }
 
+fn strict(var: impl Fn(&str) -> String) -> Option<bool> {
+    let set = |names: &[&str]| names.iter().any(|name| !var(name).is_empty());
+    if set(&["SWAYSOCK", "LABWC_PID"]) {
+        return Some(true);
+    }
+    let desktop = var("XDG_CURRENT_DESKTOP");
+    let known = set(&["HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET"]);
+    (known || desktop.split(':').any(|name| name == "COSMIC")).then_some(false)
+}
+
 impl Client {
     fn new() -> Self {
         Self {
             flight: None,
+            pulse: null_mut(),
+            pulsed: Instant::now(),
+            tabbed: None,
+            awake: None,
+            extras: 0,
             // Without reported text there is no way to find out later.
-            strict: std::env::var_os("SWAYSOCK").map(|_| true),
+            strict: strict(|name| std::env::var(name).unwrap_or_default()),
             browser: None,
             seat_name: None,
             seat: null_mut(),
@@ -547,7 +844,10 @@ impl Client {
             before: self.field.seen.clone(),
             held: true,
             sync: null_mut(),
+            sent: Instant::now(),
             raced: false,
+            heard: false,
+            asked: 0,
             tries: 0,
             key: None,
         });
@@ -561,7 +861,18 @@ impl Client {
         self.start(0, text, CString::new(step.show).ok());
     }
     unsafe fn try_launch(&mut self) {
-        if self.field.surrounding || self.field.pace.busy(Instant::now()).is_none() {
+        let now = Instant::now();
+        let over = self.field.pace.until().is_some_and(|t| now >= t);
+        if !self.field.surrounding && !self.field.pace.arrived {
+            // Ask at once: an answer after the wait would start it anew.
+            if self.pulse.is_null() {
+                self.ping();
+            }
+            if over {
+                return;
+            }
+        }
+        if self.field.surrounding || self.field.pace.busy(now).is_none() {
             self.launch();
         }
     }
@@ -581,7 +892,10 @@ impl Client {
         wl_proxy_marshal(self.method, 3, self.field.serial);
         f.held = false;
         f.raced = false;
+        f.heard = false;
+        f.asked = 0;
         f.tries += 1;
+        f.sent = Instant::now();
         f.sync = wl_proxy_marshal_constructor_versioned(
             self.display,
             0,
@@ -614,6 +928,9 @@ impl Client {
         let Some(f) = &mut self.flight else { return };
         wl_proxy_destroy(f.sync);
         f.sync = null_mut();
+        let sent = f.sent;
+        self.answered(sent);
+        let Some(f) = &mut self.flight else { return };
         match (f.raced, self.strict) {
             (true, Some(true)) if f.tries < 50 => {
                 self.launch();
@@ -624,6 +941,7 @@ impl Client {
             }
             (true, None) if f.before.is_some() && self.field.waiting.is_some() => {
                 // Find out once: does the text change or not?
+                self.field.doubt = true;
                 self.field.waiting = Some(Instant::now() + Duration::from_millis(300));
             }
             _ => {
@@ -632,14 +950,135 @@ impl Client {
             }
         }
     }
+    unsafe fn ping(&mut self) {
+        let data = std::ptr::addr_of_mut!(*self).cast();
+        self.pulsed = Instant::now();
+        self.pulse = wl_proxy_marshal_constructor_versioned(
+            self.display,
+            0,
+            &wl_callback_interface,
+            1,
+            null_mut::<c_void>(),
+        );
+        if listen(self.pulse, data, pulsed) < 0 {
+            self.error = Some("Cannot follow the Wayland compositor");
+        }
+    }
+    /// The compositor has read what was sent at that time. If it was busy
+    /// until now, the application could not answer.
+    fn answered(&mut self, sent: Instant) {
+        let now = Instant::now();
+        let pace = &mut self.field.pace;
+        if !pace.arrived && pace.sent.is_some_and(|t| t <= sent) {
+            // The last key has only reached the application now.
+            pace.arrived = true;
+            pace.sent = pace.sent.map(|t| if now - t < BUSY { t } else { now });
+        }
+        if now - sent < BUSY {
+            self.awake = Some(sent);
+        } else if self.extras < EXTRAS {
+            self.extras += 1;
+            if let Some(until) = &mut self.field.waiting {
+                *until = (*until).max(now + EXTRA);
+            }
+        }
+    }
+    /// Only committed text has to wait for the keys before it. A key that is
+    /// passed on stays behind them anyway.
+    fn ahead(&self) -> bool {
+        let f = &self.field;
+        let Some(&Event::Key(_, code, down)) = self.queue.front() else {
+            return false;
+        };
+        let Some((sym, flags)) = self.layout.key(code) else {
+            return false;
+        };
+        let key = Key::from_sym(sym, flags);
+        if down == 0
+            || (0xffe1..=0xffee).contains(&sym)
+            || !matches!(key, Key::Char(_))
+            || f.length != usize::MAX
+            || !f.surrounding
+            || f.disabled
+            || f.refreshing
+            || f.selecting
+            || f.stale
+            || f.lost.is_some()
+            || f.composer.is_some()
+            || f.probe.is_some()
+            || f.last_key.map_or(true, |t| t.elapsed() >= PAUSE / 2)
+        {
+            return false;
+        }
+        let mut editor = f.editor.clone();
+        if editor.vim_command(key) {
+            return false;
+        }
+        let action = editor.press(key);
+        action.forward && action.count == 0 && action.text.is_empty()
+    }
+    /// Another field has the focus. The keys that still wait were meant for
+    /// the old one, unless they followed Tab: then they are passed on as they
+    /// are, as they would be without NBoard. A password misses none that way.
+    unsafe fn leave(&mut self, listening: bool) {
+        let followed = self.tabbed.take();
+        if followed.map_or(true, |t| t.elapsed() >= SLOWEST) || self.virtual_kb.is_null() {
+            self.queue.clear();
+        } else if !listening {
+            while let Some(event) = self.queue.pop_front() {
+                match event {
+                    Event::Key(time, code, 0) if self.held.contains(&code) => {
+                        self.forward(time, code, 0);
+                    }
+                    Event::Key(_, _, 0) => {}
+                    Event::Key(time, code, down) => self.forward(time, code, down),
+                    Event::Modifiers(d, l, k, g) => {
+                        self.layout.modifiers(d, l, k, g);
+                        wl_proxy_marshal(self.virtual_kb, 2, d, l, k, g);
+                    }
+                }
+            }
+        }
+    }
+    /// Pass on that keys came up. An application repeats a key by itself if
+    /// it only hears of that after the wait for something else.
+    unsafe fn let_go(&mut self) {
+        let mut i = 0;
+        while let Some(event) = self.queue.get(i) {
+            if let Event::Key(time, code, 0) = *event {
+                let key = self.layout.key(code);
+                let plain = key.is_some_and(|(sym, _)| !(0xffe1..=0xffee).contains(&sym));
+                if plain && self.held.contains(&code) {
+                    self.queue.remove(i);
+                    self.forward(time, code, 0);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    /// The time for an answer is over. Does that count?
+    unsafe fn late(&mut self) -> bool {
+        if self.awake.is_some_and(|t| t.elapsed() < BUSY) || self.extras >= EXTRAS {
+            return true;
+        }
+        if self.pulse.is_null() {
+            self.ping();
+        }
+        false
+    }
     /// A key waits for the last edit: ask for the text, less and less often.
     unsafe fn inquire(&mut self) {
         let now = Instant::now();
-        if self.field.surrounding && self.field.ask.is_some_and(|t| now >= t) {
+        if self.pulse.is_null()
+            && self.field.surrounding
+            && self.field.ask.is_some_and(|t| now >= t)
+        {
             self.field.asked += 1;
             self.field.ask = Some(now + Duration::from_millis(6 << self.field.asked.min(5)));
             wl_proxy_marshal(self.method, 0, name!(""));
             wl_proxy_marshal(self.method, 3, self.field.serial);
+            self.ping();
         }
     }
     /// Until when the next key, if it is text, waits for the caret.
@@ -684,11 +1123,12 @@ impl Client {
         }
         if self.flight.as_ref().is_some_and(|f| f.held) {
             let now = Instant::now();
-            return Some(self.field.pace.busy(now).unwrap_or(now));
+            let until = self.field.pace.until().unwrap_or(now);
+            return (now < until || self.pulse.is_null()).then_some(until);
         }
         let reading = self.flight.as_ref().is_some_and(|f| !f.sync.is_null());
         let waiting = self.field.waiting.filter(|_| !reading)?;
-        if self.queue.is_empty() && self.flight.is_none() {
+        if self.queue.is_empty() && self.flight.is_none() || !self.pulse.is_null() {
             return None;
         }
         let ask = self.field.ask.filter(|_| self.flight.is_none());
@@ -726,6 +1166,9 @@ impl Client {
             self.held.remove(&code);
         } else {
             self.held.insert(code);
+            if self.layout.key(code).is_some_and(is_tab) {
+                self.tabbed = Some(Instant::now());
+            }
             if !self.field.surrounding {
                 self.field.pace.send();
             }
@@ -807,6 +1250,7 @@ impl Client {
         }
     }
     unsafe fn drain(&mut self) {
+        self.let_go();
         self.convert();
         self.hold();
         if self.flight.as_ref().is_some_and(|f| f.held) {
@@ -817,23 +1261,62 @@ impl Client {
                 return;
             }
             // Still finding out whether the edit was dropped.
-            if self.field.waiting.is_some_and(|t| Instant::now() < t) {
-                return;
+            let before = f.before.clone().filter(|_| f.heard);
+            if let Some(until) = self.field.waiting {
+                if Instant::now() < until || !self.late() {
+                    return;
+                }
             }
-            if self.field.seen == f.before && self.field.waiting.is_some() {
+            // Never twice on a mere suspicion: that would delete other text.
+            if before.is_some() && self.field.seen == before && self.field.waiting.is_some() {
                 self.strict = Some(true);
+                self.field.doubt = false;
                 self.launch();
                 self.field.ask = Some(Instant::now() + Duration::from_millis(12));
                 self.field.waiting = Some(Instant::now() + Duration::from_millis(100));
                 return;
             }
-            self.settle();
-        }
-        while !self.queue.is_empty() && self.error.is_none() {
-            if let Some(deadline) = self.field.waiting {
-                if Instant::now() < deadline && self.queue.len() < 512 {
+            // No word from the application yet. An edit given up here is lost.
+            if let Some(f) = &mut self.flight {
+                let unsure = f.raced && f.before.is_some() && !f.heard;
+                if unsure && f.asked < 4 && self.field.waiting.is_some() {
+                    f.asked += 1;
+                    self.field.ask = Some(Instant::now());
+                    self.field.waiting = Some(Instant::now() + Duration::from_millis(100));
                     self.inquire();
                     return;
+                }
+            }
+            self.field.doubt = false;
+            self.settle();
+        }
+        let found = self.field.lost.as_ref().is_some_and(|lost| lost.found);
+        if found && self.field.waiting.is_none() {
+            if let Some(action) = self.field.heal() {
+                if let Ok(text) = CString::new(action.text.as_str()) {
+                    let field = &mut self.field;
+                    field.expect(action.count, action.bytes, &action.text);
+                    self.edit(action.bytes as u32, text);
+                    return;
+                }
+            }
+            if let Some((text, cursor, anchor)) = self.field.seen.clone().map(plain) {
+                self.field.editor.sync(&text, cursor, anchor);
+                self.field.flying = Some(String::new());
+            }
+        }
+        while !self.queue.is_empty() && self.error.is_none() {
+            let ahead = self.field.waiting.is_some() && self.ahead();
+            self.field.outrun |= ahead;
+            if let Some(deadline) = self.field.waiting.filter(|_| !ahead) {
+                if self.queue.len() < 512 {
+                    if Instant::now() < deadline {
+                        self.inquire();
+                        return;
+                    }
+                    if !self.late() {
+                        return;
+                    }
                 }
                 let silent = self.field.surrounding && self.field.asked == 0;
                 if silent && !self.field.refreshing && !self.field.selecting {
@@ -865,7 +1348,9 @@ impl Client {
             }
             match self.queue.pop_front() {
                 Some(Event::Key(time, code, down)) => {
+                    self.extras = 0;
                     self.dispatch_key(time, code, down);
+                    self.let_go();
                     if self.flight.is_some() {
                         return;
                     }
@@ -973,10 +1458,12 @@ impl Client {
                     && !self.field.direct
                     && self.browser.is_none()
                     && matches!(key, Key::Char(_))
-                    && !std::mem::replace(&mut self.field.probed, true)
+                    && self.field.ask_text()
                 {
                     self.queue.push_front(Event::Key(time, code, down));
                     self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
+                    // What it answers does not tell that it answers keys.
+                    self.field.pace.texts += 1;
                     wl_proxy_marshal(self.method, 0, name!(""));
                     wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
@@ -995,11 +1482,12 @@ impl Client {
                         }
                     }
                 }
-                let paused = self
-                    .field
-                    .last_key
-                    .replace(Instant::now())
-                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+                let last = self.field.last_key.replace(Instant::now());
+                let paused = last.map_or(true, |t| t.elapsed() >= PAUSE);
+                let rested = last.map_or(true, |t| t.elapsed() >= SLOWEST);
+                if rested && self.field.lost.take().is_some() {
+                    self.field.editor.reset();
+                }
                 if paused
                     && !self.field.surrounding
                     && !self.field.selecting
@@ -1041,7 +1529,49 @@ impl Client {
                 self.field.selecting = key == Key::Select;
                 let moves = !matches!(key, Key::Char(_) | Key::Backspace);
                 self.field.stale |= moves;
+                let left = self.field.editor.left();
+                self.field.ended = (key == Key::Break).then(|| left.to_owned());
                 self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
+                let usual = self.field.patience.usual().unwrap_or_default();
+                let slow = self.field.lost.is_some() || usual >= SLOW;
+                if is_tab((sym, flags)) && slow && self.field.surrounding {
+                    let old = self.field.seen.as_ref();
+                    let old = old.and_then(|(s, at, _)| s.get(..*at as usize));
+                    let old = old.unwrap_or_default().to_owned();
+                    self.field.lost = Some(Lost::new("", Some(old)));
+                    self.field.editor.reset();
+                    self.forward(time, code, down);
+                    return;
+                }
+                match (key, &mut self.field.flying) {
+                    (Key::Char(c), Some(flying)) => flying.push(c),
+                    (Key::Char(_) | Key::Backspace, _) => self.field.flying = None,
+                    _ => self.field.flying = Some(String::new()),
+                }
+                match (&mut self.field.lost, key) {
+                    (Some(lost), Key::Char(c)) => lost.have.push(c),
+                    (Some(lost), Key::Backspace) => drop(lost.have.pop()),
+                    (lost, _) => {
+                        if lost.take().is_some() {
+                            self.field.editor.reset();
+                        }
+                    }
+                }
+                if let Some(lost) = &mut self.field.lost {
+                    lost.found = false;
+                    let now = Instant::now();
+                    // Ever longer, or a report always lacks the latest key.
+                    let typed = lost.have.chars().count().min(5) as u32;
+                    let least = Duration::from_millis(100) * typed.max(1);
+                    self.field.editor.press(key);
+                    self.field.length = usize::MAX;
+                    self.field.asked = 0;
+                    self.field.ask = Some(now + ASK_LEAST);
+                    let wait = (usual * 3).max(least).min(SLOWEST / 2);
+                    self.field.waiting = Some(now + wait);
+                    self.forward(time, code, down);
+                    return;
+                }
                 let left = self.field.editor.left();
                 let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
@@ -1072,8 +1602,9 @@ impl Client {
                     let now = Instant::now();
                     // Once it has to be asked, the time does not start anew.
                     let slow = self.field.steady && self.field.prompted;
-                    let ms = if slow { 600 } else { 100 };
-                    self.field.waiting = Some(now + Duration::from_millis(ms));
+                    let ms = Duration::from_millis(if slow { 600 } else { 100 });
+                    let usual = self.field.patience.usual().unwrap_or_default();
+                    self.field.waiting = Some(now + ms.max((usual * 3).min(SLOWEST)));
                     self.field.typed = Some(now);
                     let ask = if self.field.prompted {
                         ASK_LEAST
@@ -1145,6 +1676,15 @@ unsafe extern "C" fn synced(data: Obj, sync: Obj, _: u32, _: *const Message, _: 
     0
 }
 
+unsafe extern "C" fn pulsed(data: Obj, sync: Obj, _: u32, _: *const Message, _: *const Arg) -> i32 {
+    let c = &mut *data.cast::<Client>();
+    wl_proxy_destroy(sync);
+    c.pulse = null_mut();
+    c.answered(c.pulsed);
+    c.drain();
+    0
+}
+
 unsafe extern "C" fn method(
     data: Obj,
     im: Obj,
@@ -1178,19 +1718,23 @@ unsafe extern "C" fn method(
         5 => {
             let refocused = next.activation.is_some();
             if refocused {
-                c.queue.clear();
                 c.land();
             }
             if let Some(f) = &mut c.flight {
                 f.raced |= !f.sync.is_null();
+                f.heard |= f.sync.is_null() && c.field.pending.text.is_some();
             }
             let listening = c.field.done();
+            if refocused {
+                c.leave(listening);
+            }
             if refocused && listening && !c.field.terminal && super::sway::in_terminal() {
                 c.field.terminal = true;
                 c.field.pace.frames = true;
                 c.field.direct = true;
             }
-            let sent = |f: &Flight| !f.held && f.sync.is_null();
+            let seen = &c.field.seen;
+            let sent = |f: &Flight| !f.held && f.sync.is_null() && f.before != *seen;
             if c.field.waiting.is_none() && c.flight.as_ref().is_some_and(sent) {
                 // Applied although the state had changed.
                 c.strict = Some(false);
@@ -1371,7 +1915,7 @@ pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> 
     let c = &mut client;
     c.release();
     c.drop_keyboard();
-    for proxy in [c.method, c.manager, c.vk_manager, c.seat, reg] {
+    for proxy in [c.pulse, c.method, c.manager, c.vk_manager, c.seat, reg] {
         if !proxy.is_null() {
             wl_proxy_destroy(proxy);
         }
@@ -1402,6 +1946,17 @@ mod tests {
         assert!(sole(&runtime, "wayland-2").is_ok());
         drop(first);
         assert!(sole(&runtime, "wayland-1").is_ok());
+    }
+    #[test]
+    fn only_wlroots_drops_outdated_commits() {
+        let with = |set: &'static str, value: &'static str| {
+            strict(move |name| if name == set { value } else { "" }.into())
+        };
+        assert_eq!(with("SWAYSOCK", "/run/sway"), Some(true));
+        assert_eq!(with("LABWC_PID", "5"), Some(true));
+        assert_eq!(with("NIRI_SOCKET", "/run/niri"), Some(false));
+        assert_eq!(with("XDG_CURRENT_DESKTOP", "COSMIC"), Some(false));
+        assert_eq!(with("XDG_CURRENT_DESKTOP", "river"), None);
     }
     #[test]
     fn privacy_is_applied_before_surrounding_text() {
@@ -1458,6 +2013,13 @@ mod tests {
         assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(60)));
         assert!(pace.busy(sent + ms(60)).is_none());
         assert!(pace.replies);
+        // One that never answers keys only answers the text.
+        pace.replies = false;
+        pace.texts = 1;
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(1));
+        assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(20)));
     }
 
     #[test]
@@ -1531,6 +2093,103 @@ mod tests {
         assert!(field.done());
         assert!(field.waiting.is_none());
         assert_eq!(field.editor.press(Key::Char('s')).text, "ấu");
+    }
+
+    #[test]
+    fn a_silent_application_is_put_right_once_it_has_caught_up() {
+        let report = |field: &mut Field, text: &str| {
+            field.pending.text = Some((text.into(), text.len() as u32, text.len() as u32));
+            assert!(field.done());
+            field.lost.as_ref().is_some_and(|lost| lost.found)
+        };
+        let mut field = Field {
+            pending: activation("nói đuo", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        assert_eq!(field.editor.press(Key::Char('w')).text, "ơ");
+        field.missed();
+        for c in "cj".chars() {
+            field.editor.press(Key::Char(c));
+            field.lost.as_mut().unwrap().have.push(c);
+        }
+        // From before the last keys: an edit would hit other letters.
+        assert!(!report(&mut field, "nói đuo"));
+        assert!(!report(&mut field, "nói đuơc"));
+        assert!(report(&mut field, "nói đuơcj"));
+        let action = field.heal().unwrap();
+        assert_eq!(
+            (action.count, action.bytes, action.text.as_str()),
+            (4, 5, "ược")
+        );
+        // The next edit takes long as well: "ơ" is as long as the "o" that
+        // the application still shows, and that does not mean it is done.
+        field.editor.press(Key::Char(' '));
+        report(&mut field, "nói được o");
+        assert_eq!(field.editor.press(Key::Char('w')).text, "ơ");
+        field.expect(1, 1, "ơ");
+        field.asked = 3;
+        field.edited = Some(Instant::now() - Duration::from_millis(250));
+        report(&mut field, "nói được o");
+        assert!(field.waiting.is_some());
+        report(&mut field, "nói được ơ");
+        assert!(field.waiting.is_none());
+    }
+
+    #[test]
+    fn a_text_from_before_the_letters_does_not_undo_them() {
+        let report = |field: &mut Field, text: &str| {
+            field.pending.text = Some((text.into(), text.len() as u32, text.len() as u32));
+            assert!(field.done());
+        };
+        let typed = |field: &mut Field, c| {
+            field.editor.press(Key::Char(c));
+            field.flying.as_mut().unwrap().push(c);
+            field.length = usize::MAX;
+            field.waiting = Some(Instant::now() + Duration::from_millis(100));
+        };
+        let mut field = Field {
+            pending: activation("chào", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        // Enter sends it, but the page is slow and still shows it.
+        field.ended = Some("chào".into());
+        field.refreshing = true;
+        field.waiting = Some(Instant::now());
+        report(&mut field, "chào");
+        assert!(field.waiting.is_none() && field.editor.left().is_empty());
+        for c in "cha".chars() {
+            typed(&mut field, c);
+        }
+        field.pending.external = true;
+        report(&mut field, "");
+        assert_eq!(field.editor.left(), "cha");
+        field.pending.external = true;
+        report(&mut field, "ch");
+        assert_eq!(field.editor.left(), "cha");
+        assert!(field.waiting.is_some());
+        report(&mut field, "cha");
+        assert!(field.waiting.is_none());
+        // The same once it was given up to be answered in time.
+        for c in " nha".chars() {
+            typed(&mut field, c);
+        }
+        field.missed();
+        report(&mut field, "Anh ");
+        assert_eq!(field.lost.as_ref().unwrap().have, "Anh nha");
+        assert_eq!(field.editor.left(), "Anh nha");
+    }
+
+    #[test]
+    fn after_tab_the_old_field_does_not_count() {
+        let mut lost = Lost::new("m", Some("một năm".into()));
+        assert!(!lost.matches("một năm"));
+        assert!(lost.matches("m"));
+        assert!(lost.matches("một năm\tm"));
+        lost.have.clear();
+        assert!(!lost.matches("một năm"));
+        assert!(!lost.matches(""));
     }
 
     #[test]

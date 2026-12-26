@@ -133,9 +133,16 @@ pub(super) struct Queue {
     sent: [u32; 4],
     /// A terminal is still busy with a key that is not text.
     settle: Option<Instant>,
+    /// The text before the caret when Enter or Tab went out. A word does not
+    /// go on after that, even if a slow application still shows it.
+    ended: Option<String>,
 }
 
 impl Queue {
+    pub(super) fn waiting_keys(&self) -> impl Iterator<Item = Event> + '_ {
+        self.events.iter().copied()
+    }
+
     pub(super) fn push(&mut self, event: Event) {
         if let Event::Modifiers(..) = event {
             self.real = Some(event);
@@ -370,6 +377,18 @@ impl Queue {
             self.last_key = Some(Instant::now());
             self.refreshing = false;
             self.silent = false;
+            let left = text.get(..cursor as usize).unwrap_or_default();
+            let old = self.ended.take();
+            if old.is_some_and(|old| {
+                !left.is_empty() && (old.starts_with(left) || left.ends_with(old.as_str()))
+            }) {
+                editor.reset();
+                self.deadline = None;
+                self.insertion = None;
+                self.confirmed = None;
+                self.refreshed = true;
+                return;
+            }
         }
         self.deadline = None;
         self.insertion = None;
@@ -419,6 +438,7 @@ impl Queue {
             editor.press(Key::Select);
         }
         self.selecting = key == Key::Select;
+        self.ended = (key == Key::Break).then(|| editor.left().to_owned());
         self.empty_since = None;
         if !matches!(key, Key::Char(_) | Key::Backspace) {
             self.confirmed = None;
@@ -560,6 +580,14 @@ impl Input {
             }
             let direct = self.terminal || self.composing();
             let q = self.kwin.as_mut()?;
+            if let Some(Event::Key(_, _, _, 0)) = q.events.front() {
+                // Nothing has to be known for a release, and a late one may
+                // miss the field.
+                if let Some(event) = q.events.pop_front() {
+                    self.deliver(event);
+                }
+                continue;
+            }
             if let Some(release) = q.take_backspace_release() {
                 self.deliver(release);
                 continue;
@@ -606,11 +634,32 @@ impl Input {
                         q.moving();
                     }
                 }
+                let (mut enter, mut letter) = (false, false);
+                if let Event::Key(_, _, code, 1) = event {
+                    let key = self.layout.key(code);
+                    let key = key.map(|(sym, flags)| Key::from_sym(sym, flags));
+                    enter = key == Some(Key::Break);
+                    letter = matches!(key, Some(Key::Char(_)));
+                }
                 self.deliver(event);
+                if let Some(q) = self.kwin.as_mut().filter(|_| enter || letter) {
+                    let word = self.word.trim();
+                    q.ended = (enter && !word.is_empty()).then(|| word.to_owned());
+                }
                 continue;
             }
             if q.doubtful(now) {
                 wl_proxy_marshal(self.context, 1, self.serial, name!(""));
+            }
+            if self.turn.pending(now) {
+                q.deadline = None;
+                q.refreshing = false;
+                q.search = None;
+                q.confirmed = None;
+                q.insertion = None;
+                let event = q.events.pop_front()?;
+                self.deliver(event);
+                continue;
             }
             let edited = q.insertion.is_some() || (q.typing && !q.refreshing);
             let expected = q.deadline.is_some();
@@ -628,11 +677,12 @@ impl Input {
             }
             let event = q.events.pop_front()?;
             let key = match event {
-                Event::Key(_, _, code, 1) if !self.protected && !self.disabled => self
-                    .layout
-                    .key(code)
-                    .filter(|(s, _)| !(0xffe1..=0xffee).contains(s))
-                    .map(|(sym, flags)| Key::from_sym(sym, flags)),
+                Event::Key(_, _, code, 1) if !(self.protected || self.masked || self.disabled) => {
+                    self.layout
+                        .key(code)
+                        .filter(|(s, _)| !(0xffe1..=0xffee).contains(s))
+                        .map(|(sym, flags)| Key::from_sym(sym, flags))
+                }
                 _ => None,
             };
             q.careful = self.mute;
@@ -719,6 +769,24 @@ mod tests {
         q.update("", 0, 0);
         q.commit(&mut e);
         assert!(q.prepare(&mut e, a, later + PAUSE));
+    }
+
+    #[test]
+    fn a_word_does_not_go_on_after_enter() {
+        let mut e = Editor::default();
+        let mut q = Queue::default();
+        let (a, x) = (Key::Char('a'), Key::Char('x'));
+        assert!(q.prepare(&mut e, a, Instant::now()));
+        q.update("chào a", 7, 7);
+        q.commit(&mut e);
+        assert!(!q.prepare(&mut e, Key::Break, Instant::now()));
+        e.press(Key::Break);
+        // The page sends the line, but is slow and still shows it.
+        assert!(q.prepare(&mut e, x, Instant::now()));
+        q.update("chào a", 7, 7);
+        q.commit(&mut e);
+        assert!(!q.prepare(&mut e, x, Instant::now()));
+        assert!(e.press(x).forward);
     }
 
     fn replacement() -> (Queue, Editor) {
@@ -920,7 +988,7 @@ mod tests {
 
     #[test]
     fn focus_loss_discards_pending_input() {
-        let mut im = Input::new(false);
+        let mut im = Input::new(null_mut(), false);
         let mut q = Queue::default();
         q.push(Event::Key(1, 2, 30, 1));
         q.update("dầu", 5, 5);

@@ -146,7 +146,13 @@ unsafe fn all(d: P, place: &str, mut watch: impl FnMut(&mut Run, f64)) {
             watch(&mut run, soon);
         }
         let name = if vietnamese { "Telex" } else { "off" };
-        run.report(place, &format!("{name} {pace} ms"))
+        let right = run.report(place, &format!("{name} {pace} ms"));
+        // The right text is not enough: it once took 1200 ms.
+        let slowest = (run.sent.iter().zip(&run.shown))
+            .filter_map(|(sent, shown)| Some(shown.as_ref()? - sent))
+            .fold(0.0, f64::max);
+        assert!(pace != PACES[0] || slowest < 400.0, "{place} stood still");
+        right
     };
     let toggle = || {
         key(d, 0x20, true);
@@ -225,7 +231,7 @@ pub(super) unsafe fn chromium(home: &Path) {
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
     let mut browser = chromium::Browser(
-        Command::new("chromium")
+        Command::new(super::browser())
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",

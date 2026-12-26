@@ -70,6 +70,16 @@ pub unsafe fn run(home: &Path) {
             usize::from_str_radix(id.trim_start_matches("0x"), 16).ok()?,
         ))
     });
+    if super::slow::wanted() {
+        let _im = Process(
+            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+                .env("WAYLAND_DISPLAY", &display)
+                .spawn()
+                .unwrap(),
+        );
+        super::slow::firefox(home, window, &display);
+        return;
+    }
     if env::var_os("NBOARD_TEST_SWAY_BROWSER").is_some() {
         browser(home, window, &display, 3);
         return;
@@ -95,12 +105,27 @@ pub unsafe fn run(home: &Path) {
         !other.status.success() && String::from_utf8_lossy(&other.stderr).contains("unavailable"),
         "{other:?}"
     );
-    browser(home, window, &display, 3);
+    let stall = env::var_os("NBOARD_TEST_SWAY_STALL").is_some();
+    if !stall {
+        browser(home, window, &display, 3);
+    }
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
+    if stall {
+        gtk_init(ptr::null_mut(), ptr::null_mut());
+        for (stop, go) in [(150, 1), (400, 3)] {
+            stalled(window, place, sway.0.id(), stop, go);
+            terminal(home, window, place, sway.0.id(), stop, go);
+        }
+        return;
+    }
     gtk_test(window, place);
+    if latency::wanted() {
+        return;
+    }
+    terminal(home, window, place, sway.0.id(), 0, 0);
     stubborn(window, place);
     assert!(im.0.try_wait().unwrap().is_none());
 }
@@ -228,12 +253,142 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     key(d, 'a' as usize, true);
     pump();
     check(field, "ddaauf", "đầu", 1);
+    // One that hides its text without saying that it is for a password.
+    gtk_widget_grab_focus(password);
+    gtk_entry_set_text(password, b"\0".as_ptr().cast());
+    gtk_entry_set_input_purpose(password, 0);
+    settle();
+    check(password, "ddaauf", "ddaauf", 5);
+    gtk_widget_grab_focus(field);
+    settle();
+    if compositor == "GNOME" {
+        // After a restart of NBoard the shell may not say that its field on
+        // the lock screen is one for a password.
+        for (locked, typed, want) in [("true", "ddaauf", "ddaauf"), ("false", "ddaauf", "đầu")] {
+            let signal = "org.gnome.ScreenSaver.ActiveChanged";
+            let status = Command::new("gdbus")
+                .args([
+                    "emit",
+                    "--session",
+                    "--object-path",
+                    "/org/gnome/ScreenSaver",
+                ])
+                .args(["--signal", signal, locked])
+                .status();
+            assert!(status.expect("gdbus required for make gnome").success());
+            settle();
+            key(d, 'a' as usize, true);
+            pump();
+            check(field, typed, want, 5);
+        }
+    }
     gtk_widget_destroy(win);
     pump();
     XCloseDisplay(d);
     println!(
         "PASS GTK 3 on {compositor} with bursts, click after emoji, password and focus changes"
     );
+}
+
+/// Stops the compositor again and again.
+struct Stalls(std::sync::mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+impl Stalls {
+    fn new(pid: u32, stop: u64, go: u64) -> Self {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const CONT: i32 = 18;
+        const STOP: i32 = 19;
+        let (done, wait) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            while stop > 0 && wait.recv_timeout(Duration::from_millis(go)) == Err(Timeout) {
+                unsafe { kill(pid as i32, STOP) };
+                thread::sleep(Duration::from_millis(stop));
+                unsafe { kill(pid as i32, CONT) };
+            }
+        });
+        Self(done, Some(thread))
+    }
+}
+impl Drop for Stalls {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+        let _ = self.1.take().unwrap().join();
+    }
+}
+
+/// foot does not report its text, and a program there reads what is typed.
+unsafe fn terminal(home: &Path, window: usize, compositor: &str, pid: u32, stop: u64, go: u64) {
+    let file = home.join(format!("foot-{stop}"));
+    let mut command = Command::new("foot");
+    let script = format!("cat >'{}'", file.to_str().unwrap().replace('\'', "'\\''"));
+    command.args(["-c", "/dev/null", "sh", "-c", &script]);
+    let Ok(foot) = command.spawn() else {
+        println!("SKIP foot is not installed");
+        return;
+    };
+    let _foot = Process(foot);
+    wait_for("foot", || file.is_file().then_some(()));
+    thread::sleep(Duration::from_millis(500));
+    let d = XOpenDisplay(ptr::null());
+    XSetInputFocus(d, window, 2, 0);
+    let stalls = Stalls::new(pid, stop, go);
+    for c in "Ddaay laf ddaif tieengs nois Vieetj Nam, dduowcj roofi\r".chars() {
+        key(d, if c == '\r' { 0xff0d } else { c as usize }, false);
+        thread::sleep(Duration::from_millis(60));
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let text = || fs::read_to_string(&file).unwrap();
+    while !text().ends_with('\n') && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(stalls);
+    XCloseDisplay(d);
+    assert_eq!(
+        text(),
+        "Đây là đài tiếng nói Việt Nam, được rồi\n",
+        "foot on {compositor}, {stop} ms stalls"
+    );
+    println!("PASS foot on {compositor}, standing still for {stop} ms at a time");
+}
+
+/// A compositor without a graphics card, or on a busy computer, can take a
+/// second for one picture. Until then nothing reaches the application, and
+/// that it does not answer means nothing.
+unsafe fn stalled(window: usize, compositor: &str, pid: u32, stop: u64, go: u64) {
+    let win = gtk_window_new(0);
+    let field = gtk_entry_new();
+    gtk_container_add(win, field);
+    gtk_widget_show_all(win);
+    gtk_window_present(win);
+    gtk_widget_grab_focus(field);
+    let d = XOpenDisplay(ptr::null());
+    XSetInputFocus(d, window, 2, 0);
+    for _ in 0..10 {
+        pump();
+    }
+    let stalls = Stalls::new(pid, stop, go);
+    let want = "Đây là đài tiếng nói Việt Nam, được rồi thuở đầu";
+    for c in "Ddaay laf ddaif tieengs nois Vieetj Nam, dduowcj roofi thuowr ddaauf".chars() {
+        key(d, c as usize, false);
+        let until = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < until {
+            pump();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let text = || CStr::from_ptr(gtk_entry_get_text(field)).to_str().unwrap();
+    while text() != want && Instant::now() < deadline {
+        pump();
+    }
+    let got = text().to_owned();
+    drop(stalls);
+    assert_eq!(got, want, "{compositor}, {stop} ms stalls");
+    gtk_widget_destroy(win);
+    pump();
+    XCloseDisplay(d);
+    println!("PASS {compositor} standing still for {stop} ms at a time");
 }
 
 /// The text of a program that inserts text but does not delete any.

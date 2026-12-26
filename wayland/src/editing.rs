@@ -117,6 +117,29 @@ impl Editor {
         }
         early
     }
+    /// The field held another text than known when these letters were typed,
+    /// and shows how it was before all or the last of them. They are still on
+    /// their way, so they follow it. Returns `false` if all have arrived.
+    #[allow(dead_code)]
+    pub fn rebase(&mut self, text: &str, cursor: u32, typed: &str) -> bool {
+        let Some(left) = text.get(..cursor as usize) else {
+            return false;
+        };
+        let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
+        let done = ends.rfind(|&i| left.ends_with(&typed[..i]));
+        let rest = &typed[done.unwrap_or(0)..];
+        if rest.is_empty() {
+            return false;
+        }
+        let mut whole = left.to_owned();
+        self.reset();
+        for c in rest.chars() {
+            whole.push(c);
+            self.expected.push_back(suffix(&whole).to_owned());
+        }
+        self.input.sync(&whole, &text[cursor as usize..], false);
+        true
+    }
     /// The text known before the caret.
     #[allow(dead_code)]
     pub fn left(&self) -> &str {
@@ -328,6 +351,23 @@ mod tests {
         editor.sync("th", 2, 2);
         editor.press(Key::Char('u'));
         assert!(!editor.early("thu", 3));
+    }
+
+    #[test]
+    fn letters_on_their_way_follow_an_old_report() {
+        let mut editor = Editor::default();
+        editor.sync("tiếng ", 8, 8);
+        for c in "xin".chars() {
+            editor.press(Key::Char(c));
+        }
+        // The field was emptied before, and only says so now.
+        assert!(editor.rebase("", 0, "xin"));
+        assert_eq!(editor.left(), "xin");
+        assert!(editor.echoes("xi", 2, 2) && editor.confirmed("xin", 3, 3));
+        assert!(editor.rebase("một x", 7, "xin"));
+        assert_eq!(editor.left(), "một xin");
+        assert_eq!(editor.press(Key::Char('f')).text, "ìn");
+        assert!(!editor.rebase("một xin", 9, "xin"));
     }
 
     #[test]

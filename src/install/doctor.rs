@@ -33,16 +33,30 @@ fn set(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// Whether a program has connected to this socket. Such connections have the
+/// path of the socket and the state 3 in /proc/net/unix.
+fn connected(sockets: &str, path: &str) -> bool {
+    sockets.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.nth(5) == Some("03") && parts.nth(1) == Some(path)
+    })
+}
+
 impl Layout {
-    fn serves_gnome(&self) -> bool {
+    /// The sockets at which NBoard waits for GNOME.
+    fn gnome_sockets(&self) -> Vec<String> {
         let files = fs::read_dir(self.config().join("ibus/bus"));
-        files.into_iter().flatten().flatten().any(|file| {
-            let text = fs::read_to_string(file.path()).unwrap_or_default();
-            let pid = text
-                .lines()
-                .find_map(|line| line.strip_prefix("IBUS_DAEMON_PID="));
-            text.contains("NBoard") && pid.is_some_and(|pid| Path::new("/proc").join(pid).is_dir())
-        })
+        let files = files.into_iter().flatten().flatten();
+        files
+            .filter_map(|file| {
+                let text = fs::read_to_string(file.path()).ok()?;
+                let value = |name| text.lines().find_map(|line| line.strip_prefix(name));
+                let pid = value("IBUS_DAEMON_PID=")?;
+                let runs = text.contains("NBoard") && Path::new("/proc").join(pid).is_dir();
+                let address = value("IBUS_ADDRESS=unix:path=").filter(|_| runs)?;
+                Some(address.split(',').next()?.to_owned())
+            })
+            .collect()
     }
 }
 
@@ -76,8 +90,12 @@ pub fn examine() -> Vec<Finding> {
     let choose = "Chạy: nboard default";
     let again = "Đăng xuất rồi đăng nhập lại";
     if wayland && is("GNOME") {
-        all.push(if l.serves_gnome() {
+        let ours = l.gnome_sockets();
+        let sockets = fs::read_to_string("/proc/net/unix").unwrap_or_default();
+        all.push(if ours.iter().any(|path| connected(&sockets, path)) {
             good("GNOME đang gửi phím cho NBoard")
+        } else if !ours.is_empty() {
+            bad("NBoard đang chạy nhưng GNOME chưa nối tới nó", again)
         } else if l.desktops().contains(&"GNOME") {
             bad("NBoard đã được chọn nhưng chưa chạy", again)
         } else {
@@ -148,4 +166,18 @@ pub fn examine() -> Vec<Finding> {
         }
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_socket_without_a_client_is_not_connected() {
+        let line = |state| format!("0000: 00000003 00000000 00000000 0001 {state} 18 /run/a/bus\n");
+        let head = "Num RefCount Protocol Flags Type St Inode Path\n";
+        let waiting = head.to_owned() + &line("01");
+        assert!(!super::connected(&waiting, "/run/a/bus"));
+        let both = waiting + &line("03");
+        assert!(super::connected(&both, "/run/a/bus"));
+        assert!(!super::connected(&both, "/run/b/bus"));
+    }
 }
