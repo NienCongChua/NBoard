@@ -280,10 +280,14 @@ impl Field {
     }
     /// Follow an edit until the application confirms it.
     fn expect(&mut self, count: usize, bytes: usize, text: &str) {
+        self.expect_range(count, bytes, 0, text);
+    }
+    fn expect_range(&mut self, count: usize, bytes: usize, after: usize, text: &str) {
         self.halfway = self.seen.clone().and_then(|(mut s, at, anchor)| {
             let start = (at as usize).checked_sub(bytes)?;
-            s.get(start..at as usize)?;
-            s.replace_range(start..at as usize, "");
+            let end = (at as usize).checked_add(after)?;
+            s.get(start..end)?;
+            s.replace_range(start..end, "");
             (at == anchor).then_some((s, start as u32, start as u32))
         });
         self.ignored = self.seen.clone().and_then(|(mut s, at, anchor)| {
@@ -731,6 +735,7 @@ impl Pace {
 /// anything (often just where its caret is drawn) at the same moment.
 struct Flight {
     bytes: u32,
+    after: u32,
     text: CString,
     /// The word being composed, once the field is written that way.
     preedit: Option<CString>,
@@ -869,12 +874,13 @@ impl Client {
         }
     }
     unsafe fn edit(&mut self, bytes: u32, text: CString) {
-        self.start(bytes, text, None);
+        self.start(bytes, 0, text, None);
     }
-    unsafe fn start(&mut self, bytes: u32, text: CString, preedit: Option<CString>) {
+    unsafe fn start(&mut self, bytes: u32, after: u32, text: CString, preedit: Option<CString>) {
         self.land();
         self.flight = Some(Flight {
             bytes,
+            after,
             text,
             preedit,
             before: self.field.seen.clone(),
@@ -894,7 +900,7 @@ impl Client {
         let text = CString::new(step.commit).unwrap_or_default();
         self.field.waiting = None;
         self.field.ask = None;
-        self.start(0, text, CString::new(step.show).ok());
+        self.start(0, 0, text, CString::new(step.show).ok());
     }
     unsafe fn try_launch(&mut self) {
         let now = Instant::now();
@@ -919,8 +925,8 @@ impl Client {
     unsafe fn launch(&mut self) {
         let data = std::ptr::addr_of_mut!(*self).cast();
         let Some(f) = &mut self.flight else { return };
-        if f.bytes != 0 {
-            wl_proxy_marshal(self.method, 2, f.bytes, 0u32);
+        if f.bytes != 0 || f.after != 0 {
+            wl_proxy_marshal(self.method, 2, f.bytes, f.after);
         }
         if !f.text.as_bytes().is_empty() {
             wl_proxy_marshal(self.method, 0, f.text.as_ptr());
@@ -1617,8 +1623,19 @@ impl Client {
                 let left = self.field.editor.left();
                 let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
-                let mut action = self.field.editor.press(key);
-                let plain = action.forward && action.bytes == 0 && action.text.is_empty();
+                let field = &mut self.field;
+                let report = field.seen.as_ref().filter(|_| {
+                    field.surrounding
+                        && !field.terminal
+                        && !field.stale
+                        && !field.outdated
+                        && !field.outrun
+                        && field.waiting.is_none()
+                });
+                let (mut action, right) = field.editor.press_reported(key, report);
+                let after = right.len();
+                let plain =
+                    action.forward && action.bytes == 0 && after == 0 && action.text.is_empty();
                 if self.field.direct && plain {
                     let letter = match key {
                         Key::Char(c) => Some(c),
@@ -1654,11 +1671,12 @@ impl Client {
                         self.field.patience.limit(ASK_LEAST * 2, ASK_MOST)
                     };
                     self.field.ask = Some(now + ask);
-                    if action.bytes != 0 {
-                        self.field.expect(action.count, action.bytes, &action.text);
+                    if action.bytes != 0 || after != 0 {
+                        self.field
+                            .expect_range(action.count, action.bytes, after, &action.text);
                     }
                 }
-                if action.bytes != 0 || !action.text.is_empty() {
+                if action.bytes != 0 || after != 0 || !action.text.is_empty() {
                     let Ok(mut text) = CString::new(action.text) else {
                         self.field.editor.reset();
                         self.forward(time, code, down);
@@ -1688,7 +1706,7 @@ impl Client {
                             self.field.pace.send();
                         }
                     }
-                    self.edit(bytes, text);
+                    self.start(bytes, after as u32, text, None);
                     if action.forward {
                         if let Some(f) = &mut self.flight {
                             f.key = Some((time, code));

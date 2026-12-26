@@ -183,20 +183,53 @@ impl Editor {
         })
     }
     pub fn press(&mut self, key: Key) -> Action {
+        self.press_reported(key, None).0
+    }
+
+    /// The returned slice is the exact additional text to erase on the
+    /// right. Wayland counts its bytes, IBus its characters. Never erase
+    /// across a selection, a stale echo or a locally predicted caret.
+    pub fn press_reported<'a>(
+        &mut self,
+        key: Key,
+        report: Option<&'a (String, u32, u32)>,
+    ) -> (Action, &'a str) {
+        let right = report.and_then(|(text, at, end)| {
+            let i = *at as usize;
+            if at != end
+                || i >= text.len()
+                || self.hard
+                || !self.expected.is_empty()
+                || !text.get(..i)?.ends_with(self.input.prefix())
+            {
+                return None;
+            }
+            let suffix = self.input.suffix();
+            (!suffix.is_empty() && text[i..].starts_with(&suffix)).then_some(&text[i..])
+        });
         let left = self.input.prefix();
         let start = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
         let mut before = left[start..].to_owned();
-        let mut result = self.input.press(key);
+        let (mut result, removed) = if let Some(right) = right {
+            let (edit, after) = self.input.press_range(key);
+            let bytes: usize = right.chars().take(after).map(char::len_utf8).sum();
+            (edit, &right[..bytes])
+        } else {
+            (self.input.press(key), "")
+        };
         let hard = std::mem::take(&mut self.hard);
         let n = result.remove;
         if n > before.chars().count() {
             self.reset();
-            return Action {
-                bytes: 0,
-                count: 0,
-                text: String::new(),
-                forward: true,
-            };
+            return (
+                Action {
+                    bytes: 0,
+                    count: 0,
+                    text: String::new(),
+                    forward: true,
+                },
+                "",
+            );
         }
         // Some clients echo every intermediate deletion. A single edit
         // can produce several such echoes followed by the final commit.
@@ -220,12 +253,15 @@ impl Editor {
         } else {
             self.expected.clear();
         }
-        Action {
-            bytes: original - before.len() + usize::from(hard && n > 0),
-            count: n,
-            text: result.text,
-            forward: result.forward,
-        }
+        (
+            Action {
+                bytes: original - before.len() + usize::from(hard && n > 0),
+                count: n,
+                text: result.text,
+                forward: result.forward,
+            },
+            removed,
+        )
     }
 }
 
@@ -317,6 +353,28 @@ impl Aside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn erase_across_the_caret_only_after_a_matching_report() {
+        let at = "🙂 ti".len() as u32;
+        let report = ("🙂 tiếng cuối".to_owned(), at, at);
+        let mut e = Editor::default();
+        e.sync(&report.0, at, at);
+        for wrong in [
+            ("🙂 tiếng cuối".into(), at, at + 3),
+            ("🙂 tiên".into(), at, at),
+            ("🙂 taếng cuối".into(), at, at),
+            (report.0.clone(), 2, 2),
+        ] {
+            let (a, right) = e.clone().press_reported(Key::Char('f'), Some(&wrong));
+            assert!(right.is_empty() && a.forward && a.bytes == 0);
+        }
+        let (a, right) = e.press_reported(Key::Char('f'), Some(&report));
+        assert_eq!((a.bytes, right, a.text.as_str()), (0, "ế", "ề"));
+        assert_eq!(right.len(), 3);
+        assert_eq!(e.left(), "🙂 tiề");
+        assert!(e.press_reported(Key::Char('s'), Some(&report)).1.is_empty());
+    }
+
     #[test]
     fn a_space_at_the_end_of_a_web_field_is_confirmed() {
         let mut editor = Editor::default();
