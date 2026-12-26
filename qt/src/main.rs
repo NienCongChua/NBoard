@@ -223,7 +223,8 @@ impl Context {
         self.plain_caret = (caret == anchor).then_some(caret);
     }
 
-    fn press(&mut self, sym: u32, state: u32) -> Edit {
+    fn press(&mut self, sym: u32, state: u32) -> (Edit, usize) {
+        let fresh = self.snapshot.is_some();
         if let Some((a, b, selected)) = self.snapshot.take() {
             // A selection belongs to one snapshot, not to the whole burst.
             self.session.sync(&a, &b, selected);
@@ -232,18 +233,22 @@ impl Context {
         // A queued Tab can move to a protected widget. Until Qt reports
         // the new context, relay the original events without composing them.
         if self.queue == Queue::Tab {
-            return Edit::PASS;
+            return (Edit::PASS, 0);
         }
         let key = Key::from_sym(sym, state);
         if self.session.vim_command(key) {
-            return Edit::PASS;
+            return (Edit::PASS, 0);
         }
         // Even after the space is acknowledged, Qt may dispatch native
         // Backspace after the next CommitText. Keep the single ASCII space
         // deletion ordered with the correction. Leave selections, emoji
         // and other graphemes to the widget.
         let undo_space = key == Key::Backspace && self.session.prefix().ends_with(' ');
-        let mut edit = self.session.press(key);
+        let (mut edit, after) = if fresh {
+            self.session.press_range(key)
+        } else {
+            (self.session.press(key), 0)
+        };
         if undo_space && edit == Edit::PASS {
             edit.remove = 1;
             edit.forward = false;
@@ -263,7 +268,7 @@ impl Context {
         } else if self.queue == Queue::Writing && matches!(sym, 0xff09 | 0xfe20) {
             self.queue = Queue::Tab;
         }
-        edit
+        (edit, after)
     }
 }
 #[derive(Default)]
@@ -299,11 +304,15 @@ impl Request {
             self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
         }
     }
-    unsafe fn apply(&self, edit: &Edit) {
-        if edit.remove > 0 {
+    unsafe fn apply(&self, edit: &Edit, after: usize) {
+        if edit.remove + after > 0 {
             self.signal(
                 c!("DeleteSurroundingText"),
-                (api().g_variant_new)(c!("(iu)"), -(edit.remove as i32), edit.remove as u32),
+                (api().g_variant_new)(
+                    c!("(iu)"),
+                    -(edit.remove as i32),
+                    (edit.remove + after) as u32,
+                ),
             );
         }
         if !edit.text.is_empty() {
@@ -341,7 +350,7 @@ impl Request {
                 if edit.remove > 0 {
                     field.session = typed;
                     field.queue = Queue::Writing;
-                    self.apply(&edit);
+                    self.apply(&edit, 0);
                 }
             }
             return true;
@@ -353,7 +362,7 @@ impl Request {
             }
             return false;
         }
-        let edit = field.press(sym, state);
+        let (edit, after) = field.press(sym, state);
         if let Some(ahead) = &mut field.ahead {
             let now = Instant::now();
             match Key::from_sym(sym, state) {
@@ -362,7 +371,7 @@ impl Request {
                 _ => ahead.edit(edit.remove, &edit.text, now),
             }
         }
-        self.apply(&edit);
+        self.apply(&edit, after);
         if edit.forward && field.queue != Queue::Idle {
             // Keep Backspace, navigation, selection and Enter after any
             // delete/commit above. Qt still performs the native operation.
@@ -1045,7 +1054,7 @@ mod tests {
 
     fn type_text(field: &mut Context, keys: &str) {
         for c in keys.chars() {
-            assert!(!field.press(c as u32, 0).forward);
+            assert!(!field.press(c as u32, 0).0.forward);
         }
     }
 
@@ -1054,7 +1063,7 @@ mod tests {
         let mut field = Context::default();
         type_text(&mut field, "daauf ");
         assert_eq!(field.session.prefix(), "dầu ");
-        let erase = field.press(0xff08, 0);
+        let erase = field.press(0xff08, 0).0;
         assert_eq!((erase.forward, erase.remove), (false, 1));
         assert!(field.queue == Queue::Writing);
         type_text(&mut field, "d");
@@ -1071,16 +1080,16 @@ mod tests {
         let mut field = Context::default();
         type_text(&mut field, "daauf ");
         field.snapshot = Some(("dầu ".into(), String::new(), false));
-        assert_eq!(field.press(0xff08, 0).remove, 1);
-        assert_eq!(field.press('d' as u32, 0).text, "đầu");
+        assert_eq!(field.press(0xff08, 0).0.remove, 1);
+        assert_eq!(field.press('d' as u32, 0).0.text, "đầu");
         field.reset();
         type_text(&mut field, "ddaauf ");
-        assert_eq!(field.press(0xff08, 0).remove, 1);
-        assert_eq!(field.press('s' as u32, 0).text, "ấu");
-        assert!(field.press(0xff08, 0).forward);
+        assert_eq!(field.press(0xff08, 0).0.remove, 1);
+        assert_eq!(field.press('s' as u32, 0).0.text, "ấu");
+        assert!(field.press(0xff08, 0).0.forward);
         for (left, selected) in [("dầu ", true), ("🙂", false), ("a\u{301}", false)] {
             field.snapshot = Some((left.into(), String::new(), selected));
-            assert!(field.press(0xff08, 0).forward);
+            assert!(field.press(0xff08, 0).0.forward);
         }
     }
 
@@ -1088,11 +1097,11 @@ mod tests {
     fn restore_word_before_tab_and_do_not_compose_across_fields() {
         let mut field = Context::default();
         type_text(&mut field, "vieet");
-        let edit = field.press(0xff09, 0);
+        let edit = field.press(0xff09, 0).0;
         assert!(edit.forward);
         assert_eq!((edit.remove, edit.text.as_str()), (2, "eet"));
         for c in "daauf".chars() {
-            assert_eq!(field.press(c as u32, 0), Edit::PASS);
+            assert_eq!(field.press(c as u32, 0).0, Edit::PASS);
             assert!(field.queue == Queue::Tab);
             assert!(field.session.prefix().is_empty());
         }
@@ -1118,15 +1127,15 @@ mod tests {
         ] {
             let mut field = Context::default();
             type_text(&mut field, "abc");
-            assert!(field.press(sym, state).forward);
+            assert!(field.press(sym, state).0.forward);
             assert!(field.queue == Queue::Writing);
             field.snapshot = Some(("abc".into(), String::new(), false));
-            assert!(field.press(sym, state).forward);
+            assert!(field.press(sym, state).0.forward);
             assert!(field.queue == Queue::Idle);
         }
         let mut field = Context::default();
         type_text(&mut field, "abc");
-        assert!(field.press('c' as u32, 4).forward);
+        assert!(field.press('c' as u32, 4).0.forward);
         assert!(field.queue == Queue::Idle);
     }
 }

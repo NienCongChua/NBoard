@@ -660,7 +660,29 @@ unsafe fn process(
         }
         return s.startup.begin(ctx, k);
     }
-    let edit = s.input.borrow_mut().press(k);
+    // Native editable widgets have just provided both sides of the caret.
+    // Browser Backspace emulation can only edit to the left.
+    let w = s.widget.get();
+    let ranged = known
+        && !web
+        && !w.is_null()
+        && (g_type_check_instance_is_a(w, gtk_editable_get_type()) != 0
+            || g_type_check_instance_is_a(w, gtk_text_view_get_type()) != 0);
+    let edit = if ranged {
+        let (mut edit, after) = s.input.borrow_mut().press_range(k);
+        if after > 0 {
+            if !delete(ctx, s, edit.remove as i32, after as i32, &edit.text) {
+                s.input.borrow_mut().clear();
+                return false;
+            }
+            edit.remove = 0;
+        }
+        edit
+    } else if web {
+        s.input.borrow_mut().press_backspace_client(k)
+    } else {
+        s.input.borrow_mut().press(k)
+    };
     if let Some(f) = field {
         if let Key::Char(c) = k {
             let mut text = edit.text;
@@ -761,12 +783,12 @@ unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
 
 // Delete `n` characters before the caret and remember how to tell later that
 // nothing was deleted.
-unsafe fn delete(ctx: Ptr, s: &State, n: i32, text: &str) -> bool {
+unsafe fn delete(ctx: Ptr, s: &State, n: i32, after: i32, text: &str) -> bool {
     let mut before = None;
     surrounding(ctx, |left, _, selected| {
         before = (!selected).then(|| left.to_owned());
     });
-    let done = gtk_im_context_delete_surrounding(ctx, -n, n) != 0;
+    let done = gtk_im_context_delete_surrounding(ctx, -n, n + after) != 0;
     if done {
         *s.ignored.borrow_mut() = before.map(|left| left + text);
     } else {
@@ -828,7 +850,7 @@ unsafe fn apply(
             }
             done
         } else {
-            known && delete(ctx, s, n, &edit.text)
+            known && delete(ctx, s, n, 0, &edit.text)
         };
         if !deleted {
             s.input.borrow_mut().clear();

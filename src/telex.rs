@@ -14,7 +14,7 @@ const VOWELS: [[char; 6]; 12] = [
     ['ư', 'ứ', 'ừ', 'ử', 'ữ', 'ự'],
     ['y', 'ý', 'ỳ', 'ỷ', 'ỹ', 'ỵ'],
 ];
-const LIMIT: usize = 12;
+pub(super) const LIMIT: usize = 12;
 
 // A vowel's spelling and tone share a single byte. Only the Latin blocks
 // through ư and the Vietnamese part of Latin Extended Additional are needed.
@@ -90,6 +90,10 @@ pub(crate) fn unmarked(c: char) -> char {
         Some((base, _)) => base.to_ascii_uppercase(),
         None => c,
     }
+}
+
+pub(super) fn is_vowel(c: char) -> bool {
+    vowel(c).is_some()
 }
 
 pub(crate) fn letter(c: char) -> bool {

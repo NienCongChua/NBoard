@@ -5,6 +5,7 @@
 pub mod atomic;
 pub mod charset;
 pub mod compose;
+mod correction;
 mod english;
 mod extras;
 pub mod guess;
@@ -177,7 +178,11 @@ fn tail(input: &str) -> &str {
 /// can be removed to reopen it. Do not include the rest of the field.
 pub fn correction_prefix(input: &str) -> &str {
     let trimmed = input.trim_end_matches([' ', '\u{a0}']);
-    &input[trimmed.len() - tail(trimmed).len()..]
+    let word = trimmed
+        .rsplit(|c| !correction::part(c))
+        .next()
+        .unwrap_or("");
+    &input[trimmed.len() - word.len()..]
 }
 
 impl Session {
@@ -1153,9 +1158,15 @@ impl Session {
     }
 
     pub fn press(&mut self, key: Key) -> Edit {
-        let edit = self.press_untrimmed(key);
+        self.press_inner(key, false).0
+    }
+
+    fn press_inner(&mut self, key: Key, across: bool) -> (Edit, usize) {
+        let result = self
+            .correction(key, across)
+            .unwrap_or_else(|| (self.press_untrimmed(key), 0));
         self.trim(None);
-        edit
+        result
     }
 
     // Composer must commit overflow before trimming: unlike normal edits,
