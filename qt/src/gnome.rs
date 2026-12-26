@@ -13,6 +13,7 @@
 use super::*;
 use editing::Editor;
 use nboard::compose::{Composer, Step};
+use nboard::patience::Patience;
 use nboard::turn::{is_tab, Turn};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -64,6 +65,12 @@ const REFRESH: Duration = Duration::from_millis(15);
 
 /// How long the reports after Ctrl+A may belong to it.
 const SELECT: Duration = Duration::from_millis(150);
+
+/// An application that takes longer for a key is a slow one.
+const SLOW: Duration = Duration::from_millis(30);
+/// How long an edit that keeps the length may go without a new report. That
+/// of an application whose speed is not known yet, and of any.
+const EVEN: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(900)];
 
 /// So many edits in a row may go wrong before the words are composed.
 const STRIKES: u8 = 2;
@@ -129,6 +136,11 @@ struct Field {
     /// The last edit kept the length of the text. Firefox does not notice
     /// such an edit and goes on reporting the text before it.
     even: bool,
+    /// It was taken as done without a report: the old text means nothing.
+    assumed: bool,
+    /// How long it takes to report a key, and since when it is being asked.
+    pace: Patience,
+    asking: Option<Instant>,
     /// The next edit goes by the bytes of the text reported last.
     blind: bool,
     /// How often it was asked for its text, and whether it said anything.
@@ -271,6 +283,7 @@ impl Field {
         self.asked = 0;
         self.heard = false;
         self.even = false;
+        self.assumed = false;
         self.blind = false;
     }
     /// The time to wait for a report is over.
@@ -288,10 +301,19 @@ impl Field {
             self.give_up();
         } else if self.heard {
             if self.even && self.asked > 2 {
-                // What it still counts by has as many characters.
-                self.pending = false;
-                self.asked = 0;
-                self.heard = false;
+                // What it still counts by has as many characters. But a slow
+                // one that has yet to make the edit mixes it with the next.
+                let mut wait = self.pace.limit(Duration::ZERO, EVEN[0]);
+                if wait > SLOW {
+                    // It then does report the edit, and that ends this.
+                    wait = (wait * 3).min(EVEN[1]);
+                }
+                if self.last.map_or(true, |last| last.elapsed() >= wait) {
+                    self.pending = false;
+                    self.asked = 0;
+                    self.heard = false;
+                    self.assumed = true;
+                }
             } else if self.asked > 10 {
                 self.give_up();
             }
@@ -336,6 +358,8 @@ impl Field {
     unsafe fn ask(&mut self) {
         if self.asked > 0 {
             self.poke();
+        } else {
+            self.asking = Some(Instant::now());
         }
         self.asked += 1;
         self.until(self.patience());
@@ -380,6 +404,13 @@ impl Field {
             known && self.pending && (self.early && !new || self.editor.early(&text, cursor));
         known &= !self.early;
         let late = self.editor.echoes(&text, cursor, anchor);
+        if known && self.pending {
+            // Firefox may have been ready long before it was asked.
+            let since = if self.heard { self.last } else { self.asking };
+            if let Some(since) = since.filter(|_| self.asked > 0) {
+                self.pace.answered(since.elapsed());
+            }
+        }
         self.heard = self.asked > 1;
         if known && self.pending && !self.heard {
             self.tells[usize::from(self.edit)] = true;
@@ -401,6 +432,10 @@ impl Field {
         self.shy &= !self.even;
         self.even &= !new;
         self.text = report;
+        self.assumed &= !new;
+        if self.assumed && !self.pending {
+            return self.deadline.is_none();
+        }
         if self.settle && !new {
             return self.deadline.is_none();
         }
@@ -427,6 +462,7 @@ impl Field {
         self.asked = 0;
         self.heard = false;
         self.even = false;
+        self.assumed = false;
         self.blind = false;
         if let Some((text, cursor, anchor)) = &self.text {
             self.editor.press_plain();
@@ -650,6 +686,7 @@ impl Field {
         self.shy = false;
         self.answers = false;
         self.tells = [false; 2];
+        self.pace = Patience::default();
         self.ignored = None;
         self.strikes = 0;
         self.last = None;
@@ -906,6 +943,9 @@ unsafe fn call(
                 tells: [false; 2],
                 edit: false,
                 even: false,
+                assumed: false,
+                pace: Patience::default(),
+                asking: None,
                 blind: false,
                 asked: 0,
                 heard: false,
