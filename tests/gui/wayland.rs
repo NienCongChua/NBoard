@@ -137,7 +137,9 @@ pub(super) unsafe fn kwin(home: &Path) {
         let text = String::from_utf8_lossy(&tree.stdout);
         let line = text
             .lines()
-            .find(|s| s.contains(display) && s.contains("1024x720"))?;
+            .filter(|s| s.contains("1024x720"))
+            // KWin 6 does not name its socket.
+            .find(|s| s.contains(display) || s.contains("KDE Wayland Compositor"))?;
         usize::from_str_radix(line.split_whitespace().next()?.trim_start_matches("0x"), 16).ok()
     });
     if super::slow::wanted() {

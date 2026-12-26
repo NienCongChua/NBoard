@@ -23,6 +23,8 @@ struct Insertion {
     start: usize,
     cursor: usize,
     end: usize,
+    /// Bytes behind the caret that belong to the edit as well.
+    after: usize,
     reports: u8,
     /// When it was reported first. KWin 6 repeats every report at once, also
     /// those of the moment between the insertion and the deletion.
@@ -68,6 +70,7 @@ struct Erasure {
     /// The text and caret from before.
     original: (String, usize),
     bytes: usize,
+    after: usize,
     done: bool,
     /// How often the application was asked. It may have deleted the letters
     /// and say nothing, or like Firefox still report the old text. So never
@@ -242,8 +245,8 @@ impl Queue {
     }
 
     /// Take over an edit whose deletion can be observed.
-    pub(super) fn erase(&mut self, action: &Action) -> bool {
-        if action.bytes == 0 || action.text.is_empty() || action.forward {
+    pub(super) fn erase(&mut self, action: &Action, after: usize) -> bool {
+        if action.bytes + after == 0 || action.text.is_empty() || action.forward {
             return false;
         }
         let Some(original) = self.confirmed.take() else {
@@ -253,16 +256,18 @@ impl Queue {
         let Some(start) = cursor.checked_sub(action.bytes) else {
             return false;
         };
-        if !left.is_char_boundary(start) || !left.is_char_boundary(cursor) {
+        let end = cursor + after;
+        if left.get(start..cursor).is_none() || left.get(cursor..end).is_none() {
             return false;
         }
-        left.replace_range(start..cursor, "");
+        left.replace_range(start..end, "");
         self.erasure = Some(Erasure {
             text: action.text.clone(),
             left,
             cursor: start,
             original,
             bytes: action.bytes,
+            after,
             done: false,
             asked: 0,
             until: Instant::now() + ASK,
@@ -270,12 +275,18 @@ impl Queue {
         true
     }
 
-    pub(super) fn replacing(&mut self, bytes: usize, text: &str) {
+    /// What stands before the caret and behind it, if that is certain.
+    pub(super) fn report(&self) -> Option<(String, u32, u32)> {
+        let (text, cursor) = self.confirmed.as_ref()?;
+        Some((text.clone(), *cursor as u32, *cursor as u32))
+    }
+
+    pub(super) fn replacing(&mut self, bytes: usize, after: usize, text: &str) {
         let Some((mut original, cursor)) = self.confirmed.take() else {
             return;
         };
         if text.is_empty()
-            || bytes == 0
+            || bytes + after == 0
             || bytes > cursor
             || original.len() + text.len() > 4000
             || !original.is_char_boundary(cursor - bytes)
@@ -288,6 +299,7 @@ impl Queue {
             start: cursor - bytes,
             cursor,
             end: cursor + text.len(),
+            after,
             reports: 0,
             since: None,
             same: None,
@@ -321,7 +333,7 @@ impl Queue {
         from.map(|t| t + STABLE)
     }
 
-    fn repair(&mut self, now: Instant) -> Option<(u32, CString)> {
+    fn repair(&mut self, now: Instant) -> Option<(u32, u32, CString)> {
         if self.text.is_some() || now >= self.deadline? {
             return None;
         }
@@ -332,7 +344,8 @@ impl Queue {
         }
         insertion.can_retry = false;
         let text = CString::new(&insertion.text[insertion.cursor..insertion.end]).ok()?;
-        Some(((insertion.end - insertion.start) as u32, text))
+        let bytes = insertion.end - insertion.start;
+        Some((bytes as u32, insertion.after as u32, text))
     }
 
     pub(super) fn commit(&mut self, editor: &mut Editor) {
@@ -378,10 +391,7 @@ impl Queue {
             self.refreshing = false;
             self.silent = false;
             let left = text.get(..cursor as usize).unwrap_or_default();
-            let old = self.ended.take();
-            if old.is_some_and(|old| {
-                !left.is_empty() && (old.starts_with(left) || left.ends_with(old.as_str()))
-            }) {
+            if self.over(left) {
                 editor.reset();
                 self.deadline = None;
                 self.insertion = None;
@@ -430,6 +440,13 @@ impl Queue {
         self.expect(editor, key, now)
     }
 
+    /// Whether this is still the text from before Enter or Tab.
+    fn over(&mut self, left: &str) -> bool {
+        self.ended.take().is_some_and(|old| {
+            !left.is_empty() && (old.starts_with(left) || left.ends_with(old.as_str()))
+        })
+    }
+
     /// The key goes to the application now. Always false.
     fn expect(&mut self, editor: &mut Editor, key: Key, now: Instant) -> bool {
         if self.selecting {
@@ -438,6 +455,11 @@ impl Queue {
             editor.press(Key::Select);
         }
         self.selecting = key == Key::Select;
+        // The application was too busy to say what Enter did.
+        if matches!(key, Key::Char(_)) && self.over(editor.left()) {
+            editor.reset();
+            self.confirmed = None;
+        }
         self.ended = (key == Key::Break).then(|| editor.left().to_owned());
         self.empty_since = None;
         if !matches!(key, Key::Char(_) | Key::Backspace) {
@@ -537,7 +559,7 @@ impl Input {
         self.editor.reset();
         let Some(action) = action else { return };
         if self.terminal {
-            self.replace(&action, 0);
+            self.replace(&action, 0, 0);
             return;
         }
         for i in 0..action.count * 2 {
@@ -606,14 +628,14 @@ impl Input {
                 let text = std::mem::take(&mut e.text);
                 if let Some(e) = q.erasure.take().filter(|e| !e.done) {
                     q.confirmed = Some(e.original);
-                    q.replacing(e.bytes, &text);
+                    q.replacing(e.bytes, e.after, &text);
                 }
                 q.deadline = Some(now + EDIT_REPLY);
                 self.commit(&text);
                 continue;
             }
-            if let Some((bytes, text)) = q.repair(now) {
-                wl_proxy_marshal(self.context, 5, -(bytes as i32), bytes);
+            if let Some((bytes, after, text)) = q.repair(now) {
+                wl_proxy_marshal(self.context, 5, -(bytes as i32), bytes + after);
                 wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
             }
             if direct {
@@ -703,6 +725,67 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_from_before_enter_is_over_even_without_an_answer() {
+        let (x, now) = (Key::Char('x'), Instant::now());
+        let mut e = Editor::default();
+        let mut q = Queue::default();
+        e.sync("a", 1, 1);
+        q.expect(&mut e, Key::Break, now);
+        // The page is busy and still shows the old text.
+        q.expect(&mut e, x, now);
+        assert!(e.press(x).text.is_empty());
+        // Or it says so after being asked more than once.
+        q.careful = true;
+        e.sync("a", 1, 1);
+        q.expect(&mut e, Key::Break, now);
+        q.update("a", 1, 1);
+        q.commit(&mut e);
+        assert!(q.prepare(&mut e, x, now + PAUSE));
+        let mut t = now + PAUSE;
+        while let Some(until) = q.waiting(&mut e, t) {
+            t = until;
+        }
+        assert!(!q.prepare(&mut e, x, t));
+        assert!(e.press(x).text.is_empty());
+        // Without Enter it goes on.
+        e.sync("a", 1, 1);
+        q.expect(&mut e, x, now);
+        assert_eq!(e.press(x).text, "ã");
+    }
+
+    #[test]
+    fn an_edit_on_both_sides_waits_and_is_repaired_on_both_sides() {
+        let (text, now) = ("🙂 tiếng cuối", Instant::now());
+        let at = "🙂 ti".len() as u32;
+        let mut e = Editor::default();
+        let mut q = Queue::default();
+        q.update(text, at, at);
+        q.commit(&mut e);
+        let report = q.report();
+        let (action, right) = e.press_reported(Key::Char('f'), report.as_ref());
+        assert_eq!((action.bytes, right), (0, "ế"));
+        assert!(q.erase(&action, right.len()));
+        for (shown, done) in [(text, false), ("🙂 ting cuối", true)] {
+            q.update(shown, at, at);
+            q.commit(&mut e);
+            assert_eq!(q.erasure.as_ref().unwrap().done, done);
+        }
+        // The application inserted the text without the deletion.
+        let mut q = Queue {
+            confirmed: Some((text.into(), at as usize)),
+            ..Queue::default()
+        };
+        q.replacing(0, right.len(), &action.text);
+        q.deadline = Some(now + EDIT_REPLY);
+        for _ in 0..2 {
+            q.update("🙂 tiềếng cuối", at + 3, at + 3);
+            q.commit(&mut e);
+        }
+        let (bytes, after, again) = q.repair(now + STABLE * 2).unwrap();
+        assert_eq!((bytes, after, again.to_str()), (3, 3, Ok("ề")));
+    }
 
     #[test]
     fn partial_deletion_cannot_release_the_next_key() {
@@ -798,7 +881,7 @@ mod tests {
         q.commit(&mut e);
         assert!(!q.prepare(&mut e, d, Instant::now()));
         let action = e.press(d);
-        q.replacing(action.bytes, &action.text);
+        q.replacing(action.bytes, 0, &action.text);
         (q, e)
     }
 
@@ -815,7 +898,7 @@ mod tests {
         q.commit(&mut e);
         assert!(q.repair(now).is_none());
         let now = now + STABLE * 2;
-        let (n, s) = q.repair(now).unwrap();
+        let (n, _, s) = q.repair(now).unwrap();
         assert_eq!(n, "dầuđầu".len() as u32);
         assert_eq!(s.to_str().unwrap(), "đầu");
         q.update("🙂 dầuđầu ăn", 16, 16);
@@ -836,7 +919,7 @@ mod tests {
             deadline: Some(Instant::now() + FIRST_REPLY),
             ..Queue::default()
         };
-        q.replacing(5, "đầu");
+        q.replacing(5, 0, "đầu");
         e.press(Key::Char('d'));
         let now = Instant::now();
         assert!(!q.doubtful(now + STABLE));

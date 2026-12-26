@@ -245,7 +245,7 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "d", "🙂 đầu cuối", 0);
     check(field, "s", "🙂 đấu cuối", 0);
-    if compositor == "Sway" {
+    if matches!(compositor, "Sway" | "KWin") {
         for word in ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"] {
             gtk_entry_set_text(field, CString::new(word).unwrap().as_ptr());
             gtk_editable_set_position(field, 4);
