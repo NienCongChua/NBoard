@@ -622,6 +622,7 @@ pub struct Pending {
     alternate_offset: i32,
     selection: Option<(i32, i32)>,
     replacing_all: bool,
+    confirmed_all: bool,
     rebase: bool,
     next_message: bool,
     selecting: Option<i32>,
@@ -785,6 +786,10 @@ pub(super) fn beat() {
 /// The same for somebody whose keys never came that close together lately.
 const CALM_INTER_KEY: Duration = Duration::from_millis(3);
 const REBASE_INTER_KEY: Duration = Duration::from_millis(40);
+// In a stable field, show even an uninterrupted burst within about
+// three 60 Hz frames. Keep the longer windows for focus and editor races.
+const TYPING_GAP: Duration = Duration::from_millis(12);
+const TYPING_LIMIT: Duration = Duration::from_millis(48);
 const BATCH_LIMIT: Duration = Duration::from_millis(140);
 const AFTER_ENTER_INTER_KEY: Duration = Duration::from_millis(72);
 const EDITOR_PAIR_GAP: Duration = Duration::from_millis(24);
@@ -1105,6 +1110,7 @@ impl Field {
             next_message: after_enter.is_some_and(|age| age < AFTER_ENTER_LIMIT)
                 && !RHYTHM.with(Cell::get).is_calm()
                 && self.is_empty(),
+            confirmed_all: !self.unresolved && self.all_selected(),
             field: self,
             end,
             start,
@@ -1394,14 +1400,19 @@ impl Pending {
             (AFTER_ENTER_INTER_KEY, AFTER_ENTER_LIMIT)
         } else if self.rebase && !self.field.unresolved {
             (REBASE_INTER_KEY, AFTER_ENTER_LIMIT)
-        } else if self.rebase || self.field.selected || self.replacing_all {
+        } else if self.rebase
+            || ((self.field.selected || self.replacing_all)
+                && (!self.confirmed_all || code_profile()))
+        {
             // For a replacement, leave time for the focus/reset events
             // from a page that moved focus while the selection was active.
             (REBASE_INTER_KEY, BATCH_LIMIT)
-        } else if RHYTHM.with(Cell::get).is_calm() && !code_profile() {
-            (CALM_INTER_KEY, BATCH_LIMIT)
-        } else {
+        } else if code_profile() {
             (INTER_KEY, BATCH_LIMIT)
+        } else if RHYTHM.with(Cell::get).is_calm() {
+            (CALM_INTER_KEY, TYPING_LIMIT)
+        } else {
+            (TYPING_GAP, TYPING_LIMIT)
         }
     }
 
@@ -1868,6 +1879,7 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         alternate_offset: 0,
         selection: None,
         replacing_all: false,
+        confirmed_all: false,
         rebase: false,
         next_message: false,
         selecting: None,

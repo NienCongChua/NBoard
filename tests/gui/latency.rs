@@ -84,6 +84,7 @@ impl Run {
         let mut all: Vec<f64> = (self.sent.iter().zip(&self.shown))
             .filter_map(|(sent, shown)| Some((shown.as_ref()? - sent).max(0.0)))
             .collect();
+        println!("COVERAGE {place} {what} {}/{}", all.len(), self.sent.len());
         all.sort_by(f64::total_cmp);
         let at = |part: f64| {
             all.get(((all.len().max(1) - 1) as f64 * part).round() as usize)
@@ -159,7 +160,9 @@ unsafe fn all(d: P, place: &str, mut watch: impl FnMut(&mut Run, f64)) {
         thread::sleep(Duration::from_millis(200));
     };
     toggle();
-    right &= round(false, PACES[0]);
+    for pace in PACES {
+        right &= round(false, pace);
+    }
     toggle();
     for pace in PACES {
         right &= round(true, pace);
