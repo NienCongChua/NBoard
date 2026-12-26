@@ -225,7 +225,7 @@ pub(super) unsafe fn chromium(home: &Path) {
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
     let mut browser = chromium::Browser(
-        Command::new("chromium")
+        Command::new(super::browser())
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",

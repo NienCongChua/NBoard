@@ -545,15 +545,26 @@ impl Field {
             "atk_text_get_character_count",
             unsafe extern "C" fn(Ptr) -> i32
         )?;
-        if start != self.caret
-            || end <= start
-            || end != count(self.target)
-            || !Self::has_class(self.obj, "OmniboxViewViews")
-        {
+        if start != self.caret || end <= start || end != count(self.target) {
+            return None;
+        }
+        // The address bar of Vivaldi is a web page.
+        if Self::has_class(self.obj, "vivaldi-addressfield") {
+            return Some((start, end));
+        }
+        if !Self::is_view(self.obj, "OmniboxViewViews") {
             return None;
         }
         let parent = symbol!("atk_object_get_parent", unsafe extern "C" fn(Ptr) -> Ptr)?(self.obj);
-        (!parent.is_null() && Self::has_class(parent, "LocationBarView")).then_some((start, end))
+        (!parent.is_null() && Self::is_view(parent, "LocationBarView")).then_some((start, end))
+    }
+    /// Brave puts its name before the class of a view it extends.
+    unsafe fn is_view(obj: Ptr, class: &str) -> bool {
+        Self::attribute(obj, "class", |classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|c| c.strip_prefix("Brave").unwrap_or(c) == class)
+        })
     }
     unsafe fn set_range(&self, start: i32, end: i32) -> bool {
         symbol!(
@@ -1548,6 +1559,16 @@ impl Pending {
         if let Some(pos) = self.selecting {
             if !current.confirms(pos, self.end) {
                 self.ranged = None;
+                // A suggestion came up before the selection was made. It
+                // would stay behind the new text.
+                if let Some((from, to)) = current.completion() {
+                    if from == self.end && current.target == self.field.target {
+                        self.end = to;
+                        self.selecting = Some(self.start);
+                        self.since = Instant::now();
+                        return current.set_range(self.start, to);
+                    }
+                }
                 if (1..MAX_REPAIRS).contains(&self.repairs) && self.since.elapsed() > RANGE_LOST {
                     // The editor can miss the request of a repair. Asking
                     // for the same range again changes no text.

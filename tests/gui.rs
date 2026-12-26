@@ -69,6 +69,11 @@ extern "C" {
     fn XTestFakeButtonEvent(d: P, button: u32, down: i32, delay: usize) -> i32;
 }
 
+/// Chromium, or a browser made from it.
+fn browser() -> std::ffi::OsString {
+    env::var_os("NBOARD_TEST_BROWSER").unwrap_or_else(|| "chromium".into())
+}
+
 unsafe fn pump() {
     let until = Instant::now() + Duration::from_millis(45);
     while Instant::now() < until {

@@ -209,7 +209,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         cmd.args(["--v2", "--chromium"]).env_remove("NO_AT_BRIDGE");
         cmd
     } else {
-        let mut cmd = Command::new("chromium");
+        let mut cmd = Command::new(super::browser());
         cmd.args([
             "--ozone-platform=wayland",
             "--enable-wayland-ime",
