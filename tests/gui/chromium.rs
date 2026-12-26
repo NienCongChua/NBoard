@@ -872,6 +872,34 @@ pub unsafe fn run(home: &std::path::Path) {
         assert_eq!(selected_text(d), expected, "Ctrl+A during a pending edit");
     }
     println!("PASS Ctrl+A while the previous edit is still pending");
+    // A function key that does nothing must not take the edit before it along.
+    for (gap, delay) in [(3, 0), (12, 20)] {
+        // The page stands still for 900 ms after the 'k'.
+        for (word, expected) in [("dd", "đx"), ("vieetj", "việtx"), ("kieem", "kiêmx")] {
+            key(d, 'a' as usize, true);
+            sleep(20);
+            for c in word.chars() {
+                key(d, c as usize, false);
+                sleep(gap);
+            }
+            key(d, 0xffc5, false);
+            sleep(delay);
+            key(d, 'x' as usize, false);
+            wait_value(w, expected);
+            assert_eq!(selected_text(d), expected, "F8 after {word}");
+        }
+    }
+    println!("PASS a function key right after an edit");
+    key(d, 'a' as usize, true);
+    sleep(20);
+    for c in "daauf em".chars() {
+        key(d, c as usize, false);
+        sleep(20);
+    }
+    wait_value(w, "dầu em");
+    sleep(100);
+    key(d, 'a' as usize, true);
+    sleep(100);
     // The page changes focus just after the press, while ATK can still
     // report the selection in the first field. Never write 'd' to the next.
     key(d, 0xffc0, false);
