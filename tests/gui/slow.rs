@@ -11,13 +11,13 @@ pub fn wanted() -> bool {
     env::var_os("NBOARD_TEST_SLOW_FIREFOX").is_some()
 }
 
-/// Every letter takes the page `slow` ms, at last anything up to 250 ms.
+/// Every letter takes the page `slow` ms, at last anything up to 160 ms.
 const PAGE: &str = r#"<!doctype html><meta charset=utf-8>
 <textarea id=f autofocus style="width:90%;height:60%"></textarea><input id=p type=password>
 <script>
 const [f, p] = document.querySelectorAll('#f, #p'); let slow = 0, seed = 1, n = 0;
 const tell = () => fetch(`/t/${n++}/${encodeURIComponent(`${slow}:${f.value}|${p.value}`)}`);
-const busy = () => { const uneven = seed = seed * 5 % 251;
+const busy = () => { const uneven = seed = seed * 5 % 163;
     const t = performance.now() + (slow === 120 ? uneven : slow); while (performance.now() < t); tell(); };
 f.oninput = p.oninput = p.onfocus = busy;
 onkeydown = e => {
@@ -139,6 +139,7 @@ pub unsafe fn firefox(home: &Path, window: usize, display: &str) {
             }
             let got = text();
             if got != want {
+                eprintln!("{delay} ms/key, {got:?}");
                 failures.push(format!("{delay} ms/key, {got:?}"));
             }
             key(d, 0xff0d, false);

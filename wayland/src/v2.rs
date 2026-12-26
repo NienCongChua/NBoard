@@ -149,6 +149,11 @@ struct Field {
     /// The compositor may have dropped the edit. The old text then is news.
     doubt: bool,
     lost: Option<Lost>,
+    /// The text before the caret when Enter or Tab went out. A word does not
+    /// go on after that, even if a slow application still shows it.
+    ended: Option<String>,
+    /// Letters typed since the last confirmed text, with no edit among them.
+    flying: Option<String>,
     /// The word before the caret when the last key arrived.
     before: String,
     aside: Aside,
@@ -237,6 +242,39 @@ impl Field {
         action.bytes = self.bytes(&action);
         Some(action)
     }
+    /// The text was another one than known, for instance because the page has
+    /// just emptied the field, and the letters typed since then come after it.
+    /// Returns whether some of them are still on their way.
+    fn follow(&mut self, text: &str, cursor: u32) -> bool {
+        let Some(typed) = self.flying.as_ref().filter(|typed| !typed.is_empty()) else {
+            return false;
+        };
+        let Some(lost) = &mut self.lost else {
+            return self.editor.rebase(text, cursor, typed);
+        };
+        if lost.tab.is_some() {
+            return false;
+        }
+        let left = text.get(..cursor as usize).unwrap_or_default();
+        let mut starts = typed.char_indices().map(|(i, _)| i);
+        let expected = starts.any(|i| {
+            let have = lost.have.strip_suffix(&typed[i..]);
+            have.is_some_and(|have| Lost::new(have, None).matches(left))
+        });
+        if expected {
+            return true;
+        }
+        let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
+        let done = ends.rfind(|&i| left.ends_with(&typed[..i])).unwrap_or(0);
+        let base = &left[..left.len() - done];
+        lost.have = base.to_owned() + typed;
+        self.editor.reset();
+        self.editor.sync(base, base.len() as u32, base.len() as u32);
+        for c in typed.chars() {
+            self.editor.press(Key::Char(c));
+        }
+        true
+    }
     /// Follow an edit until the application confirms it.
     fn expect(&mut self, count: usize, bytes: usize, text: &str) {
         self.halfway = self.seen.clone().and_then(|(mut s, at, anchor)| {
@@ -260,6 +298,7 @@ impl Field {
         self.asked = 0;
         let now = Instant::now();
         self.edited = Some(now);
+        self.flying = None;
         self.old = self.seen.clone();
         self.doubt = false;
         self.slow = self.patience.usual().unwrap_or_default() * 5 / 2;
@@ -359,6 +398,8 @@ impl Field {
             self.outrun = false;
             self.doubt = false;
             self.lost = None;
+            self.flying = Some(String::new());
+            self.ended = None;
         }
         if let Some(allowed) = change.allowed {
             self.allowed = allowed;
@@ -408,13 +449,20 @@ impl Field {
             }
             self.surrounding = true;
             if let Some(lost) = &mut self.lost {
-                let left = text.get(..cursor as usize).unwrap_or_default();
                 if news {
                     lost.news = Instant::now();
                 }
-                lost.found = cursor == anchor && lost.matches(left);
+                let single = cursor == anchor;
+                if news && single {
+                    self.follow(&text, cursor);
+                }
+                let Some(lost) = &mut self.lost else {
+                    return listen;
+                };
+                let left = text.get(..cursor as usize).unwrap_or_default();
+                lost.found = single && lost.matches(left);
                 // Or it did something else with the keys, and is done.
-                let idle = lost.news.elapsed() >= SLOWEST / 2;
+                let idle = lost.news.elapsed() >= SLOWEST;
                 if !lost.found && !idle {
                     return listen;
                 }
@@ -425,9 +473,21 @@ impl Field {
                 self.last_key = Some(Instant::now());
                 if !lost.found {
                     self.lost = None;
+                    self.flying = Some(String::new());
                     self.editor.reset();
                     self.editor.sync(&text, cursor, anchor);
                 }
+                return listen;
+            }
+            let left = text.get(..cursor as usize).unwrap_or_default();
+            let ended = self.ended.as_ref().is_some_and(|old| {
+                !left.is_empty() && (old.starts_with(left) || left.ends_with(old.as_str()))
+            });
+            if ended && self.refreshing {
+                self.last_key = Some(Instant::now());
+                self.refreshing = false;
+                self.waiting = None;
+                self.editor.reset();
                 return listen;
             }
             if self.outdated && self.seen == self.old {
@@ -455,6 +515,20 @@ impl Field {
                 }
                 return listen;
             }
+            let recent = |t: Instant| Instant::now() < t + SLOWEST / 2;
+            if self.waiting.is_some_and(recent)
+                && !self.refreshing
+                && news
+                && cursor == anchor
+                && !self.editor.confirmed(&text, cursor, anchor)
+                && self.follow(&text, cursor)
+            {
+                let soon = Instant::now() + EXTRA * 3;
+                self.waiting = self.waiting.map(|t| t.max(soon));
+                self.outrun = true;
+                self.outdated = false;
+                return listen;
+            }
             // An edit is reported by applications that say nothing about a
             // key. Only a key tells whether this one has to be asked.
             let plain_key = self.length == usize::MAX && !self.refreshing;
@@ -480,6 +554,7 @@ impl Field {
             }
             self.outdated = false;
             self.outrun = false;
+            self.flying = Some(String::new());
             if self.blind.is_some() {
                 self.aside.hear(&text, cursor, anchor);
             }
@@ -1204,6 +1279,7 @@ impl Client {
             }
             if let Some((text, cursor, anchor)) = self.field.seen.clone().map(plain) {
                 self.field.editor.sync(&text, cursor, anchor);
+                self.field.flying = Some(String::new());
             }
         }
         while !self.queue.is_empty() && self.error.is_none() {
@@ -1428,6 +1504,8 @@ impl Client {
                 self.field.selecting = key == Key::Select;
                 let moves = !matches!(key, Key::Char(_) | Key::Backspace);
                 self.field.stale |= moves;
+                let left = self.field.editor.left();
+                self.field.ended = (key == Key::Break).then(|| left.to_owned());
                 self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
                 let usual = self.field.patience.usual().unwrap_or_default();
                 let slow = self.field.lost.is_some() || usual >= SLOW;
@@ -1439,6 +1517,11 @@ impl Client {
                     self.field.editor.reset();
                     self.forward(time, code, down);
                     return;
+                }
+                match (key, &mut self.field.flying) {
+                    (Key::Char(c), Some(flying)) => flying.push(c),
+                    (Key::Char(_) | Key::Backspace, _) => self.field.flying = None,
+                    _ => self.field.flying = Some(String::new()),
                 }
                 match (&mut self.field.lost, key) {
                     (Some(lost), Key::Char(c)) => lost.have.push(c),
@@ -2007,6 +2090,51 @@ mod tests {
             (action.count, action.bytes, action.text.as_str()),
             (4, 5, "ược")
         );
+    }
+
+    #[test]
+    fn a_text_from_before_the_letters_does_not_undo_them() {
+        let report = |field: &mut Field, text: &str| {
+            field.pending.text = Some((text.into(), text.len() as u32, text.len() as u32));
+            assert!(field.done());
+        };
+        let typed = |field: &mut Field, c| {
+            field.editor.press(Key::Char(c));
+            field.flying.as_mut().unwrap().push(c);
+            field.length = usize::MAX;
+            field.waiting = Some(Instant::now() + Duration::from_millis(100));
+        };
+        let mut field = Field {
+            pending: activation("chào", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        // Enter sends it, but the page is slow and still shows it.
+        field.ended = Some("chào".into());
+        field.refreshing = true;
+        field.waiting = Some(Instant::now());
+        report(&mut field, "chào");
+        assert!(field.waiting.is_none() && field.editor.left().is_empty());
+        for c in "cha".chars() {
+            typed(&mut field, c);
+        }
+        field.pending.external = true;
+        report(&mut field, "");
+        assert_eq!(field.editor.left(), "cha");
+        field.pending.external = true;
+        report(&mut field, "ch");
+        assert_eq!(field.editor.left(), "cha");
+        assert!(field.waiting.is_some());
+        report(&mut field, "cha");
+        assert!(field.waiting.is_none());
+        // The same once it was given up to be answered in time.
+        for c in " nha".chars() {
+            typed(&mut field, c);
+        }
+        field.missed();
+        report(&mut field, "Anh ");
+        assert_eq!(field.lost.as_ref().unwrap().have, "Anh nha");
+        assert_eq!(field.editor.left(), "Anh nha");
     }
 
     #[test]

@@ -659,7 +659,8 @@ impl Field {
         }
         match (key, &mut self.flying) {
             (Key::Char(c), Some(flying)) if action.forward && action.count == 0 => flying.push(c),
-            _ => self.flying = None,
+            _ if typing => self.flying = None,
+            _ => self.flying = Some(String::new()),
         }
         if typing {
             self.pending = true;
