@@ -612,6 +612,16 @@ impl Input {
             if q.doubtful(now) {
                 wl_proxy_marshal(self.context, 1, self.serial, name!(""));
             }
+            if self.turn.pending(now) {
+                q.deadline = None;
+                q.refreshing = false;
+                q.search = None;
+                q.confirmed = None;
+                q.insertion = None;
+                let event = q.events.pop_front()?;
+                self.deliver(event);
+                continue;
+            }
             let edited = q.insertion.is_some() || (q.typing && !q.refreshing);
             let expected = q.deadline.is_some();
             if let Some(deadline) = q.waiting(&mut self.editor, now) {

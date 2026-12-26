@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::FromRawFd;
 use std::ptr::null_mut;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Obj = *mut c_void;
 type Str = *const c_char;
@@ -235,6 +235,8 @@ struct Input {
     /// The last word that was composed, until a report confirms it.
     word: String,
     moved: bool,
+    /// The application has told some text of this field.
+    heard: bool,
     /// A text-input-v2 client (Qt), which applies a deletion only together
     /// with text. KWin sends the language for these.
     whole: bool,
@@ -250,7 +252,60 @@ struct Input {
     aside: Aside,
     backspace: bool,
     kwin: Option<kwin::Queue>,
+    turn: Turn,
     eaten: std::collections::HashSet<u32>,
+}
+
+/// Tab, also with Shift: the next keys are meant for another field.
+fn is_tab((sym, flags): (u32, u32)) -> bool {
+    matches!(sym, 0xff09 | 0xfe20) && flags & !3 == 0
+}
+
+/// Whether an application has caught up with Tab. Until then the old field
+/// would take text that was typed for the next one, perhaps a password. Keys
+/// arrive in the right one, so they are passed on as they are.
+#[derive(Default)]
+struct Turn {
+    tab: Option<Instant>,
+    /// When the application was sent something, and has not answered yet.
+    sent: Option<Instant>,
+    lag: Duration,
+    /// The last word from before Tab, until a report shows it. Firefox tells
+    /// at once what it knew before the page got to the latest keys.
+    word: Option<String>,
+}
+impl Turn {
+    const LEAST: Duration = Duration::from_millis(150);
+    const MOST: Duration = Duration::from_secs(3);
+    fn send(&mut self, now: Instant) {
+        self.sent.get_or_insert(now);
+    }
+    fn answer(&mut self, now: Instant) {
+        if let Some(sent) = self.sent.take() {
+            self.lag = now - sent;
+        }
+    }
+    fn hear(&mut self, text: &str, now: Instant) {
+        if self.word.as_ref().is_some_and(|word| text.contains(word)) {
+            self.word = None;
+            // Tab itself comes next.
+            if let Some(tab) = self.tab.replace(now) {
+                self.lag = self.lag.max(now - tab);
+            }
+        }
+    }
+    fn pending(&mut self, now: Instant) -> bool {
+        let Some(tab) = self.tab else { return false };
+        let silent = self.sent.map_or(Duration::ZERO, |sent| now - sent);
+        let mut wait = (self.lag.max(silent) * 2).clamp(Self::LEAST, Self::MOST);
+        if self.word.is_some() {
+            wait = Self::MOST;
+        }
+        if now - tab >= wait {
+            self.tab = None;
+        }
+        self.tab.is_some()
+    }
 }
 
 fn allowed(hint: u32, purpose: u32) -> bool {
@@ -274,6 +329,7 @@ impl Input {
             mute: false,
             word: String::new(),
             moved: false,
+            heard: false,
             whole: false,
             failed: false,
             composer: Composer::default(),
@@ -284,6 +340,7 @@ impl Input {
             aside: Aside::default(),
             backspace,
             kwin: None,
+            turn: Turn::default(),
             eaten: Default::default(),
         }
     }
@@ -298,6 +355,8 @@ impl Input {
             self.context = null_mut();
         }
         self.serial = 0;
+        self.turn.tab = None;
+        self.turn.sent = None;
         if let Some(q) = &mut self.kwin {
             *q = kwin::Queue::default();
         }
@@ -385,12 +444,14 @@ impl Input {
         }
         step.consumed
     }
-    unsafe fn commit(&self, text: &str) {
+    unsafe fn commit(&mut self, text: &str) {
+        self.turn.send(Instant::now());
         if let Ok(text) = CString::new(text) {
             wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
         }
     }
-    unsafe fn show(&self, text: &str) {
+    unsafe fn show(&mut self, text: &str) {
+        self.turn.send(Instant::now());
         let end = text.len() as u32;
         if let Ok(text) = CString::new(text) {
             wl_proxy_marshal(self.context, 3, 0u32, end, 5u32);
@@ -400,7 +461,8 @@ impl Input {
         }
     }
 
-    unsafe fn replace(&self, action: &Action, time: u32) -> bool {
+    unsafe fn replace(&mut self, action: &Action, time: u32) -> bool {
+        self.turn.send(Instant::now());
         if self.terminal {
             // A terminal hands the text to its program as it is.
             let all = "\x7f".repeat(action.count) + &action.text;
@@ -460,7 +522,7 @@ impl Input {
             } else if self.kwin.is_some() && self.aside.asks() {
                 // Firefox reports late, or when text is committed.
                 let now = Instant::now();
-                self.late = Some(now + std::time::Duration::from_millis(1500));
+                self.late = Some(now + Duration::from_millis(1500));
                 // Qt always reports, though sometimes later than this. Only
                 // Konsole never does.
                 let soon = now + self.aside.patience(!self.mute);
@@ -477,6 +539,16 @@ impl Input {
                 self.aside.key(key);
                 return false;
             }
+            let mut tabbed = false;
+            if self.turn.pending(Instant::now()) {
+                self.editor.reset();
+                return false;
+            }
+            if is_tab((sym, flags)) && !self.terminal {
+                self.turn.tab = Some(Instant::now());
+                self.turn.word = None;
+                tabbed = true;
+            }
             if self.mute && self.reports && matches!(key, Key::Char(_)) {
                 // Edit directly only within a word that is already there.
                 // The reports may stop at any time in such an application.
@@ -484,6 +556,10 @@ impl Input {
             }
             if self.composing() {
                 if self.composer.vim_command(key) || !self.compose(key) {
+                    let word = self.word.trim();
+                    if tabbed && self.heard && !word.is_empty() {
+                        self.turn.word = Some(word.to_owned());
+                    }
                     return false;
                 }
                 self.eaten.insert(code);
@@ -589,7 +665,7 @@ unsafe extern "C" fn activation(
         im.composer.forget();
         (im.reports, im.mute, im.composed) = (false, false, false);
         im.word.clear();
-        (im.failed, im.whole) = (false, false);
+        (im.failed, im.whole, im.heard) = (false, false, false);
         im.context = ctx;
         return listen(ctx, state, context);
     }
@@ -617,6 +693,8 @@ unsafe extern "C" fn context(
                 let cursor = (*a.add(1)).u;
                 let anchor = (*a.add(2)).u;
                 im.believe(value, cursor);
+                im.heard |= !value.is_empty();
+                im.turn.hear(value, Instant::now());
                 if im.late.is_some_and(|t| Instant::now() < t) {
                     im.aside.hear(value, cursor, anchor);
                     if let Some(action) = im.aside.finish(&mut im.editor) {
@@ -669,6 +747,7 @@ unsafe extern "C" fn context(
         5 => im.whole = true,
         4 => {
             im.serial = (*a).u;
+            im.turn.answer(Instant::now());
             if let Some(q) = &mut im.kwin {
                 q.commit(&mut im.editor);
             }
@@ -808,4 +887,41 @@ fn protected_fields_are_excluded() {
     }
     assert!(allowed(4, 0));
     assert!(allowed(0, 5));
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    #[test]
+    fn keys_after_tab_wait_for_a_slow_application() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut turn = Turn::default();
+        assert!(!turn.pending(start));
+        // One that answers at once has long changed the field.
+        turn.send(start);
+        turn.answer(start + ms(5));
+        turn.tab = Some(start + ms(10));
+        assert!(turn.pending(start + ms(100)));
+        assert!(!turn.pending(start + ms(170)));
+        // No answer yet: it has not come to Tab either.
+        turn.send(start + ms(1000));
+        turn.tab = Some(start + ms(1010));
+        assert!(turn.pending(start + ms(2000)));
+        turn.answer(start + ms(2100));
+        assert!(turn.pending(start + ms(2200)));
+        assert!(!turn.pending(start + ms(4100)));
+        // It answers, but shows the text from before.
+        turn = Turn {
+            tab: Some(start),
+            word: Some("tiếng".into()),
+            ..Turn::default()
+        };
+        turn.hear("được rồi. tiên", start + ms(400));
+        assert!(turn.pending(start + ms(500)));
+        turn.hear("được rồi. tiếng ", start + ms(500));
+        assert!(turn.pending(start + ms(1400)));
+        assert!(!turn.pending(start + ms(1600)));
+        assert!(is_tab((0xfe20, 1)) && !is_tab((0xff09, 4)));
+    }
 }

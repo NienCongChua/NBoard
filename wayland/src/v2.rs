@@ -696,10 +696,6 @@ unsafe extern "C" fn registry(
     0
 }
 
-fn is_tab((sym, flags): (u32, u32)) -> bool {
-    matches!(sym, 0xff09 | 0xfe20) && flags & !3 == 0
-}
-
 fn strict(var: impl Fn(&str) -> String) -> Option<bool> {
     let set = |names: &[&str]| names.iter().any(|name| !var(name).is_empty());
     if set(&["SWAYSOCK", "LABWC_PID"]) {
