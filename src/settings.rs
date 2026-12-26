@@ -373,11 +373,34 @@ fn refresh() {
 fn save(name: &str, text: &str) -> io::Result<()> {
     let dir = directory().ok_or_else(|| io::Error::other("HOME is not set"))?;
     fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
-    let path = fs::canonicalize(&path).unwrap_or(path);
-    let new = path.with_extension(format!("new{}", std::process::id()));
-    fs::write(&new, text)?;
-    fs::rename(new, path)
+    save_file(&dir.join(name), text)
+}
+
+fn save_file(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Update the target of an existing symlink, just like the installer.
+    let path = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e),
+    };
+    let mode = match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Some(meta.permissions().mode() & 0o777),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Not a regular file",
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    crate::atomic::write_atomic(
+        &path,
+        text.as_bytes(),
+        mode.unwrap_or(0o600),
+        mode.is_some(),
+    )
 }
 fn source(name: &str) -> io::Result<String> {
     let dir = directory().ok_or_else(|| io::Error::other("HOME is not set"))?;
@@ -494,6 +517,26 @@ pub fn toggled(app: &str, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_writes_are_private_and_preserve_existing_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = env::temp_dir().join(format!("nboard-settings-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config");
+        let link = dir.join("link");
+        save_file(&path, "one").unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        symlink(&path, &link).unwrap();
+        for mode in [0o600, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            save_file(&link, "two").unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn files_are_read_line_by_line() {

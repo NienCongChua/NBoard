@@ -1,6 +1,8 @@
 //! A deterministic, per-field editing session. No timer, global key listener,
 //! clipboard, or background tasks are needed by the composer.
 #![forbid(unsafe_code)]
+#[doc(hidden)]
+pub mod atomic;
 pub mod charset;
 pub mod compose;
 mod english;
