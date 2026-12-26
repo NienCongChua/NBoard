@@ -234,6 +234,7 @@ Lệnh cuối cho biết lựa chọn hiện tại và các bộ gõ im-config t
 | WebKitGTK 6 | Mô-đun GTK 4 | WebKitGTK 6 |
 | Qt 5, Qt 6 | `nboard-qt`, máy chủ giao thức IBus riêng | Qt 5.15, Qt 6.12 |
 | Flatpak (GTK 3, GTK 4, Qt 6) | Cổng IBus qua `nboard-qt --portal` | GNOME Text Editor, Mousepad, KWrite |
+| Snap trên X11 (GTK 3, Qt 6) | Bus riêng của NBoard, hoặc cổng IBus với Qt 6 | Firefox, Chromium, QOwnNotes |
 | Zed, terminal X11, Emacs, Java, Wine | XIM qua `nboard-xim` | Zed 1.18.1, xed qua XIM |
 
 Các phép thử trên dùng X11, gõ ở nhiều tốc độ từ 0 đến 120 ms mỗi phím, có lượt chạy khi CPU bận và khi ứng dụng bị đóng băng ngẫu nhiên giữa lúc gõ. Bấm vào từng mục dưới đây để xem ghi chú riêng.
@@ -427,7 +428,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
 - Gói đồ họa dựng sẵn có cho x86-64 và ARM64, với glibc 2.34 trở lên hoặc musl. ARMv7, i686 và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
-- Firefox bản Snap được thử trên X11 trong một không gian tệp giống của Snap, nhưng chưa thử dưới lớp cách ly AppArmor thật.
+- Snap được thử trên X11 trong máy ảo Ubuntu 24.04 có AppArmor: Firefox 162, Chromium và QOwnNotes (Qt 6.10) gõ đúng. Ứng dụng GTK 4 bản Snap (như GNOME Text Editor) và ứng dụng dựng bằng Qt 5 đời cũ (như FeatherPad) chưa gõ được tiếng Việt, vì gói của chúng không có mô-đun IBus dùng được. Bản 0.3.0 chưa gõ được trong ứng dụng Snap khi AppArmor đang bật.
 - Trên X11, Firefox bản Snap và Flatpak hiện từ đang gõ rồi mới ghi vào ô khi gõ xong, và chưa sửa được dấu của từ đã gõ trước đó.
 - KDE Plasma trên máy rất chậm: bấm Tab rồi gõ ngay có thể làm vài phím đầu ở ô sau bị đảo thứ tự hoặc mất, vì KWin không giao bàn phím cho bộ gõ trong lúc đổi ô.
 - Trang web treo nhiều giây trong khi vẫn gõ có thể làm mất vài chữ gõ ngay sau phím Tab.
