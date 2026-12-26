@@ -21,13 +21,20 @@ fn pad(buf: &mut Vec<u8>) {
     buf.resize((buf.len() + 3) & !3, 0);
 }
 fn words(data: &[u16]) -> Vec<u8> {
-    data.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    let mut bytes = Vec::with_capacity(data.len() * 2);
+    for value in data {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    bytes
 }
-fn frame(op: u8, mut body: Vec<u8>) -> Vec<u8> {
-    pad(&mut body);
-    let mut result = vec![op, 0];
-    result.extend_from_slice(&((body.len() / 4) as u16).to_ne_bytes());
-    result.append(&mut body);
+fn frame(op: u8, body: impl AsRef<[u8]>) -> Vec<u8> {
+    let body = body.as_ref();
+    let len = (body.len() + 3) & !3;
+    let mut result = Vec::with_capacity(4 + len);
+    result.extend_from_slice(&[op, 0]);
+    result.extend_from_slice(&((len / 4) as u16).to_ne_bytes());
+    result.extend_from_slice(body);
+    result.resize(4 + len, 0);
     result
 }
 fn descriptors(list: &[(u16, u16, &str)]) -> Vec<u8> {
@@ -182,7 +189,7 @@ impl Client {
             return Vec::new();
         }
         self.finish(d, text);
-        self.drain(d)
+        self.drain(Vec::new())
     }
     /// Give up on an application that did not select or tell anything.
     pub fn tick(&mut self, d: &Display) -> Vec<Vec<u8>> {
@@ -190,7 +197,7 @@ impl Client {
             return Vec::new();
         }
         self.finish(d, None);
-        self.drain(d)
+        self.drain(Vec::new())
     }
     // The word before the caret is known now, or stays unknown. A selection
     // is replaced by the corrected word or removed before the key goes on.
@@ -258,7 +265,7 @@ impl Client {
         back[9] = display.backspace;
         back[36..38].fill(0);
         for _ in 0..edit.remove {
-            self.output.push_back(frame(60, back.clone()));
+            self.output.push_back(frame(60, &back));
         }
         self.commit(ic, compound);
         true
@@ -498,11 +505,9 @@ impl Client {
             }
             _ => {}
         }
-        out.extend(self.drain(d));
-        out
+        self.drain(out)
     }
-    fn drain(&mut self, _: &Display) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
+    fn drain(&mut self, mut out: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         while self.waiting.is_none() {
             let Some(msg) = self.output.pop_front() else {
                 break;
@@ -520,7 +525,28 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::compound;
+    use super::{compound, frame, word, words, Client};
+
+    #[test]
+    fn frames_are_padded_without_changing_the_key_or_reply_order() {
+        for size in 0..=40 {
+            let data = vec![7; size];
+            let packet = frame(60, &data);
+            assert_eq!(packet[0..2], [60, 0]);
+            assert_eq!(word(&packet, 2) as usize * 4 + 4, packet.len());
+            assert_eq!(&packet[4..4 + size], data);
+            assert!(packet[4 + size..].len() < 4);
+            assert!(packet[4 + size..].iter().all(|&b| b == 0));
+        }
+        let mut client = Client::new(1);
+        let reply = frame(62, words(&[1, 7]));
+        client.commit(7, b"abc".to_vec());
+        client.output.push_back(frame(60, words(&[1, 7])));
+        let sent = client.drain(vec![reply]);
+        assert_eq!(sent.iter().map(|p| p[0]).collect::<Vec<_>>(), [62, 63, 61]);
+        assert_eq!(client.waiting, Some(7));
+        assert_eq!(client.output.len(), 1);
+    }
 
     // Like Xlib: Latin-1 bytes, anything else in a UTF-8 segment.
     fn encode(text: &str) -> Option<Vec<u8>> {

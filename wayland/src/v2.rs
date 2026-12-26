@@ -514,10 +514,11 @@ impl Field {
                 }
                 return listen;
             }
+            let confirmed = self.waiting.is_some() && self.editor.confirmed(&text, cursor, anchor);
             if self.waiting.is_some()
                 && !self.refreshing
                 && (halfway || !change.external || behind)
-                && !self.editor.confirmed(&text, cursor, anchor)
+                && !confirmed
             {
                 // Replacement may echo the deletion before the insertion.
                 if self.even() {
@@ -534,7 +535,7 @@ impl Field {
                 && !self.refreshing
                 && news
                 && cursor == anchor
-                && !self.editor.confirmed(&text, cursor, anchor)
+                && !confirmed
                 && self.follow(&text, cursor)
             {
                 let soon = Instant::now() + EXTRA * 3;
@@ -566,7 +567,10 @@ impl Field {
                 self.skip_refresh = false;
             }
             self.waiting = None;
-            if self.refreshing {
+            // Time spent waiting for a confirmed edit is not a typing
+            // pause. A fresh matching report already answers the caret
+            // query that the next queued key would otherwise send.
+            if self.refreshing || (news && confirmed) {
                 self.last_key = Some(Instant::now());
                 self.refreshing = false;
             }
@@ -592,6 +596,7 @@ const TERMINAL: u32 = 13;
 const STRIKES: u8 = 3;
 /// A terminal has drawn a picture after that, if the computer is not slow.
 const FRAME: Duration = Duration::from_millis(25);
+const REPLY_LIMIT: Duration = Duration::from_millis(600);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
 /// An application that takes this long may still be busy with older keys.
@@ -639,22 +644,40 @@ struct Pace {
     frames: bool,
     /// About the longest that such an answer took lately.
     lag: Duration,
+    /// How long the compositor lately stood still at a time.
+    stall: Duration,
 }
 impl Pace {
+    /// The compositor has passed on the last key by now.
+    fn arrive(&mut self, now: Instant) {
+        self.arrived = true;
+        let heard = self.heard.max(self.shared);
+        // Unless there was an answer since then, that was only now.
+        let known = |sent| now - sent < BUSY || self.frames && heard > Some(sent);
+        self.sent = self.sent.map(|t| if known(t) { t } else { now });
+    }
+    /// The compositor took so long to read something.
+    fn stalled(&mut self, time: Duration) {
+        self.stall = if time < BUSY {
+            self.stall / 2
+        } else {
+            time.max(self.stall * 3 / 4).min(REPLY_LIMIT)
+        };
+    }
     fn send(&mut self) {
         self.owed += 1;
         self.arrived = false;
         self.sent = Some(Instant::now());
     }
     fn reply(&mut self, now: Instant) {
+        if let Some(sent) = self.sent.filter(|_| self.owed > 0) {
+            let lag = now.saturating_duration_since(sent);
+            self.lag = lag.max(self.lag * 3 / 4).min(FRAME * 10);
+        }
         if self.texts > 0 {
             self.texts -= 1;
             self.shared = Some(now);
             return;
-        }
-        if let Some(sent) = self.sent.filter(|_| self.owed > 0) {
-            let lag = now.saturating_duration_since(sent);
-            self.lag = lag.max(self.lag * 3 / 4).min(FRAME * 10);
         }
         self.replies |= self.owed > 0;
         self.owed = self.owed.saturating_sub(1);
@@ -663,15 +686,27 @@ impl Pace {
     /// Until when text has to wait, unless there is a reply before.
     fn until(&self) -> Option<Instant> {
         let sent = self.sent.filter(|_| self.owed > 0)?;
+        // A terminal can acknowledge the preceding commit and several
+        // keys in one frame. Allow the first frame to arrive too, even
+        // before we have learned that the application sends replies.
+        if self.frames {
+            let frame = self.heard.max(self.shared).filter(|t| *t > sent);
+            return Some(match frame {
+                // It passes on the last key, and then what the terminal
+                // says to it, each only after it stood still.
+                Some(t) => t + self.lag.max(FRAME).max(self.stall * 2),
+                None => sent + REPLY_LIMIT,
+            });
+        }
         Some(match self.heard.filter(|heard| *heard > sent) {
             // One reply for several keys: this was probably the last.
-            Some(heard) if self.frames => heard + self.lag.max(FRAME),
             Some(heard) => heard + Duration::from_millis(15),
             None if self.replies && self.shared.is_some_and(|t| t > sent) => {
                 sent + Duration::from_millis(60)
             }
+            None if self.replies => sent + REPLY_LIMIT,
             // It says nothing at all, like Chromium.
-            None => sent + Duration::from_millis(if self.replies { 600 } else { 20 }),
+            None => sent + Duration::from_millis(20),
         })
     }
     /// The same, but giving up on the replies after that.
@@ -680,10 +715,11 @@ impl Pace {
         if now < until {
             return Some(until);
         }
-        self.replies &= self
-            .heard
-            .max(self.shared)
-            .is_some_and(|heard| heard > sent);
+        let answered = self.heard.max(self.shared).is_some_and(|t| t > sent);
+        self.replies &= answered;
+        // A silent terminal should not pay the full timeout on every edit.
+        // The next content_type report restores frame pacing.
+        self.frames &= answered;
         self.owed = 0;
         self.texts = 0;
         None
@@ -872,6 +908,10 @@ impl Client {
                 return;
             }
         }
+        if over && self.field.pace.frames && !self.pulse.is_null() {
+            // Whether the compositor stands still is not known yet.
+            return;
+        }
         if self.field.surrounding || self.field.pace.busy(now).is_none() {
             self.launch();
         }
@@ -969,10 +1009,9 @@ impl Client {
     fn answered(&mut self, sent: Instant) {
         let now = Instant::now();
         let pace = &mut self.field.pace;
+        pace.stalled(now - sent);
         if !pace.arrived && pace.sent.is_some_and(|t| t <= sent) {
-            // The last key has only reached the application now.
-            pace.arrived = true;
-            pace.sent = pace.sent.map(|t| if now - t < BUSY { t } else { now });
+            pace.arrive(now);
         }
         if now - sent < BUSY {
             self.awake = Some(sent);
@@ -1166,10 +1205,13 @@ impl Client {
             self.held.remove(&code);
         } else {
             self.held.insert(code);
-            if self.layout.key(code).is_some_and(is_tab) {
+            let key = self.layout.key(code);
+            if key.is_some_and(is_tab) {
                 self.tabbed = Some(Instant::now());
             }
-            if !self.field.surrounding {
+            // Nothing answers Shift alone.
+            let modifier = key.is_some_and(|(sym, _)| (0xffe1..=0xffee).contains(&sym));
+            if !self.field.surrounding && !modifier {
                 self.field.pace.send();
             }
         }
@@ -1725,6 +1767,10 @@ unsafe extern "C" fn method(
                 f.heard |= f.sync.is_null() && c.field.pending.text.is_some();
             }
             let listening = c.field.done();
+            let held = c.flight.as_ref().is_some_and(|f| f.held);
+            if held && c.field.pace.frames && c.field.pace.owed > 0 && c.pulse.is_null() {
+                c.ping();
+            }
             if refocused {
                 c.leave(listening);
             }
@@ -2020,6 +2066,110 @@ mod tests {
         let sent = pace.sent.unwrap();
         pace.reply(sent + ms(1));
         assert_eq!(pace.busy(sent + ms(2)), Some(sent + ms(20)));
+    }
+
+    #[test]
+    fn a_terminal_frame_can_cover_both_a_commit_and_later_keys() {
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        let late = sent + Duration::from_millis(400);
+        assert_eq!(pace.busy(late), Some(sent + REPLY_LIMIT));
+        pace.reply(late);
+        assert!(pace.busy(late).is_none());
+
+        let mut pace = Pace {
+            frames: true,
+            texts: 1,
+            ..Pace::default()
+        };
+        pace.send();
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + FRAME);
+        assert_eq!(pace.busy(sent + FRAME), Some(sent + FRAME * 2));
+        assert!(pace.busy(sent + FRAME * 2).is_none());
+    }
+
+    #[test]
+    fn text_waits_for_a_terminal_behind_a_compositor_that_stands_still() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            texts: 1,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(2));
+        pace.stalled(ms(150));
+        assert_eq!(pace.busy(sent + ms(100)), Some(sent + ms(302)));
+        pace.stalled(ms(1));
+        pace.stalled(ms(1));
+        assert_eq!(pace.stall, ms(150) / 4);
+    }
+
+    #[test]
+    fn an_answer_counts_before_it_is_known_that_the_key_arrived() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(150));
+        pace.arrive(sent + ms(151));
+        assert_eq!(pace.busy(sent + ms(151)), Some(sent + ms(300)));
+        assert!(pace.busy(sent + ms(300)).is_none());
+        assert!(pace.frames && pace.replies);
+        // Without one the time starts when the key arrived.
+        pace.send();
+        let sent = pace.sent.unwrap();
+        (pace.heard, pace.shared) = (None, None);
+        pace.arrive(sent + ms(150));
+        assert_eq!(pace.busy(sent), Some(sent + ms(150) + REPLY_LIMIT));
+    }
+
+    #[test]
+    fn a_silent_terminal_only_pays_for_one_missing_frame() {
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        assert!(pace.busy(sent + REPLY_LIMIT).is_none());
+        pace.send();
+        let sent = pace.sent.unwrap();
+        assert_eq!(pace.busy(sent), Some(sent + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn only_a_confirmed_reply_renews_the_caret_after_a_stall() {
+        let mut field = Field {
+            pending: activation("d", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        let sent = Instant::now() - PAUSE;
+        field.last_key = Some(sent);
+        let edit = field.editor.press(Key::Char('d'));
+        field.expect(edit.count, edit.bytes, &edit.text);
+        field.pending.text = Some(("d".into(), 1, 1));
+        assert!(field.done());
+        assert_eq!(field.last_key, Some(sent));
+        field.pending.text = Some(("đ".into(), 2, 2));
+        assert!(field.done());
+        let confirmed = field.last_key.unwrap();
+        assert!(confirmed > sent);
+        field.pending.text = Some(("đ".into(), 0, 0));
+        assert!(field.done());
+        assert_eq!(field.last_key, Some(confirmed));
     }
 
     #[test]

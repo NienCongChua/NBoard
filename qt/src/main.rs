@@ -24,7 +24,7 @@ fn nil() -> P {
     std::ptr::null_mut()
 }
 use nboard::{Edit, Key, Session};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 type P = *mut c_void;
 type Str = *const c_char;
 macro_rules! c {
@@ -105,6 +105,8 @@ struct Context {
     protected: bool,
     snapshot: Option<(String, String, bool)>,
     queue: Queue,
+    /// Only for a program that may not wait for the answer to a key.
+    ahead: Option<ahead::Ahead>,
 }
 // The program behind each connection, by its unique bus name.
 static APPS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -183,6 +185,7 @@ impl Context {
     fn reset(&mut self) {
         self.session.clear();
         self.snapshot = None;
+        self.ahead = self.ahead.take().map(|_| ahead::Ahead::default());
         self.queue = Queue::Idle;
     }
 
@@ -232,6 +235,7 @@ impl Context {
 #[derive(Default)]
 struct Server {
     next: u64,
+    portal: bool,
     fields: HashMap<String, Context>,
 }
 struct Request {
@@ -304,9 +308,20 @@ impl Request {
         }
         if field.off {
             field.session.observe(Key::from_sym(sym, state));
+            if let Some(ahead) = &mut field.ahead {
+                *ahead = ahead::Ahead::default();
+            }
             return false;
         }
         let edit = field.press(sym, state);
+        if let Some(ahead) = &mut field.ahead {
+            let now = Instant::now();
+            match Key::from_sym(sym, state) {
+                Key::Backspace if edit.forward => ahead.edit(1, "", now),
+                _ if edit.forward => ahead.unknown(now),
+                _ => ahead.edit(edit.remove, &edit.text, now),
+            }
+        }
         self.apply(&edit);
         if edit.forward && field.queue != Queue::Idle {
             // Keep Backspace, navigation, selection and Enter after any
@@ -343,6 +358,14 @@ impl Request {
                         // Pass more than a session keeps, so that it can see that
                         // the text was cut and does not take it for the whole line.
                         let start = a.char_indices().rev().nth(REPORT).map_or(0, |(i, _)| i);
+                        let first = utf16_index(text, caret.min(anchor)).unwrap_or(index);
+                        let now = Instant::now();
+                        let old = |ahead: &mut ahead::Ahead| !ahead.hear(&text[..first], now);
+                        if field.ahead.as_mut().is_some_and(old) {
+                            (api().g_variant_unref)(string);
+                            (api().g_variant_unref)(value);
+                            return;
+                        }
                         field.snapshot = Some((
                             a[start..].to_string(),
                             b.chars().take(REPORT).collect(),
@@ -409,6 +432,7 @@ unsafe fn handle(req: &Request, service: &mut Server, member: &str) -> P {
             id,
             Context {
                 owner: owner.into_owned(),
+                ahead: service.portal.then(ahead::Ahead::default),
                 ..Context::default()
             },
         );
@@ -499,7 +523,10 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
         }
         return msg;
     }
-    if kind == 1 && !name.is_null() && !from.is_null() && gnome::takes(msg) {
+    let portal = (*data.cast::<Mutex<Server>>())
+        .lock()
+        .is_ok_and(|s| s.portal);
+    if kind == 1 && !portal && !name.is_null() && !from.is_null() && gnome::takes(msg) {
         return gnome::filter(bus, msg, incoming, nil());
     }
     if kind != 1
@@ -537,6 +564,48 @@ unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
     (api().g_object_unref)(reply);
     (api().g_object_unref)(msg);
     nil()
+}
+/// The same on the session bus, where Flatpak and Snap ask for IBus. Fields of
+/// Qt are served here: it makes each edit in the text it has then, so nothing
+/// has to wait for its reports.
+unsafe extern "C" fn portal_filter(bus: P, msg: P, incoming: i32, data: P) -> P {
+    if incoming == 0 {
+        return msg;
+    }
+    let kind = (api().g_dbus_message_get_message_type)(msg);
+    let name = (api().g_dbus_message_get_member)(msg);
+    let from = (api().g_dbus_message_get_sender)(msg);
+    let path = (api().g_dbus_message_get_path)(msg);
+    if name.is_null() || from.is_null() || path.is_null() {
+        return msg;
+    }
+    let ours = kind == 4
+        || kind == 1 && {
+            let from = CStr::from_ptr(from).to_string_lossy();
+            let path = CStr::from_ptr(path).to_string_lossy();
+            let known =
+                |s: MutexGuard<Server>| s.fields.get(&*path).is_some_and(|f| f.owner == from);
+            let new = CStr::from_ptr(name).to_bytes() == b"CreateInputContext";
+            let server = (*data.cast::<Mutex<Server>>()).lock();
+            new && path == "/org/freedesktop/IBus" && gnome::client(msg).starts_with('Q')
+                || server.is_ok_and(known)
+        };
+    if ours {
+        filter(bus, msg, incoming, data)
+    } else {
+        gnome::filter(bus, msg, incoming, nil())
+    }
+}
+unsafe fn add_portal(bus: P) {
+    // Other numbers than those of the fields that are not of Qt.
+    let next = 1_000_000;
+    let server = Server {
+        next,
+        portal: true,
+        ..Server::default()
+    };
+    let data = Box::into_raw(Box::new(Mutex::new(server)));
+    (api().g_dbus_connection_add_filter)(bus, portal_filter, data.cast(), destroy);
 }
 unsafe extern "C" fn destroy(data: P) {
     drop(Box::from_raw(data.cast::<Mutex<Server>>()));
@@ -657,6 +726,10 @@ const BUS: &str = r#"<busconfig>
 <!-- Qt can queue several surrounding-text updates per keystroke during
      a burst. Bound outstanding replies on this private connection only. -->
 <limit name="max_replies_per_connection">4096</limit>
+<!-- snapd lets its programs reach the socket of an input method, but has no
+     rule for the messages on it: the bus of IBus itself does not ask AppArmor.
+     Programs still cannot listen to each other here. -->
+<apparmor mode="disabled"/>
 <policy context="default">
   <allow send_destination="*"/>
   <allow receive_sender="*"/>
@@ -765,6 +838,7 @@ fn login(pid: u32) -> io::Result<()> {
         "Qt login startup timed out",
     ))
 }
+mod ahead;
 mod gnome;
 
 fn main() -> io::Result<()> {

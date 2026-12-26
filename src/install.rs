@@ -47,8 +47,22 @@ fn location() -> io::Result<Layout> {
     })
 }
 
-// Write atomically so that a running process can keep the old mapping.
 fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic(path, bytes, mode, false)
+}
+
+fn write_config(path: &Path, bytes: &[u8], original_mode: Option<u32>) -> io::Result<()> {
+    write_atomic(
+        path,
+        bytes,
+        original_mode.unwrap_or(0o644),
+        original_mode.is_some(),
+    )
+}
+
+// Write atomically so that a running process can keep the old mapping.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32, preserve_mode: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| invalid("Invalid destination"))?;
@@ -57,11 +71,18 @@ fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut out = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .mode(mode)
+        .mode(if preserve_mode { 0o600 } else { mode })
         .open(&tmp)?;
     let result = out
         .write_all(bytes)
-        .and_then(|_| out.sync_all())
+        .and_then(|_| {
+            // umask applies to new files. Restore the original permissions
+            // of an existing config only after its contents are complete.
+            if preserve_mode {
+                out.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            out.sync_all()
+        })
         .and_then(|_| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);

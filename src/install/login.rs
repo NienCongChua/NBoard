@@ -272,7 +272,7 @@ unset _nboard_base
             // Upgrade the block of an earlier version in place. The backup of
             // the original .xsessionrc from that activation stays valid.
             bytes.splice(pos..pos + old.len(), block.bytes());
-            write(&self.profile(), &bytes, mode)?;
+            write_atomic(&self.profile(), &bytes, mode, !absent)?;
             println!("Updated the NBoard login block");
         } else if find(&bytes, block.as_bytes()).is_none() {
             if find(&bytes, BEGIN.as_bytes()).is_some() || find(&bytes, END.as_bytes()).is_some() {
@@ -305,7 +305,7 @@ unset _nboard_base
                 0o600,
             )?;
             bytes.extend_from_slice(block.as_bytes());
-            write(&self.profile(), &bytes, mode)?;
+            write_atomic(&self.profile(), &bytes, mode, !absent)?;
             println!("Login backup: {}", version.display());
         }
         self.prefer_nboard()?;
@@ -330,7 +330,7 @@ unset _nboard_base
             if bytes.is_empty() && fs::read(self.base.join("login-origin"))? == b"absent" {
                 fs::remove_file(self.profile())?;
             } else {
-                write(&self.profile(), &bytes, mode)?;
+                write_atomic(&self.profile(), &bytes, mode, true)?;
             }
         } else if find(&bytes, BEGIN.as_bytes()).is_some() || find(&bytes, END.as_bytes()).is_some()
         {
@@ -521,8 +521,12 @@ mod tests {
         let mut upgraded = String::new();
         for old in l.earlier() {
             fs::write(l.profile(), format!("# mine\n{old}# after\n")).unwrap();
+            // Even a common umask of 022 would remove group write access
+            // if replacing the file used only the creation mode.
+            fs::set_permissions(l.profile(), fs::Permissions::from_mode(0o760)).unwrap();
             assert!(l.active());
             l.activate().unwrap();
+            assert_eq!(l.original().unwrap().unwrap().1, 0o760);
             upgraded = fs::read_to_string(l.profile()).unwrap();
             assert_eq!(upgraded, format!("# mine\n{}# after\n", l.block()));
             assert!(l.active());
@@ -531,6 +535,7 @@ mod tests {
         l.activate().unwrap();
         assert_eq!(fs::read_to_string(l.profile()).unwrap(), upgraded);
         l.restore().unwrap();
+        assert_eq!(l.original().unwrap().unwrap().1, 0o760);
         assert_eq!(
             fs::read_to_string(l.profile()).unwrap(),
             "# mine\n# after\n"

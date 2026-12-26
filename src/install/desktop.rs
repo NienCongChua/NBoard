@@ -71,8 +71,8 @@ impl Layout {
     fn autostart(&self) -> PathBuf {
         self.config().join("autostart/nboard-gnome.desktop")
     }
-    /// The session bus starts this service when a program in a Flatpak
-    /// sandbox asks for IBus. The folder of the user counts first.
+    /// The session bus starts this service when a program in the sandbox of
+    /// Flatpak or Snap asks for IBus. The folder of the user counts first.
     fn portal(&self) -> PathBuf {
         let data = self.base.parent().unwrap_or(&self.home);
         data.join("dbus-1/services").join(PORTAL)
@@ -88,12 +88,12 @@ impl Layout {
             program.display()
         );
         write(&file, text.as_bytes(), 0o644)?;
-        if !found("flatpak") {
+        if !found("flatpak") && !found("snap") {
             return Ok(());
         }
         // GTK lets the bus start the service. Qt only looks whether it runs.
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=NBoard Telex (Flatpak)\n\
+            "[Desktop Entry]\nType=Application\nName=NBoard Telex (Flatpak, Snap)\n\
              Exec=\"{}\" --portal\nNoDisplay=true\nX-NBoard-Managed=true\n",
             program.display().to_string().replace('%', "%%")
         );

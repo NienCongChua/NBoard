@@ -1188,14 +1188,16 @@ pub fn serve_gtk() -> io::Result<()> {
     });
     Ok(())
 }
+/// What a program that asks for a field calls itself.
+pub unsafe fn client(msg: P) -> String {
+    let names = strings((api().g_dbus_message_get_body)(msg));
+    names.into_iter().next().unwrap_or_default()
+}
 /// Whether this call comes from such a program.
 pub unsafe fn takes(msg: P) -> bool {
     let sender = CStr::from_ptr((api().g_dbus_message_get_sender)(msg)).to_string_lossy();
     let member = CStr::from_ptr((api().g_dbus_message_get_member)(msg));
-    let new = member.to_bytes() == b"CreateInputContext" && {
-        let names = strings((api().g_dbus_message_get_body)(msg));
-        names.first().is_some_and(|name| name.starts_with("gtk"))
-    };
+    let new = member.to_bytes() == b"CreateInputContext" && client(msg).starts_with("gtk");
     let guard = service();
     let known = |all: &Service| all.guests.contains_key(&*sender);
     new || guard.as_ref().is_some_and(known)
@@ -1474,7 +1476,7 @@ unsafe extern "C" fn lost(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
 }
 const PORTAL_NAME: &str = "org.freedesktop.portal.IBus";
 unsafe fn open_portal(session: P, replace: bool) -> bool {
-    (api().g_dbus_connection_add_filter)(session, filter, nil(), nothing);
+    add_portal(session);
     (gio().g_dbus_connection_signal_subscribe)(
         session,
         c!("org.freedesktop.DBus"),

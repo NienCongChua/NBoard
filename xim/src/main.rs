@@ -524,7 +524,11 @@ impl Display {
         if m.atom != self.protocol && m.atom != self.more {
             return;
         }
-        let mut bytes = if m.format == 8 {
+        let packets = if m.format == 8 && m.atom == self.protocol && c.incoming.is_empty() {
+            // A single ClientMessage already holds the entire sync reply.
+            let bytes = std::slice::from_raw_parts(m.data.as_ptr().cast(), 20);
+            c.receive(self, bytes)
+        } else if m.format == 8 {
             if c.incoming.len() > 262144 {
                 c.incoming.clear();
                 return;
@@ -534,18 +538,22 @@ impl Display {
             if m.atom == self.more {
                 return;
             }
-            std::mem::take(&mut c.incoming)
+            let bytes = std::mem::take(&mut c.incoming);
+            c.receive(self, &bytes)
         } else if m.format == 32 {
-            self.property(m.window, m.data[1], 31, true)
+            let mut bytes = self.property(m.window, m.data[1], 31, true);
+            bytes.truncate(m.data[0]);
+            c.receive(self, &bytes)
         } else {
             return;
         };
-        if m.format == 32 {
-            bytes.truncate(m.data[0]);
-        }
-        let packets = c.receive(self, &bytes);
-        for packet in packets {
-            self.packet(c, &packet);
+        if !packets.is_empty() {
+            for packet in packets {
+                self.packet(c, &packet);
+            }
+            // XPending need not flush while events are queued. Let the
+            // client acknowledge this edit while we process the next ones.
+            XFlush(self.raw);
         }
     }
     fn run(

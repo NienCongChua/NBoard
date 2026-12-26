@@ -245,17 +245,19 @@ pub(crate) fn code(before: &str) -> bool {
 /// "useState", "getUserById": a capital after a small letter, unless that is
 /// a word like "SỬA" typed with small mark keys.
 pub(crate) fn identifier(typed: &str, composed: &str) -> bool {
-    let small = composed.to_lowercase();
-    let mut rest = composed.chars();
-    rest.next();
-    let even = !composed.chars().any(char::is_lowercase) || !rest.any(char::is_uppercase);
-    if even && telex::native(&small) {
-        return false;
-    }
-    typed
+    // Most keystrokes have no lower-to-upper transition. Only check
+    // Vietnamese spelling for a possible identifier.
+    if !typed
         .as_bytes()
         .windows(2)
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+    {
+        return false;
+    }
+    let mut rest = composed.chars();
+    rest.next();
+    let even = !composed.chars().any(char::is_lowercase) || !rest.any(char::is_uppercase);
+    !even || !telex::native(&composed.to_lowercase())
 }
 
 #[cfg(test)]

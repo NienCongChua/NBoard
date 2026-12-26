@@ -506,7 +506,7 @@ pub unsafe fn run(home: &std::path::Path) {
         "if(this.value==='k'){const end=performance.now()+900;",
         "while(performance.now()&lt;end){}}",
         "document.title='NBoard regression value-'+this.value.replaceAll(' ','_')+'!'\">",
-        "<input value='next field' onfocus=\"document.title='NBoard regression second'\">",
+        "<input value='next field' onfocus=\"document.title='NBoard regression second-'+this.previousElementSibling.value+'!'\">",
         r#"<main>
             <div contenteditable></div>
             <div contenteditable><p>mot</p><p>hai&nbsp;</p></div>
@@ -593,8 +593,9 @@ pub unsafe fn run(home: &std::path::Path) {
             <title>NBoard regression</title><input id=first autofocus>
             <script>
             const title=s=>document.title='NBoard regression '+s;
-            const ready=()=>{if(document.hasFocus()) title('ready')};
-            window.onfocus=window.onload=ready;
+            // The window can have focus before the autofocus task runs.
+            const ready=()=>{if(document.hasFocus() && document.activeElement===first) title('ready')};
+            first.onfocus=window.onfocus=window.onload=ready;
             document.oninput=()=>{
                 const end=performance.now()+20; while(performance.now()<end);
                 title('value-'+first.value.replaceAll(' ','_')+'!');
@@ -871,11 +872,41 @@ pub unsafe fn run(home: &std::path::Path) {
         assert_eq!(selected_text(d), expected, "Ctrl+A during a pending edit");
     }
     println!("PASS Ctrl+A while the previous edit is still pending");
+    // A function key that does nothing must not take the edit before it along.
+    for (gap, delay) in [(3, 0), (12, 20)] {
+        // The page stands still for 900 ms after the 'k'.
+        for (word, expected) in [("dd", "đx"), ("vieetj", "việtx"), ("kieem", "kiêmx")] {
+            key(d, 'a' as usize, true);
+            sleep(20);
+            for c in word.chars() {
+                key(d, c as usize, false);
+                sleep(gap);
+            }
+            key(d, 0xffc5, false);
+            sleep(delay);
+            key(d, 'x' as usize, false);
+            wait_value(w, expected);
+            assert_eq!(selected_text(d), expected, "F8 after {word}");
+        }
+    }
+    println!("PASS a function key right after an edit");
+    key(d, 'a' as usize, true);
+    sleep(20);
+    for c in "daauf em".chars() {
+        key(d, c as usize, false);
+        sleep(20);
+    }
+    wait_value(w, "dầu em");
+    sleep(100);
+    key(d, 'a' as usize, true);
+    sleep(100);
     // The page changes focus just after the press, while ATK can still
     // report the selection in the first field. Never write 'd' to the next.
     key(d, 0xffc0, false);
     key(d, 'd' as usize, false);
-    wait_field(w, "second");
+    // Check the key reached the original field, too. Discarding a pending
+    // replacement on blur would leave the new field intact but lose the key.
+    wait_field(w, "second-d!");
     sleep(120);
     assert_eq!(selected_text(d), "next field");
     println!("PASS pending text stays out of an automatically focused field");
