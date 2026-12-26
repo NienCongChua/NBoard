@@ -576,8 +576,10 @@ unsafe fn process(
     if selected(s.widget.get()) {
         let mut input = s.input.borrow_mut();
         input.sync("", "", true);
-        input.press(k);
-        return false;
+        let edit = input.press(k);
+        drop(input);
+        // Commit through the widget, which owns the selection.
+        return apply(ctx, event, s, edit, false, false);
     }
     let web = is_widget(s.widget.get(), cstr!("WebKitWebView"))
         || is_widget(s.widget.get(), cstr!("MozContainer"));

@@ -74,6 +74,9 @@ impl Key {
             0xffff | 0xff9f => Self::Delete,
             0xff0d | 0xff8d | 0xff09 | 0xfe20 => Self::Break,
             32..=126 => Self::Char(char::from_u32(sym).unwrap()),
+            // KP_0 .. KP_9, only when the layout actually resolves a digit.
+            // With Num Lock off these keys have navigation symbols above.
+            0xffb0..=0xffb9 => Self::Char((b'0' + (sym - 0xffb0) as u8) as char),
             _ => Self::Cancel,
         }
     }
@@ -116,6 +119,8 @@ pub struct Session {
     fixed: Option<Arc<Settings>>,
     // Set where one process serves many applications.
     app: Option<String>,
+    // Cache the override across words, invalidated by a new settings Arc.
+    app_rules: Option<(Arc<Settings>, Arc<Settings>)>,
     vim: vim::Vim,
     // Text before `left` that the client already took, for context only.
     earlier: String,
@@ -189,14 +194,29 @@ impl Session {
         rules
             .get_or_insert_with(|| match (fixed, &self.app) {
                 (Some(own), _) => own.clone(),
-                (None, Some(app)) => Arc::new(settings::current().for_app(app)),
+                (None, Some(app)) => {
+                    let current = settings::current();
+                    if let Some((base, derived)) = &self.app_rules {
+                        if Arc::ptr_eq(base, &current) {
+                            return derived.clone();
+                        }
+                    }
+                    if !current.apps.contains_key(app) {
+                        self.app_rules = None;
+                        return current;
+                    }
+                    let derived = Arc::new(current.for_app(app));
+                    self.app_rules = Some((current, derived.clone()));
+                    derived
+                }
                 (None, None) => settings::current(),
             })
             .clone()
     }
     /// Use the settings of this application from the next word on.
     pub fn set_app(&mut self, app: &str) {
-        self.app = Some(app.to_owned());
+        self.app = Some(app.to_lowercase());
+        self.app_rules = None;
         self.rules = None;
     }
     /// Text that was committed and is no longer part of the prefix. It only
@@ -1144,14 +1164,14 @@ impl Session {
         if self.selection {
             self.clear();
             if let Key::Char(c) = key {
-                self.left.push(c);
                 if c.is_ascii_alphabetic() {
+                    // The first key replaces the selection, never the text
+                    // next to it. It can already be a full letter (w → ư).
+                    let edit = self.type_letter(c);
                     self.replacement = Some(0);
-                    self.tracked = true;
-                    self.raw.push(c);
-                    self.push_key(c);
-                    self.typed.push(c);
+                    return edit;
                 }
+                self.left.push(c);
             }
             return Edit::PASS;
         }
