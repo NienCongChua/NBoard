@@ -253,6 +253,14 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     key(d, 'a' as usize, true);
     pump();
     check(field, "ddaauf", "đầu", 1);
+    // One that hides its text without saying that it is for a password.
+    gtk_widget_grab_focus(password);
+    gtk_entry_set_text(password, b"\0".as_ptr().cast());
+    gtk_entry_set_input_purpose(password, 0);
+    settle();
+    check(password, "ddaauf", "ddaauf", 5);
+    gtk_widget_grab_focus(field);
+    settle();
     if compositor == "GNOME" {
         // After a restart of NBoard the shell may not say that its field on
         // the lock screen is one for a password.

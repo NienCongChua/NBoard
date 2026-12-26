@@ -15,6 +15,12 @@ use settings::{Method, Settings};
 use std::sync::Arc;
 use telex::{letter, Change};
 
+/// Whether this is what a field shows instead of a password. Some do not say
+/// that they are for one.
+pub fn masked(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| "●•⚫⬤".contains(c))
+}
+
 const HISTORY: usize = 512;
 const RAW_LIMIT: usize = 64;
 // `keys` only needs to support a local Backspace retry, never a whole

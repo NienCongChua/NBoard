@@ -14,7 +14,7 @@ use super::*;
 use editing::Editor;
 use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
-use nboard::turn::{is_tab, Turn};
+use nboard::turn::{is_tab, tail, Turn};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +110,8 @@ struct Field {
     /// for a field that reports nothing itself, such as a terminal.
     left: Option<(String, u32, u32)>,
     protected: bool,
+    /// It shows dots instead of its text.
+    masked: bool,
     /// What kind of field it is, as the client says it.
     kind: (u32, u32),
     /// Keys after Tab belong to another field.
@@ -559,7 +561,7 @@ impl Field {
             // The first report after a change of the focus is still to come.
             self.selecting = Some(Instant::now());
         }
-        let secret = self.protected || LOCKED.load(Ordering::Relaxed);
+        let secret = self.protected || self.masked || LOCKED.load(Ordering::Relaxed);
         if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || secret {
             return Some(false);
         }
@@ -655,11 +657,7 @@ impl Field {
             return None;
         }
         if is_tab((sym, state)) {
-            let known = self.text.as_ref();
-            let known = known.is_some_and(|(text, at, end)| before.confirmed(text, *at, *end));
-            let word = before.left().split_whitespace().next_back();
-            self.turn.tab = Some(Instant::now());
-            self.turn.word = word.filter(|_| !known).map(str::to_owned);
+            self.turn.leave(Some(tail(before.left())), Instant::now());
         } else {
             self.turn.send(Instant::now());
         }
@@ -675,7 +673,11 @@ impl Field {
             self.even = action.count > 0 && self.editor.length() == before.length();
         } else {
             self.settle = true;
-            self.until(SETTLE);
+            // The keys after Tab go out as they are. One that waits here while
+            // the field changes would be overtaken by the next.
+            if self.turn.tab.is_none() {
+                self.until(SETTLE);
+            }
         }
         Some(!action.forward)
     }
@@ -712,6 +714,7 @@ impl Field {
             self.left = Some(text);
         }
         self.surrounding = false;
+        self.masked = false;
         self.turn = Turn::default();
         self.mute = false;
         self.shy = false;
@@ -868,6 +871,7 @@ unsafe fn properties(all: &mut Service, id: u64, path: &str, member: &str, args:
                     let (mut purpose, mut hints) = (0u32, 0u32);
                     (api().g_variant_get)(value, c!("(uu)"), &mut purpose, &mut hints);
                     protect(field, purpose, hints);
+                    field.drain(&mut all.off);
                 }
             }
             (api().g_variant_unref)(value);
@@ -904,6 +908,15 @@ unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
     }
     (api().g_variant_unref)(value);
     let text = text.filter(|_| !field.protected && !field.mute)?;
+    field.masked = nboard::masked(&text);
+    if field.masked {
+        field.surrounding = true;
+        field.composer.forget();
+        field.preedit("");
+        field.forget();
+        field.text = None;
+        return Some(true);
+    }
     // Editable web pages end a line with a no-break space.
     let text = text.replace('\u{a0}', " ");
     let cursor = offset(&text, cursor, field.utf16)?;
@@ -958,6 +971,7 @@ unsafe fn call(
                 text: None,
                 left: None,
                 protected: false,
+                masked: false,
                 kind: (0, 0),
                 turn: Turn::default(),
                 queue: VecDeque::new(),
@@ -1034,6 +1048,7 @@ unsafe fn call(
             let (mut purpose, mut hints) = (0u32, 0u32);
             (api().g_variant_get)(args, c!("(uu)"), &mut purpose, &mut hints);
             protect(field, purpose, hints);
+            field.drain(off);
         }
         // Also after a daemon was replaced, when the focus does not change.
         "SetCapabilities" if !field.surrounding => {
