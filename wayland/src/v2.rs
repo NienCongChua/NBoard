@@ -644,8 +644,26 @@ struct Pace {
     frames: bool,
     /// About the longest that such an answer took lately.
     lag: Duration,
+    /// How long the compositor lately stood still at a time.
+    stall: Duration,
 }
 impl Pace {
+    /// The compositor has passed on the last key by now.
+    fn arrive(&mut self, now: Instant) {
+        self.arrived = true;
+        let heard = self.heard.max(self.shared);
+        // Unless there was an answer since then, that was only now.
+        let known = |sent| now - sent < BUSY || self.frames && heard > Some(sent);
+        self.sent = self.sent.map(|t| if known(t) { t } else { now });
+    }
+    /// The compositor took so long to read something.
+    fn stalled(&mut self, time: Duration) {
+        self.stall = if time < BUSY {
+            self.stall / 2
+        } else {
+            time.max(self.stall * 3 / 4).min(REPLY_LIMIT)
+        };
+    }
     fn send(&mut self) {
         self.owed += 1;
         self.arrived = false;
@@ -674,7 +692,9 @@ impl Pace {
         if self.frames {
             let frame = self.heard.max(self.shared).filter(|t| *t > sent);
             return Some(match frame {
-                Some(t) => t + self.lag.max(FRAME),
+                // It passes on the last key, and then what the terminal
+                // says to it, each only after it stood still.
+                Some(t) => t + self.lag.max(FRAME).max(self.stall * 2),
                 None => sent + REPLY_LIMIT,
             });
         }
@@ -888,6 +908,10 @@ impl Client {
                 return;
             }
         }
+        if over && self.field.pace.frames && !self.pulse.is_null() {
+            // Whether the compositor stands still is not known yet.
+            return;
+        }
         if self.field.surrounding || self.field.pace.busy(now).is_none() {
             self.launch();
         }
@@ -985,10 +1009,9 @@ impl Client {
     fn answered(&mut self, sent: Instant) {
         let now = Instant::now();
         let pace = &mut self.field.pace;
+        pace.stalled(now - sent);
         if !pace.arrived && pace.sent.is_some_and(|t| t <= sent) {
-            // The last key has only reached the application now.
-            pace.arrived = true;
-            pace.sent = pace.sent.map(|t| if now - t < BUSY { t } else { now });
+            pace.arrive(now);
         }
         if now - sent < BUSY {
             self.awake = Some(sent);
@@ -1182,10 +1205,13 @@ impl Client {
             self.held.remove(&code);
         } else {
             self.held.insert(code);
-            if self.layout.key(code).is_some_and(is_tab) {
+            let key = self.layout.key(code);
+            if key.is_some_and(is_tab) {
                 self.tabbed = Some(Instant::now());
             }
-            if !self.field.surrounding {
+            // Nothing answers Shift alone.
+            let modifier = key.is_some_and(|(sym, _)| (0xffe1..=0xffee).contains(&sym));
+            if !self.field.surrounding && !modifier {
                 self.field.pace.send();
             }
         }
@@ -1741,6 +1767,10 @@ unsafe extern "C" fn method(
                 f.heard |= f.sync.is_null() && c.field.pending.text.is_some();
             }
             let listening = c.field.done();
+            let held = c.flight.as_ref().is_some_and(|f| f.held);
+            if held && c.field.pace.frames && c.field.pace.owed > 0 && c.pulse.is_null() {
+                c.ping();
+            }
             if refocused {
                 c.leave(listening);
             }
@@ -2062,6 +2092,47 @@ mod tests {
         pace.reply(sent + FRAME);
         assert_eq!(pace.busy(sent + FRAME), Some(sent + FRAME * 2));
         assert!(pace.busy(sent + FRAME * 2).is_none());
+    }
+
+    #[test]
+    fn text_waits_for_a_terminal_behind_a_compositor_that_stands_still() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            texts: 1,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(2));
+        pace.stalled(ms(150));
+        assert_eq!(pace.busy(sent + ms(100)), Some(sent + ms(302)));
+        pace.stalled(ms(1));
+        pace.stalled(ms(1));
+        assert_eq!(pace.stall, ms(150) / 4);
+    }
+
+    #[test]
+    fn an_answer_counts_before_it_is_known_that_the_key_arrived() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(150));
+        pace.arrive(sent + ms(151));
+        assert_eq!(pace.busy(sent + ms(151)), Some(sent + ms(300)));
+        assert!(pace.busy(sent + ms(300)).is_none());
+        assert!(pace.frames && pace.replies);
+        // Without one the time starts when the key arrived.
+        pace.send();
+        let sent = pace.sent.unwrap();
+        (pace.heard, pace.shared) = (None, None);
+        pace.arrive(sent + ms(150));
+        assert_eq!(pace.busy(sent), Some(sent + ms(150) + REPLY_LIMIT));
     }
 
     #[test]
