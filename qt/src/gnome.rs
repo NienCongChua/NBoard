@@ -17,6 +17,7 @@ use nboard::patience::Patience;
 use nboard::turn::{is_tab, Turn};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::MutexGuard;
 
 #[allow(dead_code)]
@@ -71,6 +72,10 @@ const SLOW: Duration = Duration::from_millis(30);
 /// How long an edit that keeps the length may go without a new report. That
 /// of an application whose speed is not known yet, and of any.
 const EVEN: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(900)];
+
+/// The screen is locked: all that is typed now is a password. GNOME Shell says
+/// so of its field, but not again to an NBoard that was started since.
+static LOCKED: AtomicBool = AtomicBool::new(false);
 
 /// So many edits in a row may go wrong before the words are composed.
 const STRIKES: u8 = 2;
@@ -554,7 +559,8 @@ impl Field {
             // The first report after a change of the focus is still to come.
             self.selecting = Some(Instant::now());
         }
-        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || self.protected {
+        let secret = self.protected || LOCKED.load(Ordering::Relaxed);
+        if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || secret {
             return Some(false);
         }
         if sym == 32 && state & 13 == 4 {
@@ -1285,6 +1291,56 @@ unsafe fn take_name(session: P, name: Str, replace: bool) -> bool {
     (api().g_variant_unref)(answer);
     matches!(code, 1 | 4)
 }
+/// The screen was locked, or unlocked.
+unsafe extern "C" fn locked(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
+    if (api().g_variant_is_of_type)(args, c!("(b)")) != 0 {
+        let mut active = 0i32;
+        (api().g_variant_get)(args, c!("(b)"), &mut active);
+        LOCKED.store(active != 0, Ordering::Relaxed);
+        for field in service().iter_mut().flat_map(|all| all.fields.values_mut()) {
+            field.forget();
+            field.text = None;
+        }
+    }
+}
+unsafe fn watch_lock(session: P) {
+    const PATH: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"/org/gnome/ScreenSaver\0") };
+    const NAME: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"org.gnome.ScreenSaver\0") };
+    (gio().g_dbus_connection_signal_subscribe)(
+        session,
+        std::ptr::null(),
+        NAME.as_ptr(),
+        c!("ActiveChanged"),
+        PATH.as_ptr(),
+        std::ptr::null(),
+        0,
+        locked as P,
+        nil(),
+        nil(),
+    );
+    // The shell may wait for this process meanwhile, so another thread asks.
+    let session = session as usize;
+    thread::spawn(move || {
+        let answer = (api().g_dbus_connection_call_sync)(
+            session as P,
+            NAME.as_ptr(),
+            PATH.as_ptr(),
+            NAME.as_ptr(),
+            c!("GetActive"),
+            nil(),
+            std::ptr::null(),
+            2, // Do not start it.
+            5000,
+            nil(),
+            nil(),
+        );
+        if !answer.is_null() {
+            let none = std::ptr::null();
+            locked(nil(), none, none, none, none, answer, nil());
+            (api().g_variant_unref)(answer);
+        }
+    });
+}
 /// Another copy has the name now. As a service of its own this one is done.
 unsafe extern "C" fn lost(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
     if strings(args)
@@ -1399,6 +1455,7 @@ pub fn run() -> io::Result<()> {
         // it is taken: replace the owner, and let a newer NBoard replace this.
         let session = (gio().g_bus_get_sync)(2, nil(), nil());
         if !session.is_null() {
+            watch_lock(session);
             open_portal(session, true);
             take_name(session, c!("org.freedesktop.IBus"), true);
         }

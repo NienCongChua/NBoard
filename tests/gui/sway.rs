@@ -253,6 +253,27 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     key(d, 'a' as usize, true);
     pump();
     check(field, "ddaauf", "đầu", 1);
+    if compositor == "GNOME" {
+        // After a restart of NBoard the shell may not say that its field on
+        // the lock screen is one for a password.
+        for (locked, typed, want) in [("true", "ddaauf", "ddaauf"), ("false", "ddaauf", "đầu")] {
+            let signal = "org.gnome.ScreenSaver.ActiveChanged";
+            let status = Command::new("gdbus")
+                .args([
+                    "emit",
+                    "--session",
+                    "--object-path",
+                    "/org/gnome/ScreenSaver",
+                ])
+                .args(["--signal", signal, locked])
+                .status();
+            assert!(status.expect("gdbus required for make gnome").success());
+            settle();
+            key(d, 'a' as usize, true);
+            pump();
+            check(field, typed, want, 5);
+        }
+    }
     gtk_widget_destroy(win);
     pump();
     XCloseDisplay(d);
