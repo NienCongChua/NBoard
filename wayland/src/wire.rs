@@ -523,7 +523,7 @@ impl Input {
         }
     }
 
-    unsafe fn replace(&mut self, action: &Action, time: u32) -> bool {
+    unsafe fn replace(&mut self, action: &Action, after: usize, time: u32) -> bool {
         self.turn.send(Instant::now());
         if self.terminal {
             // A terminal hands the text to its program as it is.
@@ -545,8 +545,9 @@ impl Input {
                     wl_proxy_marshal(self.context, 8, self.serial, time, 0xff08u32, kind, 0u32);
                 }
             }
-        } else if action.bytes != 0 {
-            wl_proxy_marshal(self.context, 5, -(action.bytes as i32), action.bytes as u32);
+        } else if action.bytes + after != 0 {
+            let all = (action.bytes + after) as u32;
+            wl_proxy_marshal(self.context, 5, -(action.bytes as i32), all);
         }
         wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
         true
@@ -578,7 +579,7 @@ impl Input {
             if self.disabled {
                 self.aside.clear();
             } else if let Some(action) = self.aside.finish(&mut self.editor) {
-                if !self.replace(&action, time) {
+                if !self.replace(&action, 0, time) {
                     self.editor.reset();
                 }
             } else if self.kwin.is_some() && self.aside.asks() {
@@ -617,7 +618,10 @@ impl Input {
             }
             if self.composing() {
                 if self.composer.vim_command(key) || !self.compose(key) {
-                    if is_tab((sym, flags)) && self.heard {
+                    // A slow page may not have told anything yet. Of the
+                    // applications that never do, only Konsole, a Qt program,
+                    // often stays in the same field.
+                    if is_tab((sym, flags)) && (self.heard || !self.whole) {
                         self.turn.leave(Some(&self.word), Instant::now());
                     }
                     return false;
@@ -628,10 +632,12 @@ impl Input {
             if self.editor.vim_command(key) {
                 return false;
             }
-            let mut action = if self.backspace || self.terminal {
-                self.editor.press_backspace_client(key)
+            let report = self.kwin.as_ref().and_then(|q| q.report());
+            let (mut action, after) = if self.backspace || self.terminal {
+                (self.editor.press_backspace_client(key), 0)
             } else {
-                self.editor.press(key)
+                let (action, right) = self.editor.press_reported(key, report.as_ref());
+                (action, right.len())
             };
             if action.forward && action.bytes == 0 && action.text.is_empty() {
                 // The physical Shift key may already have been released
@@ -643,11 +649,11 @@ impl Input {
                     return false;
                 }
             }
-            if action.bytes != 0 {
+            if action.bytes + after != 0 {
                 if let Some(q) = self.kwin.as_mut().filter(|_| !self.terminal) {
-                    if !self.whole && q.erase(&action) {
+                    if !self.whole && q.erase(&action, after) {
                         let n = action.bytes;
-                        wl_proxy_marshal(self.context, 5, -(n as i32), n as u32);
+                        wl_proxy_marshal(self.context, 5, -(n as i32), (n + after) as u32);
                         self.eaten.insert(code);
                         return true;
                     }
@@ -661,10 +667,10 @@ impl Input {
                         self.eaten.insert(code);
                         return true;
                     }
-                    q.replacing(action.bytes, &action.text);
+                    q.replacing(action.bytes, after, &action.text);
                 }
             }
-            if !self.replace(&action, time) {
+            if !self.replace(&action, after, time) {
                 self.editor.reset();
                 return false;
             }
@@ -799,7 +805,7 @@ unsafe extern "C" fn context(
                     if let Some(action) = im.aside.finish(&mut im.editor) {
                         im.late = None;
                         im.blind = None;
-                        im.replace(&action, 0);
+                        im.replace(&action, 0, 0);
                         return 0;
                     }
                 }
