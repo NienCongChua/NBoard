@@ -108,6 +108,9 @@ struct Field {
     /// The field reports its text.
     surrounding: bool,
     text: Option<(String, u32, u32)>,
+    /// A selected suggestion is treated as a caret for ordinary typing,
+    /// but is never a valid range to the right of that caret.
+    completion: bool,
     /// What the field before this one reported last. Mutter 46 says it again
     /// for a field that reports nothing itself, such as a terminal.
     left: Option<(String, u32, u32)>,
@@ -262,9 +265,9 @@ impl Field {
             self.signal(c!("CommitText"), (api().g_variant_new)(c!("(v)"), value));
         }
     }
-    unsafe fn delete(&self, count: usize) {
-        if count > 0 {
-            let body = (api().g_variant_new)(c!("(iu)"), -(count as i32), count as u32);
+    unsafe fn delete(&self, count: usize, after: usize) {
+        if count + after > 0 {
+            let body = (api().g_variant_new)(c!("(iu)"), -(count as i32), (count + after) as u32);
             self.signal(c!("DeleteSurroundingText"), body);
         }
     }
@@ -409,6 +412,7 @@ impl Field {
             && self
                 .editor
                 .confirmed(&text, cursor.min(anchor), cursor.min(anchor));
+        self.completion = completed;
         let (cursor, anchor) = if completed {
             (cursor.min(anchor), cursor.min(anchor))
         } else {
@@ -525,17 +529,17 @@ impl Field {
         }
     }
     /// Returns `false` if the application must report its text first.
-    unsafe fn replace(&mut self, real: &str, count: usize, text: &str) -> bool {
+    unsafe fn replace(&mut self, real: &str, count: usize, after: usize, text: &str) -> bool {
         // Mutter sends a key on only after the answer to it, so text can
         // overtake the key before.
         let overtakes = !self.edit && !text.is_empty();
         self.ignored = self.text.clone().and_then(|(mut old, at, end)| {
             old.get(..at as usize)?;
             old.insert_str(at as usize, text);
-            (count > 0 && at == end).then_some((old, at + text.len() as u32))
+            (count + after > 0 && at == end).then_some((old, at + text.len() as u32))
         });
-        if !self.pending || count == 0 && !overtakes {
-            self.delete(count);
+        if !self.pending || count + after == 0 && !overtakes {
+            self.delete(count, after);
             self.commit(text);
             return true;
         }
@@ -549,7 +553,7 @@ impl Field {
                 return true;
             }
             if let Some((count, again)) = old.and_then(|old| align(old, real, count)) {
-                self.delete(count);
+                self.delete(count, 0);
                 self.commit(&(again + text));
                 self.shy = true;
                 self.blind = false;
@@ -600,7 +604,7 @@ impl Field {
             if !*off && self.surrounding {
                 let (before, words) = (self.editor.clone(), typed.clone());
                 if let Some(action) = self.editor.rescue(&mut typed) {
-                    if !self.replace(before.left(), action.count, &action.text) {
+                    if !self.replace(before.left(), action.count, 0, &action.text) {
                         self.editor = before;
                         self.typed = words;
                         *off = true;
@@ -666,7 +670,17 @@ impl Field {
         // Mutter deletes by its own copy of the text, so an edit has to know
         // that copy. Everything else need not wait.
         let before = self.editor.clone();
-        let action = self.editor.press(key);
+        let report = self.text.as_ref().filter(|_| {
+            !self.pending
+                && !self.completion
+                && !self.assumed
+                && !self.blind
+                && !self.early
+                && !self.refreshing
+                && self.silent == 0
+        });
+        let (action, right) = self.editor.press_reported(key, report);
+        let after = right.chars().count();
         let paused = self.last.map_or(true, |last| last.elapsed() >= PAUSE);
         let letter = matches!(key, Key::Char(_));
         if (letter || action.count > 0) && paused && !self.pending && !self.fresh && self.silent < 2
@@ -678,7 +692,7 @@ impl Field {
             self.until(REFRESH);
             return None;
         }
-        if !self.replace(before.left(), action.count, &action.text) {
+        if !self.replace(before.left(), action.count, after, &action.text) {
             self.editor = before;
             return None;
         }
@@ -1016,6 +1030,7 @@ unsafe fn call(
                 typed_out: false,
                 surrounding: false,
                 text: None,
+                completion: false,
                 left: None,
                 protected: false,
                 masked: false,

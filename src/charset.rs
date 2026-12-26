@@ -153,7 +153,7 @@ pub fn change(text: &str, from: Charset, to: Charset) -> String {
 
 /// Combining marks, as some documents and macOS file names have them, joined
 /// with their letter.
-fn compose(text: &str) -> String {
+pub(crate) fn compose(text: &str) -> String {
     const ROWS: [&str; 12] = [
         "aàảãáạ",
         "ăằẳẵắặ",

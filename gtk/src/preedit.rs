@@ -40,22 +40,20 @@ pub(super) fn wanted() -> bool {
     *WANTED.get_or_init(|| matches!(std::env::var("NBOARD_PREEDIT").as_deref(), Ok("1")))
 }
 
-#[repr(C)]
-struct Attribute {
-    class: Ptr,
-    start: u32,
-    end: u32,
-}
-
 impl Preedit {
     pub(super) fn on(&self) -> bool {
         self.on.get()
     }
 
-    /// Used for the rest of this context's life once the program turns out
-    /// to offer neither surrounding text nor an accessibility tree.
+    /// Fall back only for the current field. A GTK input context can
+    /// outlive the widget or web field that triggered the fallback.
     pub(super) fn enable(&self) {
         self.on.set(true);
+    }
+
+    pub(super) fn new_field(&self) {
+        self.forget();
+        self.on.set(wanted());
     }
 
     /// Drop the local copy only. Chromium confirms or cancels its own
@@ -114,7 +112,15 @@ impl Preedit {
             return false;
         }
         let toggle = sym == 32 && flags & 13 == 4;
-        if toggle || !ENABLED.load(Relaxed) || sensitive(ctx, s.widget.get()) {
+        if sensitive(ctx, s.widget.get()) {
+            // Never commit an earlier composition into a protected field.
+            self.forget();
+            if toggle {
+                toggle_language();
+            }
+            return toggle;
+        }
+        if toggle || !ENABLED.load(Relaxed) {
             let commit = self.composer.borrow_mut().take();
             self.apply(
                 ctx,
@@ -140,8 +146,6 @@ impl Preedit {
     pub(super) unsafe fn get(&self, text: *mut Str, attrs: *mut Ptr, pos: *mut i32) {
         extern "C" {
             fn pango_attr_list_new() -> Ptr;
-            fn pango_attr_underline_new(underline: i32) -> Ptr;
-            fn pango_attr_list_insert(list: Ptr, attr: Ptr);
         }
         let word = self.visible.borrow();
         if !text.is_null() {
@@ -149,17 +153,8 @@ impl Preedit {
             *text = g_strdup(c.as_ptr());
         }
         if !attrs.is_null() {
-            let list = pango_attr_list_new();
-            if !word.is_empty() {
-                let underline = pango_attr_underline_new(1);
-                if !underline.is_null() {
-                    let a = &mut *underline.cast::<Attribute>();
-                    a.start = 0;
-                    a.end = word.len() as u32;
-                    pango_attr_list_insert(list, underline);
-                }
-            }
-            *attrs = list;
+            // Supply a valid list without requesting any decoration.
+            *attrs = pango_attr_list_new();
         }
         if !pos.is_null() {
             *pos = word.chars().count() as i32;
@@ -170,6 +165,17 @@ impl Preedit {
 #[cfg(test)]
 mod tests {
     use super::{Composer, Key};
+
+    #[test]
+    fn automatic_fallback_is_scoped_to_the_focused_field() {
+        let p = super::Preedit::default();
+        p.enable();
+        p.composer.borrow_mut().key(Key::Char('a'));
+        p.forget(); // reset in the same field
+        assert!(p.on() && p.composer.borrow().idle());
+        p.new_field();
+        assert_eq!(p.on(), super::wanted());
+    }
 
     fn key(c: char) -> Key {
         match c {

@@ -93,7 +93,7 @@ pub fn examine() -> Vec<Finding> {
         let ours = l.gnome_sockets();
         let sockets = fs::read_to_string("/proc/net/unix").unwrap_or_default();
         all.push(if ours.iter().any(|path| connected(&sockets, path)) {
-            good("GNOME đang gửi phím cho NBoard")
+            good("Có kết nối tới NBoard qua IBus của phiên GNOME")
         } else if !ours.is_empty() {
             bad("NBoard đang chạy nhưng GNOME chưa nối tới nó", again)
         } else if l.desktops().contains(&"GNOME") {
@@ -105,13 +105,13 @@ pub fn examine() -> Vec<Finding> {
         all.push(if !l.desktops().contains(&"KDE Plasma") {
             bad("KDE chưa chọn NBoard làm bàn phím ảo", choose)
         } else if runs("nboard-wayland") {
-            good("KDE đang gửi phím cho NBoard")
+            good("KDE đã chọn NBoard và tiến trình nboard-wayland đang chạy")
         } else {
             bad("NBoard đã được chọn nhưng chưa chạy", again)
         });
     } else if wayland {
         all.push(if runs("nboard-wayland") {
-            good("NBoard đang nhận phím qua Wayland")
+            good("Tiến trình nboard-wayland đang chạy")
         } else if let Some(c) = compositors::current() {
             if l.desktops().contains(&c.name) {
                 bad(
@@ -141,11 +141,26 @@ pub fn examine() -> Vec<Finding> {
             )
         });
     } else if set("NBOARD_SESSION").is_some() {
-        all.push(good("Ứng dụng mở trong phiên này đều nhận NBoard"));
+        all.push(good("Phiên X11 này đã đặt biến NBOARD_SESSION"));
     } else if l.active() {
         all.push(bad("NBoard sẽ chạy từ lần đăng nhập sau", again));
     } else {
         all.push(bad("NBoard chưa phải bộ gõ mặc định", choose));
+    }
+    // Environment and process checks cannot tell what an individual
+    // widget supports. Give useful hints without changing the exit status.
+    if let Some(session) = all.last_mut().filter(|f| f.good) {
+        session.advice = if wayland && is("KDE") {
+            "Trên KDE, trình duyệt có thể phải soạn tạm nếu KWin nhận vị trí con trỏ chậm."
+        } else if !wayland && set("NBOARD_PREEDIT").as_deref() == Some("1") {
+            "NBOARD_PREEDIT=1 đang ép mô-đun GTK soạn tạm. Bỏ biến này rồi mở lại ứng dụng để thử ghi trực tiếp."
+        } else if !wayland && set("GTK_IM_MODULE").as_deref() == Some("xim") {
+            "XIM thuần thiếu thông tin về con trỏ và ô mật khẩu. Với GTK, thử mở ứng dụng bằng nboard run."
+        } else if !wayland && !nboard::settings::chromium_accessibility() {
+            "Phiên này chưa yêu cầu cây trợ năng. Nếu Chromium phải soạn tạm, thoát hẳn rồi thử ACCESSIBILITY_ENABLED=1 chromium."
+        } else {
+            "Để thử trong ứng dụng dùng Telex, đặt con trỏ ngay sau từ dầu rồi bấm d. Nếu sửa được từ cũ, kết quả là đầu."
+        }.into();
     }
     for other in ["fcitx5", "fcitx"] {
         if runs(other) {

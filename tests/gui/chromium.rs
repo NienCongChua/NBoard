@@ -535,6 +535,13 @@ pub unsafe fn run(home: &std::path::Path) {
                     setTimeout(()=>first.nextElementSibling.focus(),10);
                     return;
                 }
+                if(e.key==='F4'){
+                    e.preventDefault();
+                    first.value='🙂 tiếng kia';
+                    first.setSelectionRange(5,5); // DOM offsets are UTF-16.
+                    document.title='NBoard regression vowel';
+                    return;
+                }
                 if(e.key!=='F2') return;
                 e.preventDefault();
                 first.value='mua dầu ăn';
@@ -800,6 +807,13 @@ pub unsafe fn run(home: &std::path::Path) {
         assert_eq!(selected_text(d), expected, "burst {keys:?}");
     }
     println!("PASS Chromium corrections without pauses");
+    key(d, 0xffc1, false); // F4 puts the caret between i and ế.
+    wait_field(w, "vowel");
+    sleep(120);
+    key(d, 'f' as usize, false);
+    wait_value(w, "🙂 tiềng kia");
+    assert_eq!(selected_text(d), "🙂 tiềng kia");
+    println!("PASS Chromium correction across the caret after an emoji");
     key(d, 0xffbf, false); // F2 selects only "dầu", without Ctrl+A.
     wait_field(w, "substring");
     sleep(120);

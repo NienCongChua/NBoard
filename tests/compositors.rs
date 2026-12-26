@@ -120,7 +120,21 @@ fn compositor(name: &str, program: &str, file: &str, before: Option<&str>) {
     }
     home.nboard("install", &[]);
     let said = home.nboard("default", &[]);
-    assert!(said.contains(&format!("{name}: ready at the next login")));
+    if program == "sway" && before.is_none() && !Path::new("/etc/sway/config").is_file() {
+        // Minimal distributions may ship Sway without a system config.
+        // Installing an empty one would disable the user's key bindings.
+        assert!(said.contains("Sway: no configuration yet"), "{said}");
+        assert!(said.contains("nboard-wayland"), "{said}");
+        assert!(!config.exists());
+        home.nboard("uninstall", &[]);
+        assert!(!config.exists());
+        println!("PASS Sway missing system config leaves the user's config absent");
+        return;
+    }
+    assert!(
+        said.contains(&format!("{name}: ready at the next login")),
+        "{said}"
+    );
     let once = fs::read_to_string(&config).unwrap();
     home.nboard("default", &[]);
     assert_eq!(fs::read_to_string(&config).unwrap(), once, "added twice");
@@ -150,7 +164,7 @@ fn compositor(name: &str, program: &str, file: &str, before: Option<&str>) {
     std::thread::sleep(Duration::from_millis(300));
     assert!(home.served().is_some(), "{name} refused NBoard\n{log}");
     let doctor = home.nboard("doctor", &served);
-    assert!(doctor.contains("NBoard đang nhận phím"), "{doctor}");
+    assert!(doctor.contains("nboard-wayland đang chạy"), "{doctor}");
     assert!(home.nboard("status", &[]).contains(name));
 
     // Going back and forth works in the session that is open.

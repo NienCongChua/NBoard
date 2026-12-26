@@ -367,7 +367,7 @@ fn layout() -> String {
     let check = column(&[
         label(
             "",
-            "NBoard xem phiên làm việc này và chỉ ra chỗ khiến bạn chưa gõ được tiếng Việt.",
+            "Kiểm tra cấu hình và kết nối của phiên hiện tại. Khả năng sửa chữ còn tùy từng ô nhập.",
             "hint",
         ),
         label("findings", "", "text"),
