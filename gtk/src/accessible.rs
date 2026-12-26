@@ -466,6 +466,15 @@ impl Field {
                 ends_apart(found, text)
             }) == Some(true)
     }
+    /// The caret stands right after `text`, also within a word.
+    pub unsafe fn shows(&self, text: &str) -> bool {
+        let n = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+        let plain = |text: &str| text.replace('\u{a0}', " ");
+        self.caret >= n
+            && self.read(self.caret - n, self.caret, |found| {
+                plain(found) == plain(text)
+            }) == Some(true)
+    }
     pub unsafe fn sync(&self, s: &State, completion: Option<(i32, i32)>) {
         let suggested = completion.is_some() && completion == self.completion();
         if self.unresolved
@@ -2088,6 +2097,27 @@ pub unsafe fn resume_after_boundary(ctx: Ptr) {
         0
     }
     g_timeout_add_full(0, 1, resume, g_object_ref(ctx), g_object_unref);
+}
+
+// The same for letters that wait for the field to show what is before them.
+pub unsafe fn resume_when_shown(ctx: Ptr) {
+    unsafe extern "C" fn resume(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        if s.busy.get() {
+            return 1;
+        }
+        if s.deferred.borrow().is_empty() {
+            return 0;
+        }
+        s.busy.set(true);
+        let wait = s.startup.unseen(s);
+        if !wait {
+            drain_chars(ctx, s);
+        }
+        s.busy.set(false);
+        i32::from(wait)
+    }
+    g_timeout_add_full(0, 4, resume, g_object_ref(ctx), g_object_unref);
 }
 
 #[repr(C)]
