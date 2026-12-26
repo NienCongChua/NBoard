@@ -255,7 +255,9 @@ unsafe extern "C" fn client(ctx: Ptr, window: Ptr) {
         if is_widget(w, cstr!("MozContainer")) {
             count_clicks();
         }
-        s.preedit.forget();
+        s.preedit.new_field();
+        s.ignored.take();
+        s.strikes.set(0);
         s.office.clear();
         s.terminal.cancel(s);
         s.webkit.clear();
@@ -291,10 +293,11 @@ unsafe extern "C" fn reset(ctx: Ptr) {
     state(ctx).startup.reset();
 }
 unsafe extern "C" fn leave(ctx: Ptr) {
-    if state(ctx).preedit.on() {
-        state(ctx).preedit.forget();
-        return;
-    }
+    // A browser can switch editable fields without changing its GTK
+    // client window. Re-evaluate automatic fallback on the next focus.
+    state(ctx).preedit.new_field();
+    state(ctx).ignored.take();
+    state(ctx).strikes.set(0);
     state(ctx).office.clear();
     state(ctx).webkit.clear();
     state(ctx).moz_local.set(None);

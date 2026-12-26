@@ -513,7 +513,10 @@ impl Input {
         self.turn.send(Instant::now());
         let end = text.len() as u32;
         if let Ok(text) = CString::new(text) {
-            wl_proxy_marshal(self.context, 3, 0u32, end, 5u32);
+            // zwp_text_input_v1.preedit_style.none. A client can still
+            // apply its own rendering, independent of this request.
+            const STYLE_NONE: u32 = 1;
+            wl_proxy_marshal(self.context, 3, 0u32, end, STYLE_NONE);
             wl_proxy_marshal(self.context, 4, end as i32);
             // The second copy stays in the field if it loses the focus.
             wl_proxy_marshal(self.context, 2, self.serial, text.as_ptr(), text.as_ptr());
