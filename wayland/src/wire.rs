@@ -628,7 +628,11 @@ impl Input {
             if self.editor.vim_command(key) {
                 return false;
             }
-            let mut action = self.editor.press(key);
+            let mut action = if self.backspace || self.terminal {
+                self.editor.press_backspace_client(key)
+            } else {
+                self.editor.press(key)
+            };
             if action.forward && action.bytes == 0 && action.text.is_empty() {
                 // The physical Shift key may already have been released
                 // when KWin delivers a queued letter to the application.

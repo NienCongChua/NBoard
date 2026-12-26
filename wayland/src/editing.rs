@@ -186,6 +186,13 @@ impl Editor {
         self.press_reported(key, None).0
     }
 
+    // Only for clients that synthesize Backspace instead of sending
+    // offsets. The GNOME backend includes this module but uses IBus.
+    #[allow(dead_code)]
+    pub fn press_backspace_client(&mut self, key: Key) -> Action {
+        self.press_inner(key, None, true).0
+    }
+
     /// The returned slice is the exact additional text to erase on the
     /// right. Wayland counts its bytes, IBus its characters. Never erase
     /// across a selection, a stale echo or a locally predicted caret.
@@ -193,6 +200,15 @@ impl Editor {
         &mut self,
         key: Key,
         report: Option<&'a (String, u32, u32)>,
+    ) -> (Action, &'a str) {
+        self.press_inner(key, report, false)
+    }
+
+    fn press_inner<'a>(
+        &mut self,
+        key: Key,
+        report: Option<&'a (String, u32, u32)>,
+        backspaces: bool,
     ) -> (Action, &'a str) {
         let right = report.and_then(|(text, at, end)| {
             let i = *at as usize;
@@ -214,6 +230,8 @@ impl Editor {
             let (edit, after) = self.input.press_range(key);
             let bytes: usize = right.chars().take(after).map(char::len_utf8).sum();
             (edit, &right[..bytes])
+        } else if backspaces {
+            (self.input.press_backspace_client(key), "")
         } else {
             (self.input.press(key), "")
         };

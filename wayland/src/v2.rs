@@ -1632,7 +1632,11 @@ impl Client {
                         && !field.outrun
                         && field.waiting.is_none()
                 });
-                let (mut action, right) = field.editor.press_reported(key, report);
+                let (mut action, right) = if field.surrounding {
+                    field.editor.press_reported(key, report)
+                } else {
+                    (field.editor.press_backspace_client(key), "")
+                };
                 let after = right.len();
                 let plain =
                     action.forward && action.bytes == 0 && after == 0 && action.text.is_empty();

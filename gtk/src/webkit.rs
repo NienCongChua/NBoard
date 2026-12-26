@@ -194,7 +194,7 @@ pub(super) unsafe fn press(
     // When disabled keep text on the same ordered path but never
     // read surrounding text or retain a copy of the literal keys.
     let mut edit = if enabled {
-        s.input.borrow_mut().press(key)
+        s.input.borrow_mut().press_backspace_client(key)
     } else {
         nboard::Edit::PASS
     };
