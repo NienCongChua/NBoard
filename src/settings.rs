@@ -6,6 +6,23 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io};
 
+/// Whether the session asks Chromium for an accessibility tree. Chromium
+/// goes by the first of these variables that is set. Debian, Ubuntu and
+/// Mint set the last one at login; Fedora, Arch and openSUSE set none.
+pub fn chromium_accessibility() -> bool {
+    static ANNOUNCED: OnceLock<bool> = OnceLock::new();
+    *ANNOUNCED.get_or_init(|| {
+        [
+            "ACCESSIBILITY_ENABLED",
+            "GNOME_ACCESSIBILITY",
+            "QT_ACCESSIBILITY",
+        ]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .is_some_and(|value| value == "1")
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Method {
     #[default]
@@ -373,11 +390,34 @@ fn refresh() {
 fn save(name: &str, text: &str) -> io::Result<()> {
     let dir = directory().ok_or_else(|| io::Error::other("HOME is not set"))?;
     fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
-    let path = fs::canonicalize(&path).unwrap_or(path);
-    let new = path.with_extension(format!("new{}", std::process::id()));
-    fs::write(&new, text)?;
-    fs::rename(new, path)
+    save_file(&dir.join(name), text)
+}
+
+fn save_file(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Update the target of an existing symlink, just like the installer.
+    let path = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e),
+    };
+    let mode = match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Some(meta.permissions().mode() & 0o777),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Not a regular file",
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    crate::atomic::write_atomic(
+        &path,
+        text.as_bytes(),
+        mode.unwrap_or(0o600),
+        mode.is_some(),
+    )
 }
 fn source(name: &str) -> io::Result<String> {
     let dir = directory().ok_or_else(|| io::Error::other("HOME is not set"))?;
@@ -496,6 +536,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_writes_are_private_and_preserve_existing_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = env::temp_dir().join(format!("nboard-settings-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config");
+        let link = dir.join("link");
+        save_file(&path, "one").unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        symlink(&path, &link).unwrap();
+        for mode in [0o600, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            save_file(&link, "two").unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn files_are_read_line_by_line() {
         let s = Settings::parse(
             "# note\nmethod = vni\ntone=new\nenglish = maybe\nnoise\n[Code]\nvietnamese = off\nmethod=telex\n",
@@ -527,5 +587,64 @@ mod tests {
         assert!(c.ends_with("\n[zed]\nvim = on\n"));
         assert_eq!(edited(&c, None, "method", None).lines().nth(1), Some(""));
         assert_eq!(edited("", None, "tone", Some("new")), "tone = new\n");
+    }
+
+    /// A change is found again, and no other line of the file is touched.
+    #[test]
+    fn any_change_is_read_back_and_leaves_the_rest() {
+        let mut seed = 0x5a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let lines = [
+            "# mine",
+            "",
+            "method = vni",
+            " tone=new",
+            "[code]",
+            "[Zed]",
+            "vim = on",
+            "noise",
+            "chat=off",
+            "[code]",
+            "  # chat = on",
+        ];
+        for _ in 0..5_000 {
+            let text: String = (0..random(9))
+                .map(|_| format!("{}\n", lines[random(11)]))
+                .collect();
+            let app = [None, Some("code"), Some("zed"), Some("gedit")][random(4)];
+            let (key, value) = [
+                ("chat", "on"),
+                ("chat", "off"),
+                ("vim", "on"),
+                ("method", "vni"),
+            ][random(4)];
+            let new = edited(&text, app, key, Some(value));
+            let parsed = Settings::parse(&new, "");
+            let found = match app {
+                Some(app) => parsed.for_app(app).get(key),
+                None => parsed.get(key),
+            };
+            assert_eq!(found, Some(value), "{app:?} {key} in {text:?}: {new:?}");
+            assert_eq!(edited(&new, app, key, Some(value)), new);
+            // Besides this line, only a missing section may be new.
+            let header = app
+                .filter(|a| !text.to_lowercase().contains(&format!("[{a}]")))
+                .map(|a| format!("[{a}]"));
+            let rest = |t: &str| -> Vec<String> {
+                let other = |l: &&str| l.split('=').next().unwrap().trim() != key;
+                let named = |l: &&str| !l.trim().is_empty() && Some(l.trim()) != header.as_deref();
+                t.lines()
+                    .filter(other)
+                    .filter(named)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(rest(&new), rest(&text));
+        }
     }
 }

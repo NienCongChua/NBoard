@@ -33,22 +33,7 @@ pub unsafe fn tree_empty() -> bool {
         .map_or(true, |count| count(r) <= 0)
 }
 
-/// Whether the session asks Chromium for an accessibility tree. Chromium
-/// goes by the first of these variables that is set. Debian, Ubuntu and
-/// Mint set the last one at login; Fedora, Arch and openSUSE set none.
-pub fn announced() -> bool {
-    static ANNOUNCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ANNOUNCED.get_or_init(|| {
-        [
-            "ACCESSIBILITY_ENABLED",
-            "GNOME_ACCESSIBILITY",
-            "QT_ACCESSIBILITY",
-        ]
-        .into_iter()
-        .find_map(std::env::var_os)
-        .is_some_and(|value| value == "1")
-    })
-}
+pub use nboard::settings::chromium_accessibility as announced;
 
 unsafe fn root() -> Ptr {
     if let Some(get) = symbol!("atk_get_root", unsafe extern "C" fn() -> Ptr) {
@@ -503,6 +488,23 @@ impl Field {
             s.input.borrow_mut().clear();
         }
     }
+    // Read only the remainder of the syllable near the known caret.
+    // Never extend an unresolved range or an autocomplete selection.
+    pub unsafe fn suffix(&self) -> Option<String> {
+        if self.selected || self.unresolved || code_profile() || self.caret < 0 {
+            return None;
+        }
+        let count = symbol!(
+            "atk_text_get_character_count",
+            unsafe extern "C" fn(Ptr) -> i32
+        )?(self.target);
+        if self.caret >= count {
+            return None;
+        }
+        let end = count.min(self.caret.saturating_add(40));
+        self.read(self.caret, end, str::to_owned)
+    }
+
     // Some Chromium releases convert the already-scalar selection
     // offsets from UTF-16 a second time. Accept that precise echo only
     // when the independently reported caret still equals our end.
@@ -622,6 +624,7 @@ pub struct Pending {
     alternate_offset: i32,
     selection: Option<(i32, i32)>,
     replacing_all: bool,
+    confirmed_all: bool,
     rebase: bool,
     next_message: bool,
     selecting: Option<i32>,
@@ -785,6 +788,10 @@ pub(super) fn beat() {
 /// The same for somebody whose keys never came that close together lately.
 const CALM_INTER_KEY: Duration = Duration::from_millis(3);
 const REBASE_INTER_KEY: Duration = Duration::from_millis(40);
+// In a stable field, show even an uninterrupted burst within about
+// three 60 Hz frames. Keep the longer windows for focus and editor races.
+const TYPING_GAP: Duration = Duration::from_millis(12);
+const TYPING_LIMIT: Duration = Duration::from_millis(48);
 const BATCH_LIMIT: Duration = Duration::from_millis(140);
 const AFTER_ENTER_INTER_KEY: Duration = Duration::from_millis(72);
 const EDITOR_PAIR_GAP: Duration = Duration::from_millis(24);
@@ -1064,6 +1071,7 @@ impl Field {
         ctx: Ptr,
         s: &State,
         n: i32,
+        after: i32,
         text: String,
         replacing_all: bool,
     ) -> bool {
@@ -1105,6 +1113,7 @@ impl Field {
             next_message: after_enter.is_some_and(|age| age < AFTER_ENTER_LIMIT)
                 && !RHYTHM.with(Cell::get).is_calm()
                 && self.is_empty(),
+            confirmed_all: !replacing_all && !self.unresolved && self.all_selected(),
             field: self,
             end,
             start,
@@ -1132,7 +1141,23 @@ impl Field {
             resumed: false,
             held: None,
         };
-        if n > 0 {
+        if after > 0 {
+            // The same acknowledgement code verifies both endpoints
+            // before committing the replacement into the selection.
+            let Some(to) = end.checked_add(after) else {
+                return false;
+            };
+            if replacing_all
+                || p.field.selected
+                || p.field.unresolved
+                || start < 0
+                || !p.field.request(start, to)
+            {
+                return false;
+            }
+            p.end = to;
+            p.selecting = Some(start);
+        } else if n > 0 {
             p.editor_selection = EditorSelection::capture(&p.field);
             let Some(end) = p.field.select_from(start) else {
                 return false;
@@ -1394,14 +1419,20 @@ impl Pending {
             (AFTER_ENTER_INTER_KEY, AFTER_ENTER_LIMIT)
         } else if self.rebase && !self.field.unresolved {
             (REBASE_INTER_KEY, AFTER_ENTER_LIMIT)
-        } else if self.rebase || self.field.selected || self.replacing_all {
-            // For a replacement, leave time for the focus/reset events
-            // from a page that moved focus while the selection was active.
+        } else if self.rebase
+            || self.replacing_all
+            || (self.field.selected && (!self.confirmed_all || code_profile()))
+        {
+            // Even a matching ATK selection can predate a recent Ctrl+A.
+            // Keep the first burst together until the shortcut settles:
+            // splitting dd before F8 can leave only the first d.
             (REBASE_INTER_KEY, BATCH_LIMIT)
-        } else if RHYTHM.with(Cell::get).is_calm() && !code_profile() {
-            (CALM_INTER_KEY, BATCH_LIMIT)
-        } else {
+        } else if code_profile() {
             (INTER_KEY, BATCH_LIMIT)
+        } else if RHYTHM.with(Cell::get).is_calm() {
+            (CALM_INTER_KEY, TYPING_LIMIT)
+        } else {
+            (TYPING_GAP, TYPING_LIMIT)
         }
     }
 
@@ -1868,6 +1899,7 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         alternate_offset: 0,
         selection: None,
         replacing_all: false,
+        confirmed_all: false,
         rebase: false,
         next_message: false,
         selecting: None,

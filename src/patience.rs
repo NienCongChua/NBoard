@@ -37,8 +37,8 @@ impl Patience {
     /// The time after which an answer is late, never outside the limits.
     /// Without any experience that is the upper one.
     pub fn limit(&self, least: Duration, most: Duration) -> Duration {
-        self.usual()
-            .map_or(most, |usual| usual.clamp(least, most.max(least)))
+        let most = most.max(least);
+        self.usual().map_or(most, |usual| usual.clamp(least, most))
     }
 }
 

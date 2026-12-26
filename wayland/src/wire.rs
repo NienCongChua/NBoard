@@ -513,7 +513,10 @@ impl Input {
         self.turn.send(Instant::now());
         let end = text.len() as u32;
         if let Ok(text) = CString::new(text) {
-            wl_proxy_marshal(self.context, 3, 0u32, end, 5u32);
+            // zwp_text_input_v1.preedit_style.none. A client can still
+            // apply its own rendering, independent of this request.
+            const STYLE_NONE: u32 = 1;
+            wl_proxy_marshal(self.context, 3, 0u32, end, STYLE_NONE);
             wl_proxy_marshal(self.context, 4, end as i32);
             // The second copy stays in the field if it loses the focus.
             wl_proxy_marshal(self.context, 2, self.serial, text.as_ptr(), text.as_ptr());
@@ -625,7 +628,11 @@ impl Input {
             if self.editor.vim_command(key) {
                 return false;
             }
-            let mut action = self.editor.press(key);
+            let mut action = if self.backspace || self.terminal {
+                self.editor.press_backspace_client(key)
+            } else {
+                self.editor.press(key)
+            };
             if action.forward && action.bytes == 0 && action.text.is_empty() {
                 // The physical Shift key may already have been released
                 // when KWin delivers a queued letter to the application.

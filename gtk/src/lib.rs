@@ -255,7 +255,9 @@ unsafe extern "C" fn client(ctx: Ptr, window: Ptr) {
         if is_widget(w, cstr!("MozContainer")) {
             count_clicks();
         }
-        s.preedit.forget();
+        s.preedit.new_field();
+        s.ignored.take();
+        s.strikes.set(0);
         s.office.clear();
         s.terminal.cancel(s);
         s.webkit.clear();
@@ -291,10 +293,11 @@ unsafe extern "C" fn reset(ctx: Ptr) {
     state(ctx).startup.reset();
 }
 unsafe extern "C" fn leave(ctx: Ptr) {
-    if state(ctx).preedit.on() {
-        state(ctx).preedit.forget();
-        return;
-    }
+    // A browser can switch editable fields without changing its GTK
+    // client window. Re-evaluate automatic fallback on the next focus.
+    state(ctx).preedit.new_field();
+    state(ctx).ignored.take();
+    state(ctx).strikes.set(0);
     state(ctx).office.clear();
     state(ctx).webkit.clear();
     state(ctx).moz_local.set(None);
@@ -576,8 +579,10 @@ unsafe fn process(
     if selected(s.widget.get()) {
         let mut input = s.input.borrow_mut();
         input.sync("", "", true);
-        input.press(k);
-        return false;
+        let edit = input.press(k);
+        drop(input);
+        // Commit through the widget, which owns the selection.
+        return apply(ctx, event, s, edit, false, false);
     }
     let web = is_widget(s.widget.get(), cstr!("WebKitWebView"))
         || is_widget(s.widget.get(), cstr!("MozContainer"));
@@ -658,22 +663,49 @@ unsafe fn process(
         }
         return s.startup.begin(ctx, k);
     }
-    let edit = s.input.borrow_mut().press(k);
+    // Native editable widgets have just provided both sides of the caret.
+    // Browser Backspace emulation can only edit to the left.
+    let w = s.widget.get();
+    let ranged = known
+        && !web
+        && !w.is_null()
+        && (g_type_check_instance_is_a(w, gtk_editable_get_type()) != 0
+            || g_type_check_instance_is_a(w, gtk_text_view_get_type()) != 0);
+    let mut right = 0;
+    let edit = if ranged {
+        let (mut edit, after) = s.input.borrow_mut().press_range(k);
+        if after > 0 {
+            if !delete(ctx, s, edit.remove as i32, after as i32, &edit.text) {
+                s.input.borrow_mut().clear();
+                return false;
+            }
+            edit.remove = 0;
+        }
+        edit
+    } else if let Some(f) = field.as_ref().filter(|_| !replacing_all) {
+        let (edit, after) = s.input.borrow_mut().press_with_suffix(k, || f.suffix());
+        right = after as i32;
+        edit
+    } else if web || is_widget(w, cstr!("VteTerminal")) {
+        s.input.borrow_mut().press_backspace_client(k)
+    } else {
+        s.input.borrow_mut().press(k)
+    };
     if let Some(f) = field {
         if let Key::Char(c) = k {
             let mut text = edit.text;
             if edit.forward {
                 text.push(c);
             }
-            return f.submit(ctx, s, edit.remove as i32, text, replacing_all);
+            return f.submit(ctx, s, edit.remove as i32, right, text, replacing_all);
         }
         if undo && !edit.forward {
-            return f.submit(ctx, s, edit.remove as i32, edit.text, false);
+            return f.submit(ctx, s, edit.remove as i32, 0, edit.text, false);
         }
         // An invalid syllable can need restoring even after its last
         // commit was acknowledged, e.g. "vieet" followed by Enter.
         if k == Key::Break && edit.remove != 0 {
-            if f.submit(ctx, s, edit.remove as i32, edit.text, false) {
+            if f.submit(ctx, s, edit.remove as i32, 0, edit.text, false) {
                 accessible::extend(ctx, s, k, false);
             }
             return false;
@@ -750,7 +782,7 @@ unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
     }
     s.input.replace(input);
     if let Some(f) = field {
-        f.submit(ctx, s, edit.remove as i32, edit.text, false);
+        f.submit(ctx, s, edit.remove as i32, 0, edit.text, false);
     } else {
         apply(ctx, event, s, edit, known, web);
         s.web_edit.set(web.then(std::time::Instant::now));
@@ -759,12 +791,12 @@ unsafe fn rescue(ctx: Ptr, event: Ptr, s: &State, mut input: Session) {
 
 // Delete `n` characters before the caret and remember how to tell later that
 // nothing was deleted.
-unsafe fn delete(ctx: Ptr, s: &State, n: i32, text: &str) -> bool {
+unsafe fn delete(ctx: Ptr, s: &State, n: i32, after: i32, text: &str) -> bool {
     let mut before = None;
     surrounding(ctx, |left, _, selected| {
         before = (!selected).then(|| left.to_owned());
     });
-    let done = gtk_im_context_delete_surrounding(ctx, -n, n) != 0;
+    let done = gtk_im_context_delete_surrounding(ctx, -n, n + after) != 0;
     if done {
         *s.ignored.borrow_mut() = before.map(|left| left + text);
     } else {
@@ -826,7 +858,7 @@ unsafe fn apply(
             }
             done
         } else {
-            known && delete(ctx, s, n, &edit.text)
+            known && delete(ctx, s, n, 0, &edit.text)
         };
         if !deleted {
             s.input.borrow_mut().clear();

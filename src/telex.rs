@@ -14,7 +14,7 @@ const VOWELS: [[char; 6]; 12] = [
     ['ư', 'ứ', 'ừ', 'ử', 'ữ', 'ự'],
     ['y', 'ý', 'ỳ', 'ỷ', 'ỹ', 'ỵ'],
 ];
-const LIMIT: usize = 12;
+pub(super) const LIMIT: usize = 12;
 
 // A vowel's spelling and tone share a single byte. Only the Latin blocks
 // through ư and the Vietnamese part of Latin Extended Additional are needed.
@@ -29,6 +29,11 @@ const fn vowel_slot(c: char) -> usize {
         _ => 0,
     }
 }
+// Capitals stand 32 before their small letter in ASCII and Latin-1, and right
+// before it elsewhere. A test compares this with the standard library.
+const fn capital_slot(c: char) -> usize {
+    vowel_slot(c) - if (c as usize) < 0x100 { 32 } else { 1 }
+}
 const fn vowel_lookup() -> [u8; SLOTS] {
     let mut slots = [0; SLOTS];
     let mut row = 0;
@@ -38,10 +43,13 @@ const fn vowel_lookup() -> [u8; SLOTS] {
             let slot = vowel_slot(VOWELS[row][tone]);
             assert!(slot != 0 && slots[slot] == 0);
             slots[slot] = ((row + 1) * 8 + tone) as u8;
+            slots[capital_slot(VOWELS[row][tone])] = slots[slot];
             tone += 1;
         }
         row += 1;
     }
+    // The Turkish İ is a capital i as well.
+    slots['İ' as usize] = slots['i' as usize];
     slots
 }
 static LOOKUP: [u8; SLOTS] = vowel_lookup();
@@ -63,7 +71,7 @@ fn case(ch: char, example: char) -> char {
 }
 
 fn vowel(ch: char) -> Option<(char, usize)> {
-    let value = LOOKUP[vowel_slot(lower(ch))] as usize;
+    let value = LOOKUP[vowel_slot(ch)] as usize;
     if value == 0 {
         return None;
     }
@@ -72,24 +80,20 @@ fn vowel(ch: char) -> Option<(char, usize)> {
 
 /// The bare letter: "ệ" gives "e", "đ" gives "d".
 pub(crate) fn unmarked(c: char) -> char {
-    const ROWS: [(char, &str); 7] = [
-        ('a', "áàảãạăắằẳẵặâấầẩẫậ"),
-        ('e', "éèẻẽẹêếềểễệ"),
-        ('i', "íìỉĩị"),
-        ('o', "óòỏõọôốồổỗộơớờởỡợ"),
-        ('u', "úùủũụưứừửữự"),
-        ('y', "ýỳỷỹỵ"),
-        ('d', "đ"),
-    ];
-    if c.is_ascii() {
-        return c;
-    }
-    let small = c.to_lowercase().next().unwrap_or(c);
-    match ROWS.iter().find(|(_, row)| row.contains(small)) {
-        Some((base, _)) if small == c => *base,
-        Some((base, _)) => base.to_ascii_uppercase(),
-        None => c,
-    }
+    let base = match vowel(c) {
+        Some(('ă' | 'â', _)) => 'a',
+        Some(('ê', _)) => 'e',
+        Some(('ô' | 'ơ', _)) => 'o',
+        Some(('ư', _)) => 'u',
+        Some((base, _)) => base,
+        None if lower(c) == 'đ' => 'd',
+        None => return c,
+    };
+    case(base, c)
+}
+
+pub(super) fn is_vowel(c: char) -> bool {
+    vowel(c).is_some()
 }
 
 pub(crate) fn letter(c: char) -> bool {
@@ -672,6 +676,18 @@ pub(crate) fn invalid_onset(word: &str) -> bool {
 // This also restores English before a client handles the Return key.
 pub(crate) fn impossible(word: &str) -> bool {
     Syllable::parse(word).map_or(true, |s| s.start < s.len && !s.plausible())
+}
+
+#[test]
+fn vowel_table_agrees_with_unicode_for_every_character() {
+    for c in '\0'..=char::MAX {
+        let small = lower(c);
+        let found = VOWELS.iter().find_map(|row| {
+            let tone = row.iter().position(|v| *v == small)?;
+            Some((row[0], tone))
+        });
+        assert_eq!(vowel(c), found, "{c:?}");
+    }
 }
 
 #[test]

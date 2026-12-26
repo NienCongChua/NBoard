@@ -308,3 +308,85 @@ fn options_leave_english_and_marked_text_alone() {
     // Whoever types marks means the words without them.
     all(&[("Coongj hoaf Lieen bang ", "Cộng hòa Liên bang ")], set);
 }
+
+#[test]
+fn selected_word_starts_like_an_empty_field() {
+    for (method, want) in [
+        (Method::Telex, "ứng"),
+        (Method::Simple, "wngs"),
+        (Method::Vni, "wngs"),
+    ] {
+        let mut s = Session::with(Arc::new(Settings {
+            method,
+            ..Settings::default()
+        }));
+        s.sync("old", "text", true);
+        for key in "wngs".chars() {
+            let e = s.press(Key::Char(key));
+            if s.prefix().chars().count() == 1 {
+                assert_eq!(e.remove, 0);
+            }
+        }
+        assert_eq!(s.prefix(), want);
+    }
+}
+
+#[test]
+fn keypad_digits_are_vni_keys_only_when_they_mean_digits() {
+    for base in [0x30, 0xffb0] {
+        let mut s = Session::with(Arc::new(Settings {
+            method: Method::Vni,
+            ..Settings::default()
+        }));
+        for c in "tieng61 viet65 2026".chars() {
+            let sym = c.to_digit(10).map_or(c as u32, |n| base + n);
+            s.press(Key::from_sym(sym, 16));
+        }
+        assert_eq!(s.prefix(), "tiếng việt 2026");
+    }
+    assert_eq!(Key::from_sym(0xff96, 0), Key::Left);
+    assert_eq!(Key::from_sym(0xffb1, 4), Key::Cancel);
+}
+
+#[test]
+fn corrections_use_original_scalar_positions_and_keep_neighbors() {
+    for (left, right, key, want, n) in [
+        ("da\u{302}\u{300}u", "", 'd', "đầu", 0),
+        ("đa\u{302}y", "", 'f', "đầy", 0),
+        ("Vie\u{323}\u{302}t", "", 'z', "Viêt", 0),
+        ("to\u{302}i", "", 's', "tối", 0),
+        ("ca\u{300}", "", 's', "cá", 0),
+        ("ba\u{323}n", "", 's', "bán", 0),
+        ("ti", "ếng", 'f', "tiềng", 1),
+        ("ti", "e\u{302}\u{301}ng", 'f', "tiềng", 3),
+        ("ho", "àn", 's', "hoán", 1),
+        ("đư", "ờng", 's', "đướng", 1),
+    ] {
+        let mut s = Session::default();
+        let prefix = format!("🙂 {left}");
+        let suffix = format!("{right} kia");
+        s.sync(&prefix, &suffix, false);
+        let (edit, after) = s.press_range(Key::Char(key));
+        assert!(!edit.forward);
+        assert_eq!(after, n);
+        let start = prefix.chars().count() - edit.remove;
+        let actual = prefix
+            .chars()
+            .take(start)
+            .chain(edit.text.chars())
+            .chain(suffix.chars().skip(after))
+            .collect::<String>();
+        assert_eq!(actual, format!("🙂 {want} kia"));
+        assert_eq!(actual, format!("{}{}", s.prefix(), s.suffix()));
+    }
+    let mut s = Session::default();
+    s.sync("da\u{302}\u{300}u ", "", false);
+    s.press(Key::Backspace);
+    assert_eq!(s.press(Key::Char('d')).text, "đầu");
+    s.sync("ti", "ếng", false);
+    assert_eq!(s.press(Key::Char('f')), nboard::Edit::PASS);
+    s.sync("🙂 da\u{302}\u{300}u", "", false);
+    assert_eq!(s.press_backspace_client(Key::Char('d')), nboard::Edit::PASS);
+    s.sync("ti", "ếng", true);
+    assert_eq!(s.press_range(Key::Char('f')).1, 0);
+}

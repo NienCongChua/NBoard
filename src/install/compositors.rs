@@ -467,4 +467,42 @@ mod tests {
         assert_eq!(plain(Path::new("/home/a b/$x")), None);
         fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Every file comes back byte for byte, also with odd ends of lines.
+    #[test]
+    fn any_file_comes_back_byte_for_byte() {
+        let mut seed = 0x4a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let parts = [
+            "\n",
+            "\r\n",
+            "#!/bin/sh",
+            "a",
+            "exec b",
+            "exec",
+            " ",
+            "# x",
+            "đ",
+            "\t",
+            "}",
+            "\n\n",
+            "--",
+        ];
+        for c in &COMPOSITORS {
+            for file in c.files {
+                let block = file.block("/home/a/nboard-wayland", None);
+                for _ in 0..1_500 {
+                    let text: String = (0..random(9)).map(|_| parts[random(parts.len())]).collect();
+                    let new = file.insert(&text, &block);
+                    assert_eq!(cut(&new).unwrap().as_deref(), Some(&*text), "{}", file.path);
+                    assert!(file.by_hand(&new), "{} {text:?}", file.path);
+                }
+            }
+        }
+    }
 }

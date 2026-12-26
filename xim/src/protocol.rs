@@ -307,6 +307,11 @@ impl Client {
             .context
             .as_ref()
             .and_then(|channel| channel.prefix(&event));
+        if clicked.is_some() {
+            // Invalidate the old spelling even while input is disabled
+            // and when this very key is the shortcut to re-enable it.
+            c.session.clear();
+        }
         if sym == 32 && flags & 13 == 4 {
             c.disabled = !c.disabled;
             nboard::settings::toggled(c.app.as_deref().unwrap_or(""), !c.disabled);
@@ -329,9 +334,6 @@ impl Client {
             return;
         }
         if let Some(left) = clicked {
-            // Clicked text belongs to a new location even if it has
-            // exactly the same spelling as the last word we typed.
-            c.session.clear();
             c.session.sync_partial(&left, false);
         }
         let pressed = Key::from_sym(sym, flags);
@@ -358,7 +360,7 @@ impl Client {
             Key::Select => c.lost = false,
             _ => self.selected = false,
         }
-        let edit = c.session.press(pressed);
+        let edit = c.session.press_backspace_client(pressed);
         // Known text keeps working without asking the application.
         if !matches!(
             pressed,
@@ -529,7 +531,7 @@ mod tests {
 
     #[test]
     fn frames_are_padded_without_changing_the_key_or_reply_order() {
-        for size in 0..=40 {
+        for size in 0..=1000 {
             let data = vec![7; size];
             let packet = frame(60, &data);
             assert_eq!(packet[0..2], [60, 0]);

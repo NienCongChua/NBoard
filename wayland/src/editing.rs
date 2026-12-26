@@ -183,20 +183,71 @@ impl Editor {
         })
     }
     pub fn press(&mut self, key: Key) -> Action {
+        self.press_reported(key, None).0
+    }
+
+    // Only for clients that synthesize Backspace instead of sending
+    // offsets. The GNOME backend includes this module but uses IBus.
+    #[allow(dead_code)]
+    pub fn press_backspace_client(&mut self, key: Key) -> Action {
+        self.press_inner(key, None, true).0
+    }
+
+    /// The returned slice is the exact additional text to erase on the
+    /// right. Wayland counts its bytes, IBus its characters. Never erase
+    /// across a selection, a stale echo or a locally predicted caret.
+    pub fn press_reported<'a>(
+        &mut self,
+        key: Key,
+        report: Option<&'a (String, u32, u32)>,
+    ) -> (Action, &'a str) {
+        self.press_inner(key, report, false)
+    }
+
+    fn press_inner<'a>(
+        &mut self,
+        key: Key,
+        report: Option<&'a (String, u32, u32)>,
+        backspaces: bool,
+    ) -> (Action, &'a str) {
+        let right = report.and_then(|(text, at, end)| {
+            let i = *at as usize;
+            if at != end
+                || i >= text.len()
+                || self.hard
+                || !self.expected.is_empty()
+                || !text.get(..i)?.ends_with(self.input.prefix())
+            {
+                return None;
+            }
+            let suffix = self.input.suffix();
+            (!suffix.is_empty() && text[i..].starts_with(&suffix)).then_some(&text[i..])
+        });
         let left = self.input.prefix();
         let start = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
         let mut before = left[start..].to_owned();
-        let mut result = self.input.press(key);
+        let (mut result, removed) = if let Some(right) = right {
+            let (edit, after) = self.input.press_range(key);
+            let bytes: usize = right.chars().take(after).map(char::len_utf8).sum();
+            (edit, &right[..bytes])
+        } else if backspaces {
+            (self.input.press_backspace_client(key), "")
+        } else {
+            (self.input.press(key), "")
+        };
         let hard = std::mem::take(&mut self.hard);
         let n = result.remove;
         if n > before.chars().count() {
             self.reset();
-            return Action {
-                bytes: 0,
-                count: 0,
-                text: String::new(),
-                forward: true,
-            };
+            return (
+                Action {
+                    bytes: 0,
+                    count: 0,
+                    text: String::new(),
+                    forward: true,
+                },
+                "",
+            );
         }
         // Some clients echo every intermediate deletion. A single edit
         // can produce several such echoes followed by the final commit.
@@ -220,12 +271,15 @@ impl Editor {
         } else {
             self.expected.clear();
         }
-        Action {
-            bytes: original - before.len() + usize::from(hard && n > 0),
-            count: n,
-            text: result.text,
-            forward: result.forward,
-        }
+        (
+            Action {
+                bytes: original - before.len() + usize::from(hard && n > 0),
+                count: n,
+                text: result.text,
+                forward: result.forward,
+            },
+            removed,
+        )
     }
 }
 
@@ -317,6 +371,28 @@ impl Aside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn erase_across_the_caret_only_after_a_matching_report() {
+        let at = "🙂 ti".len() as u32;
+        let report = ("🙂 tiếng cuối".to_owned(), at, at);
+        let mut e = Editor::default();
+        e.sync(&report.0, at, at);
+        for wrong in [
+            ("🙂 tiếng cuối".into(), at, at + 3),
+            ("🙂 tiên".into(), at, at),
+            ("🙂 taếng cuối".into(), at, at),
+            (report.0.clone(), 2, 2),
+        ] {
+            let (a, right) = e.clone().press_reported(Key::Char('f'), Some(&wrong));
+            assert!(right.is_empty() && a.forward && a.bytes == 0);
+        }
+        let (a, right) = e.press_reported(Key::Char('f'), Some(&report));
+        assert_eq!((a.bytes, right, a.text.as_str()), (0, "ế", "ề"));
+        assert_eq!(right.len(), 3);
+        assert_eq!(e.left(), "🙂 tiề");
+        assert!(e.press_reported(Key::Char('s'), Some(&report)).1.is_empty());
+    }
+
     #[test]
     fn a_space_at_the_end_of_a_web_field_is_confirmed() {
         let mut editor = Editor::default();
@@ -438,5 +514,69 @@ mod tests {
         e.press(Key::Backspace);
         let a = e.press(Key::Char('d'));
         assert_eq!((a.bytes, a.text.as_str()), (5, "đầu"));
+    }
+
+    /// An application that is any number of keys behind, and leaves out some
+    /// of its reports, still gets the text that a quick one gets.
+    #[test]
+    fn reports_from_before_never_change_the_result() {
+        let mut seed = 0x1a5a5u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let keys: Vec<char> = "aaeeoouwwddsfrxjnghtivyc  \u{8}\u{8}.🙂".chars().collect();
+        for _ in 0..4_000 {
+            let start = ["", "đã gõ ", "🙂 tiê", "a"][random(4)];
+            let rest = ["", " sau", "ng"][random(3)];
+            let (mut quick, mut slow) = (Editor::default(), Editor::default());
+            let (mut a, mut b) = (start.to_owned(), start.to_owned());
+            let n = start.len() as u32;
+            quick.sync(&format!("{start}{rest}"), n, n);
+            slow.sync(&format!("{start}{rest}"), n, n);
+            let mut reports = VecDeque::new();
+            let mut typed = String::new();
+            for _ in 0..random(40) {
+                let c = keys[random(keys.len())];
+                typed.push(c);
+                let key = if c == '\u{8}' {
+                    Key::Backspace
+                } else {
+                    Key::Char(c)
+                };
+                for (editor, text, lags) in [(&mut quick, &mut a, false), (&mut slow, &mut b, true)]
+                {
+                    let action = editor.press(key);
+                    assert!(action.bytes <= text.len(), "{typed:?}");
+                    let kept = text.len() - action.bytes;
+                    assert!(text.is_char_boundary(kept), "{typed:?}");
+                    assert_eq!(text[kept..].chars().count(), action.count);
+                    text.truncate(kept);
+                    if lags && action.bytes > 0 {
+                        reports.push_back(text.clone());
+                    }
+                    text.push_str(&action.text);
+                    if action.forward {
+                        match key {
+                            Key::Char(c) => text.push(c),
+                            _ => drop(text.pop()),
+                        }
+                    }
+                    if lags {
+                        reports.push_back(text.clone());
+                    }
+                }
+                assert_eq!(a, b, "{start:?} {typed:?}");
+                while !reports.is_empty() && random(3) > 0 {
+                    let text = reports.pop_front().unwrap();
+                    if random(4) > 0 {
+                        let n = text.len() as u32;
+                        slow.sync(&(text + rest), n, n);
+                    }
+                }
+            }
+        }
     }
 }

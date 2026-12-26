@@ -1,8 +1,11 @@
 //! A deterministic, per-field editing session. No timer, global key listener,
 //! clipboard, or background tasks are needed by the composer.
 #![forbid(unsafe_code)]
+#[doc(hidden)]
+pub mod atomic;
 pub mod charset;
 pub mod compose;
+mod correction;
 mod english;
 mod extras;
 pub mod guess;
@@ -12,7 +15,7 @@ mod telex;
 pub mod turn;
 mod vim;
 use settings::{Method, Settings};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use telex::{letter, Change};
 
 /// Whether this is what a field shows instead of a password. Some do not say
@@ -72,6 +75,9 @@ impl Key {
             0xffff | 0xff9f => Self::Delete,
             0xff0d | 0xff8d | 0xff09 | 0xfe20 => Self::Break,
             32..=126 => Self::Char(char::from_u32(sym).unwrap()),
+            // KP_0 .. KP_9, only when the layout actually resolves a digit.
+            // With Num Lock off these keys have navigation symbols above.
+            0xffb0..=0xffb9 => Self::Char((b'0' + (sym - 0xffb0) as u8) as char),
             _ => Self::Cancel,
         }
     }
@@ -114,6 +120,8 @@ pub struct Session {
     fixed: Option<Arc<Settings>>,
     // Set where one process serves many applications.
     app: Option<String>,
+    // Cache the override across words, invalidated by a new settings Arc.
+    app_rules: Option<(Arc<Settings>, Arc<Settings>)>,
     vim: vim::Vim,
     // Text before `left` that the client already took, for context only.
     earlier: String,
@@ -163,14 +171,22 @@ fn adjacent_qwerty(a: char, b: char) -> bool {
 }
 
 fn tail(input: &str) -> &str {
-    input.rsplit(|c| !letter(c)).next().unwrap_or("")
+    let mut start = input.len();
+    for c in input.chars().rev().take_while(|c| letter(*c)) {
+        start -= c.len_utf8();
+    }
+    &input[start..]
 }
 
 /// Limit a browser context request to one Telex word and the spaces that
 /// can be removed to reopen it. Do not include the rest of the field.
 pub fn correction_prefix(input: &str) -> &str {
     let trimmed = input.trim_end_matches([' ', '\u{a0}']);
-    &input[trimmed.len() - tail(trimmed).len()..]
+    let word = trimmed
+        .rsplit(|c| !correction::part(c))
+        .next()
+        .unwrap_or("");
+    &input[trimmed.len() - word.len()..]
 }
 
 impl Session {
@@ -187,14 +203,29 @@ impl Session {
         rules
             .get_or_insert_with(|| match (fixed, &self.app) {
                 (Some(own), _) => own.clone(),
-                (None, Some(app)) => Arc::new(settings::current().for_app(app)),
+                (None, Some(app)) => {
+                    let current = settings::current();
+                    if let Some((base, derived)) = &self.app_rules {
+                        if Arc::ptr_eq(base, &current) {
+                            return derived.clone();
+                        }
+                    }
+                    if !current.apps.contains_key(app) {
+                        self.app_rules = None;
+                        return current;
+                    }
+                    let derived = Arc::new(current.for_app(app));
+                    self.app_rules = Some((current, derived.clone()));
+                    derived
+                }
                 (None, None) => settings::current(),
             })
             .clone()
     }
     /// Use the settings of this application from the next word on.
     pub fn set_app(&mut self, app: &str) {
-        self.app = Some(app.to_owned());
+        self.app = Some(app.to_lowercase());
+        self.app_rules = None;
         self.rules = None;
     }
     /// Text that was committed and is no longer part of the prefix. It only
@@ -259,15 +290,24 @@ impl Session {
     fn replay(&self) -> Self {
         let rules = self.rules.clone().or_else(|| self.fixed.clone());
         let rules = rules.unwrap_or_else(settings::current);
-        Self::with(Arc::new(Settings {
-            method: rules.method,
-            modern_tone: rules.modern_tone,
-            english: false,
-            code: false,
-            repair: false,
-            macros: false,
-            ..Settings::default()
-        }))
+        // A repair replays the keys many times. Only these two settings
+        // matter, so there are six different sessions at most.
+        #[allow(clippy::declare_interior_mutable_const)]
+        const EMPTY: OnceLock<Arc<Settings>> = OnceLock::new();
+        static BARE: [OnceLock<Arc<Settings>>; 6] = [EMPTY; 6];
+        let bare = &BARE[rules.method as usize * 2 + usize::from(rules.modern_tone)];
+        let bare = bare.get_or_init(|| {
+            Arc::new(Settings {
+                method: rules.method,
+                modern_tone: rules.modern_tone,
+                english: false,
+                code: false,
+                repair: false,
+                macros: false,
+                ..Settings::default()
+            })
+        });
+        Self::with(bare.clone())
     }
     pub fn clear(&mut self) {
         self.undo = None;
@@ -419,13 +459,16 @@ impl Session {
         self.end_known = false;
         true
     }
-    fn trim(&mut self) {
+    fn trim(&mut self, overflow: Option<&mut String>) {
         if self.left.len() > HISTORY {
             let mut start = self.left.len() - HISTORY * 3 / 4;
             while !self.left.is_char_boundary(start) {
                 start += 1
             }
             self.replacement = self.replacement.map(|index| index.saturating_sub(start));
+            if let Some(commit) = overflow {
+                commit.push_str(&self.left[..start]);
+            }
             self.left.drain(..start);
             self.start_known = false;
         }
@@ -593,7 +636,7 @@ impl Session {
                 self.forget_spelling();
                 self.undo = None;
                 self.left.push(c);
-                self.trim();
+                self.trim(None);
             }
             Key::Backspace => {
                 self.forget_spelling();
@@ -1128,17 +1171,33 @@ impl Session {
     }
 
     pub fn press(&mut self, key: Key) -> Edit {
+        self.press_inner(key, false).0
+    }
+
+    fn press_inner(&mut self, key: Key, across: bool) -> (Edit, usize) {
+        let result = self
+            .correction(key, across)
+            .unwrap_or_else(|| (self.press_untrimmed(key), 0));
+        self.trim(None);
+        result
+    }
+
+    // Composer must commit overflow before trimming: unlike normal edits,
+    // its prefix is still the only copy of the uncommitted text.
+    fn press_untrimmed(&mut self, key: Key) -> Edit {
         if self.selection {
             self.clear();
+            // Shift with an arrow again only selects more.
+            self.selection = key == Key::Select;
             if let Key::Char(c) = key {
-                self.left.push(c);
                 if c.is_ascii_alphabetic() {
+                    // The first key replaces the selection, never the text
+                    // next to it. It can already be a full letter (w → ư).
+                    let edit = self.type_letter(c);
                     self.replacement = Some(0);
-                    self.tracked = true;
-                    self.raw.push(c);
-                    self.push_key(c);
-                    self.typed.push(c);
+                    return edit;
                 }
+                self.left.push(c);
             }
             return Edit::PASS;
         }
@@ -1270,7 +1329,6 @@ impl Session {
                 }
             }
         }
-        self.trim();
         edit
     }
 }
