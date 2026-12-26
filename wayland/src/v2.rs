@@ -689,7 +689,12 @@ impl Pace {
     }
     /// Until when text has to wait, unless there is a reply before.
     fn until(&self) -> Option<Instant> {
-        let sent = self.sent.filter(|_| self.owed > 0)?;
+        // A frame from before a compositor stall can cross the last
+        // forwarded key. Even when the reply counter reaches zero, wait
+        // for the terminal to catch up before sending a replacement.
+        let sent = self
+            .sent
+            .filter(|_| self.owed > 0 || self.frames && self.stall >= BUSY)?;
         // A terminal can acknowledge the preceding commit and several
         // keys in one frame. Allow the first frame to arrive too, even
         // before we have learned that the application sends replies.
@@ -699,6 +704,11 @@ impl Pace {
                 // It passes on the last key, and then what the terminal
                 // says to it, each only after it stood still.
                 Some(t) => t + self.lag.max(FRAME).max(self.stall * 2),
+                // A frozen compositor can take several cycles to
+                // forward the key and return the terminal's first frame.
+                // A commit crossing that frame is silently discarded by
+                // foot. Keep a bounded grace period only during a stall.
+                None if self.stall >= BUSY => sent + Duration::from_secs(4),
                 None => sent + REPLY_LIMIT,
             });
         }
@@ -725,6 +735,7 @@ impl Pace {
         // The next content_type report restores frame pacing.
         self.frames &= answered;
         self.owed = 0;
+        self.sent = None;
         self.texts = 0;
         None
     }
@@ -978,6 +989,17 @@ impl Client {
         self.answered(sent);
         let Some(f) = &mut self.flight else { return };
         match (f.raced, self.strict) {
+            (true, Some(true)) if f.after != 0 && f.before != self.field.seen => {
+                // The serial and the target changed. A retry could now
+                // erase a different vowel or a new selection.
+                self.land();
+                self.field.editor.reset();
+                self.field.waiting = None;
+                self.field.ask = None;
+                if let Some((text, cursor, anchor)) = self.field.seen.clone().map(plain) {
+                    self.field.editor.sync(&text, cursor, anchor);
+                }
+            }
             (true, Some(true)) if f.tries < 50 => {
                 self.launch();
                 if self.field.surrounding {
@@ -2132,6 +2154,42 @@ mod tests {
         pace.stalled(ms(1));
         pace.stalled(ms(1));
         assert_eq!(pace.stall, ms(150) / 4);
+    }
+
+    #[test]
+    fn a_stalled_terminal_can_answer_after_the_usual_timeout() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.stalled(ms(150));
+        pace.arrive(sent + ms(150));
+        assert!(pace.busy(sent + ms(1200)).is_some());
+        assert!(pace.frames);
+        pace.reply(sent + ms(1300));
+        assert!(pace.busy(sent + ms(1300)).is_some());
+        assert!(pace.busy(sent + ms(1600)).is_none());
+    }
+
+    #[test]
+    fn a_single_old_frame_does_not_release_a_stalled_terminal_edit() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace {
+            frames: true,
+            ..Pace::default()
+        };
+        pace.send();
+        let sent = pace.sent.unwrap();
+        pace.reply(sent + ms(1));
+        assert_eq!(pace.owed, 0);
+        pace.stalled(ms(150));
+        pace.arrive(sent + ms(150));
+        assert_eq!(pace.busy(sent + ms(150)), Some(sent + ms(301)));
+        assert!(pace.busy(sent + ms(301)).is_none());
+        assert!(pace.until().is_none());
     }
 
     #[test]
