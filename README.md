@@ -130,7 +130,7 @@ Lệnh tìm các môi trường desktop đang có và chỉ đổi cấu hình c
 | Flatpak | Dịch vụ D-Bus `org.freedesktop.portal.IBus` của tài khoản này | Ngay lập tức |
 | Phiên X11 | Khối có đánh dấu trong `~/.xsessionrc` (Debian, Ubuntu, Mint), `~/.xinputrc` (Fedora) hoặc `~/.xprofile` | Lần đăng nhập sau |
 
-Tệp đăng nhập cũ được sao lưu vào `nboard-rust/login-backup`. Trong phiên X11 sau khi đăng nhập lại, ứng dụng GTK dùng mô-đun NBoard, ứng dụng Qt dùng `nboard-qt` và ứng dụng XIM dùng `nboard-xim`. Trong terminal mới, `echo $GTK_IM_MODULE` sẽ in `nboard`.
+Tệp đăng nhập cũ được sao lưu vào `nboard-rust/login-backup`. Trong phiên X11 sau khi đăng nhập lại, ứng dụng GTK dùng mô-đun NBoard, ứng dụng Qt dùng `nboard-qt` và ứng dụng XIM dùng `nboard-xim`. Trong terminal mới, `echo $GTK_IM_MODULE` sẽ in `nboard:ibus`.
 
 Trình cài không sửa `/etc/environment`, không gỡ gói của hệ thống và không cần sudo. Nếu chỉ muốn thử mà không đặt mặc định, mở mục **NBoard Telex** trong menu ứng dụng, hoặc dùng [lệnh mở từng ứng dụng](#mở-từng-ứng-dụng-bằng-nboard).
 
@@ -427,11 +427,14 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Khả năng sửa lại từ đã gõ phụ thuộc việc ứng dụng có báo chữ quanh con trỏ hay không.
 - Khi trình duyệt hoặc VS Code không trả lời quá 4 giây, phần chữ đang chờ xác nhận có thể bị bỏ để tránh ghi nhầm sang ô khác.
 - Gói đồ họa dựng sẵn có cho x86-64 và ARM64, với glibc 2.34 trở lên hoặc musl. ARMv7, i686 và glibc cũ hơn cần biên dịch từ mã nguồn, lệnh cài một dòng làm việc này khi máy có Rust.
-- Chưa thử Snap.
+- Firefox bản Snap được thử trên X11 trong một không gian tệp giống của Snap, nhưng chưa thử dưới lớp cách ly AppArmor thật.
+- Trên X11, Firefox bản Snap và Flatpak hiện từ đang gõ rồi mới ghi vào ô khi gõ xong, và chưa sửa được dấu của từ đã gõ trước đó.
+- KDE Plasma trên máy rất chậm: bấm Tab rồi gõ ngay có thể làm vài phím đầu ở ô sau bị đảo thứ tự hoặc mất, vì KWin không giao bàn phím cho bộ gõ trong lúc đổi ô.
+- Trang web treo nhiều giây trong khi vẫn gõ có thể làm mất vài chữ gõ ngay sau phím Tab.
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
-- Giao diện được thử trên X11 với Linux Mint 22. GNOME Shell (Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13), KWin, Sway, labwc, river, niri và cosmic-comp được thử trong container, không có màn hình thật và không có trình quản lý đăng nhập.
+- Giao diện được thử trên X11 với Linux Mint 22. Trong máy ảo có trình quản lý đăng nhập, các phiên sau được thử từ lúc đăng nhập tới khi gõ: Plasma và labwc (SDDM), GNOME (GDM), COSMIC (greetd) và Hyprland. Ô mật khẩu trên màn hình khóa được thử với GNOME và Plasma. Sway, river, niri, cosmic-comp và GNOME Shell của Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13 được thử trong container. Chưa có phép thử nào trên màn hình và GPU thật.
 - Biên dịch, cài đặt và gõ trong GTK 3 được thử trong Docker với Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine 3.25. Trên Alpine chưa thử Chromium, vì gói của Alpine không khởi động được trong container.
-- Hyprland mới được kiểm tra tới bước cấu hình hợp lệ, vì nó cần GPU để chạy. Phiên COSMIC đầy đủ và máy ARM hoặc i686 thật chưa được thử.
+- niri trong máy ảo khởi động và chạy được NBoard nhưng không vẽ được gì, vì niri từ chối đồ họa phần mềm. Việc gõ trong niri mới được thử trong container. Máy ARM hoặc i686 thật chưa được thử.
 
 ## Phát triển
 
@@ -477,11 +480,14 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make code-suggest` | VS Code khi danh sách gợi ý từ đang mở |
 | `make wayland`, `make kwin`, `make sway`, `make gnome` | Phiên Wayland lồng trong X11 |
 | `make compositors` | `nboard default` và `rollback` trong Sway, labwc, river và niri, bỏ qua chương trình chưa cài |
-| `make portal` | GTK 3 qua cổng IBus như trong Flatpak, và qua dịch vụ dành cho Qt |
+| `make slow-firefox` | Firefox với trang chậm tới 120 ms mỗi phím trên Sway và KWin, gồm Tab sang ô mật khẩu |
+| `make sway-stall` | Sway khi chính trình quản lý cửa sổ bị khựng |
+| `make sway-browser` | Chromium trong Sway |
+| `make portal` | GTK 3 qua cổng IBus như trong Flatpak, và qua dịch vụ dành cho Qt, kể cả ở vị trí mà Snap truy cập được |
 | `make latency` | Thời gian từ lúc bấm phím tới lúc chữ hiện trong ô (p50, p95, p99) và số lần chữ sai |
 | `make dictionary` | Đối chiếu danh sách từ tiếng Anh cục bộ |
 
-Đặt `NBOARD_TEST_COMPOSITOR=labwc` (hoặc `river`, `niri`, `cosmic-comp`) để `make sway` dùng chương trình đó, và `NBOARD_TEST_BROWSER=brave` để `make browser` dùng trình duyệt khác. Lệnh sau dựng và thử NBoard trong một bản phân phối khác, giống như CI:
+Đặt `NBOARD_TEST_COMPOSITOR=labwc` (hoặc `river`, `niri`, `cosmic-comp`) để `make sway` dùng chương trình đó, và `NBOARD_TEST_BROWSER=brave` để `make browser`, `make sway-browser` và các bài thử Chromium khác dùng trình duyệt đó. Đã thử Chrome 159, Brave 1.101, Edge 159 và Vivaldi 8.3. Lệnh sau dựng và thử NBoard trong một bản phân phối khác, giống như CI:
 
 ~~~sh
 docker run --rm --init --shm-size=1g --security-opt seccomp=unconfined \

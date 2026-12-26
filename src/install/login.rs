@@ -1,6 +1,7 @@
 //! All desktop changes are scoped to the user and reversible. LightDM sources
 //! .xsessionrc before im-config and before exporting the D-Bus environment.
 use super::*;
+use std::iter;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const BEGIN: &str = "# >>> NBoard Telex (managed) >>>";
@@ -30,6 +31,7 @@ impl Layout {
     // It steps aside when im-config, or the desktop's input method settings,
     // chose another framework in ~/.xinputrc ("run_im ibus", "run_im fcitx5").
     // im-config itself keeps hands off once GTK_IM_MODULE is set.
+    // A Snap brings its own modules for GTK: there "ibus" reaches nboard-qt.
     fn block(&self) -> String {
         let base = self.base.to_str().unwrap().replace('\'', "'\\''");
         format!(
@@ -60,7 +62,7 @@ if [ -n "$_nboard_base" ] && [ -n "$DISPLAY" ] && [ "${{XDG_SESSION_TYPE:-x11}}"
    [ -r "$_nboard_base/immodules.cache" ] && [ -r "$_nboard_base/gtk/4.0.0/immodules/libim-nboard.so" ] &&
    [ ! -e "$_nboard_base/disabled" ] && [ "${{NBOARD_SESSION-}}" != "$_nboard_base" ]; then
     export NBOARD_SESSION="$_nboard_base"
-    export GTK_IM_MODULE=nboard GTK_IM_MODULE_FILE="$_nboard_base/immodules.cache"
+    export GTK_IM_MODULE=nboard:ibus GTK_IM_MODULE_FILE="$_nboard_base/immodules.cache"
     export GTK_PATH="$_nboard_base/gtk${{GTK_PATH:+:$GTK_PATH}}"
     if [ -x "$_nboard_base/nboard-xim" ]; then
         "$_nboard_base/nboard-xim" --session "$$" </dev/null >/dev/null 2>&1 &
@@ -79,6 +81,14 @@ unset _nboard_base _nboard_im _nboard_rc _nboard_line
 {END}
 "#
         )
+    }
+    // The block of 0.2.26 to 0.2.29, which left out programs in a Snap.
+    fn block_v2(&self) -> String {
+        self.block()
+            .replace("GTK_IM_MODULE=nboard:ibus", "GTK_IM_MODULE=nboard")
+    }
+    fn earlier(&self) -> [String; 2] {
+        [self.block_v1(), self.block_v2()]
     }
     // The block written by 0.2.25 and earlier, byte for byte, so that an
     // upgrade can replace it and rollback can still remove it.
@@ -128,8 +138,8 @@ unset _nboard_base
     }
     pub(super) fn active(&self) -> bool {
         self.original().ok().flatten().is_some_and(|(bytes, _)| {
-            [self.block(), self.block_v1()]
-                .iter()
+            iter::once(self.block())
+                .chain(self.earlier())
                 .any(|b| find(&bytes, b.as_bytes()).is_some())
         })
     }
@@ -244,7 +254,9 @@ unset _nboard_base
         let absent = original.is_none();
         let (mut bytes, mode) = original.unwrap_or((Vec::new(), 0o600));
         let block = self.block();
-        let old = self.block_v1();
+        let old = (self.earlier().into_iter())
+            .find(|b| find(&bytes, b.as_bytes()).is_some())
+            .unwrap_or_else(|| self.block_v1());
         // Before changing anything, make sure the im-config choice can be
         // set to NBoard as well (see prefer_nboard).
         let current = self.im_choice();
@@ -310,8 +322,8 @@ unset _nboard_base
             return Ok(());
         };
         self.restore_im()?;
-        let found = [self.block(), self.block_v1()]
-            .into_iter()
+        let found = iter::once(self.block())
+            .chain(self.earlier())
             .find_map(|b| find(&bytes, b.as_bytes()).map(|pos| (pos, b.len())));
         if let Some((pos, len)) = found {
             bytes.drain(pos..pos + len);
@@ -482,7 +494,7 @@ mod tests {
                     .unwrap();
                 let printed = String::from_utf8_lossy(&out.stdout);
                 let want = if own {
-                    "nboard|1|arg|gone\n"
+                    "nboard:ibus|1|arg|gone\n"
                 } else {
                     "unset|1|arg|gone\n"
                 };
@@ -506,13 +518,15 @@ mod tests {
         fs::write(l.marker(), MARKER).unwrap();
         fs::write(root.join(".xinputrc"), "run_im none\n").unwrap();
         fs::write(l.base.join("login-origin"), b"existing").unwrap();
-        let before = format!("# mine\n{}# after\n", l.block_v1());
-        fs::write(l.profile(), &before).unwrap();
-        assert!(l.active());
-        l.activate().unwrap();
-        let upgraded = fs::read_to_string(l.profile()).unwrap();
-        assert_eq!(upgraded, format!("# mine\n{}# after\n", l.block()));
-        assert!(l.active());
+        let mut upgraded = String::new();
+        for old in l.earlier() {
+            fs::write(l.profile(), format!("# mine\n{old}# after\n")).unwrap();
+            assert!(l.active());
+            l.activate().unwrap();
+            upgraded = fs::read_to_string(l.profile()).unwrap();
+            assert_eq!(upgraded, format!("# mine\n{}# after\n", l.block()));
+            assert!(l.active());
+        }
         // Idempotent.
         l.activate().unwrap();
         assert_eq!(fs::read_to_string(l.profile()).unwrap(), upgraded);

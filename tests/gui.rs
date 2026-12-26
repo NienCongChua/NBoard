@@ -399,7 +399,7 @@ fn switch_input_methods(parent: &std::path::Path) {
     assert!(fs::read_to_string(plain.join(".xinputrc"))
         .unwrap()
         .contains("run_im none"));
-    assert_eq!(login(), "nboard\n");
+    assert_eq!(login(), "nboard:ibus\n");
     ok(&["use", "xim"]);
     assert_eq!(login(), "unset\n");
     assert!(!run(bin.as_os_str(), &["use", "no-such-im"])
@@ -407,7 +407,7 @@ fn switch_input_methods(parent: &std::path::Path) {
         .success());
     ok(&["use", "nboard"]);
     assert!(ok(&["status"]).contains("default at next X11 login"));
-    assert_eq!(login(), "nboard\n");
+    assert_eq!(login(), "nboard:ibus\n");
     ok(&["rollback"]);
     assert!(fs::read_to_string(plain.join(".xinputrc"))
         .unwrap()
@@ -480,7 +480,7 @@ fn main() {
         assert!(home.join("private-test").is_file());
         assert!(matches!(
             env::var("GTK_IM_MODULE").unwrap().as_str(),
-            "nboard" | "xim" | "ibus"
+            "nboard" | "nboard:ibus" | "xim" | "ibus"
         ));
         assert!(env::var_os("XAUTHORITY").is_some());
         unsafe {
@@ -575,29 +575,56 @@ fn main() {
         cli("default");
         let service = home.join("data/dbus-1/services/org.freedesktop.portal.IBus.service");
         assert!(service.is_file());
+        // Keys that come while the bus is still at it go to the field directly.
+        let start = r#"dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+            org.freedesktop.DBus.StartServiceByName \
+            string:org.freedesktop.portal.IBus uint32:0; sleep 0.3; exec "$1" --child"#;
         assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "dbus-run-session", "--", "timeout", "60"])
+            .args(["-a", "dbus-run-session", "--", "timeout", "60", "sh", "-c"])
+            .args([start, "sh"])
             .arg(env::current_exe().unwrap())
-            .arg("--child")
             .env("GTK_IM_MODULE", "ibus")
             .env("IBUS_USE_PORTAL", "1")
             .status()
             .unwrap()
             .success());
         println!("PASS GTK 3 through the IBus portal");
-        // GTK takes its IBus module where the one it was told to use is
-        // missing, and then finds the service meant for Qt.
-        assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "dbus-run-session", "--", "timeout", "60"])
-            .arg(&bin)
-            .arg("qt")
+        // A Snap may only reach these two folders, and newer versions of the
+        // module give no key to a service without its name on the session bus.
+        let plain = PathBuf::from(format!("/tmp/nboard-snap-{}", std::process::id()));
+        fs::create_dir_all(&plain).unwrap();
+        let login = spawn("xvfb-run".as_ref())
+            .args(["-a", "dbus-run-session", "--", "timeout", "60", "sh", "-ec"])
+            .arg(
+                r#"IBUS_ADDRESS_FILE=$(HOME=$3 "$1" --login $$); export IBUS_ADDRESS_FILE
+                case $IBUS_ADDRESS_FILE in "$3"/.config/ibus/bus/*) ;; *) exit 3 ;; esac
+                grep -q "unix:path=$3/.cache/ibus/dbus-" "$IBUS_ADDRESS_FILE"
+                sleep 0.5
+                ! command -v dbus-send || dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+                    org.freedesktop.DBus.GetNameOwner string:org.freedesktop.IBus
+                "$2" --child"#,
+            )
+            .arg("sh")
+            .arg(home.join("data/nboard-rust/nboard-qt"))
             .arg(env::current_exe().unwrap())
-            .arg("--child")
+            .arg(&plain)
             .env("GTK_IM_MODULE", "ibus")
+            .env("IBUS_ENABLE_SYNC_MODE", "1")
             .status()
-            .unwrap()
-            .success());
-        println!("PASS GTK 3 through the service for Qt");
+            .unwrap();
+        assert!(login.success());
+        let left = || {
+            let dirs = [".config/ibus/bus", ".cache/ibus"].map(|dir| plain.join(dir));
+            dirs.iter()
+                .any(|dir| fs::read_dir(dir).unwrap().next().is_some())
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while left() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!left(), "the login service left its files");
+        fs::remove_dir_all(&plain).unwrap();
+        println!("PASS GTK 3 through the service for Qt, where a Snap can reach it");
         cli("uninstall");
         assert!(!service.exists());
         assert!(!home.join("config/autostart/nboard-portal.desktop").exists());
@@ -674,7 +701,7 @@ fn main() {
             old="$IBUS_ADDRESS_FILE"
             . "$HOME/.xsessionrc"
             test "$CUSTOM_TEST" = original
-            test "$GTK_IM_MODULE" = nboard
+            test "$GTK_IM_MODULE" = nboard:ibus
             test "$QT_IM_MODULE" = ibus
             test "${PATH##*:}" = "$NBOARD_SESSION/qt-protocol"
             test -x "${PATH##*:}/ibus-daemon"

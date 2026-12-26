@@ -15,7 +15,7 @@ use editing::Editor;
 use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
 use nboard::turn::{is_tab, tail, Turn};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::MutexGuard;
@@ -95,6 +95,8 @@ struct Field {
     /// GNOME Shell and GTK count characters, Qt counts UTF-16 units.
     utf16: bool,
     shell: bool,
+    /// It waits for the answer to a key before it does anything else.
+    prompt: bool,
     /// The bridge to X11 programs passes a key on before the text ahead of it.
     bridge: bool,
     editor: Editor,
@@ -171,6 +173,9 @@ struct Service {
     /// The clients on the session bus.
     guests: HashMap<String, u64>,
     fields: HashMap<String, Field>,
+    /// The guests that are Firefox or made from it. With this module of IBus
+    /// it tells an old text and deletes by that, so words are composed there.
+    gecko: HashSet<u64>,
     engine: String,
     off: bool,
 }
@@ -276,9 +281,30 @@ impl Field {
         }
     }
     unsafe fn answer(&self, press: Press, taken: bool) {
+        if press.msg.is_null() {
+            return;
+        }
         let body = (api().g_variant_new)(c!("(b)"), i32::from(taken));
         reply(self.bus, press.msg, self.sender(), body);
         (api().g_object_unref)(press.msg);
+    }
+    unsafe fn forward(&self, press: &Press) {
+        let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
+        self.signal(c!("ForwardKeyEvent"), body);
+    }
+    /// Answer the keys that have to wait, for an application that would
+    /// otherwise not tell what they wait for.
+    unsafe fn hurry(&mut self) {
+        for press in self.queue.iter_mut().filter(|p| !p.msg.is_null()) {
+            let body = (api().g_variant_new)(c!("(b)"), 1i32);
+            let sender = self
+                .peer
+                .as_ref()
+                .map_or(OWN.as_ptr(), |_| std::ptr::null());
+            reply(self.bus, press.msg, sender, body);
+            (api().g_object_unref)(press.msg);
+            press.msg = nil();
+        }
     }
     fn forget(&mut self) {
         self.editor.reset();
@@ -687,6 +713,7 @@ impl Field {
                 return;
             };
             self.typed_out = false;
+            let busy = self.pending || press.msg.is_null();
             let Some(mut taken) = self.press(press.sym, press.state, off) else {
                 self.queue.push_front(press);
                 return;
@@ -697,17 +724,30 @@ impl Field {
                 self.fresh = false;
             }
             if self.bridge && self.typed_out && !taken {
-                let body = (api().g_variant_new)(c!("(uuu)"), press.sym, press.code, press.state);
-                self.signal(c!("ForwardKeyEvent"), body);
+                self.forward(&press);
                 taken = true;
             }
+            let busy = busy || self.typed_out;
+            taken |= self.prompt && self.relay(&press, taken, busy);
             self.answer(press, taken);
         }
+    }
+    /// An application that waits for the answer sees a key left to it before
+    /// the texts that were sent ahead of it. So send the key like those.
+    unsafe fn relay(&self, press: &Press, taken: bool, busy: bool) -> bool {
+        match Key::from_sym(press.sym, press.state) {
+            _ if taken => return true,
+            Key::Char(c) => self.commit(c.encode_utf8(&mut [0; 4])),
+            _ if busy => self.forward(press),
+            _ => return false,
+        }
+        true
     }
     /// The keyboard leaves this field: let the queued keys go untouched.
     unsafe fn flush(&mut self) {
         while let Some(press) = self.queue.pop_front() {
-            self.answer(press, false);
+            let taken = self.prompt && self.relay(&press, false, true);
+            self.answer(press, taken);
         }
         self.forget();
         if let Some(text) = self.text.take() {
@@ -895,7 +935,7 @@ fn protect(field: &mut Field, purpose: u32, hints: u32) {
     }
 }
 
-unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
+unsafe fn surrounding(field: &mut Field, args: P, composed: bool) -> Option<bool> {
     let (mut value, mut cursor, mut anchor) = (nil(), 0u32, 0u32);
     (api().g_variant_get)(args, c!("(vuu)"), &mut value, &mut cursor, &mut anchor);
     let mut text = None;
@@ -909,6 +949,9 @@ unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
     (api().g_variant_unref)(value);
     let text = text.filter(|_| !field.protected && !field.mute)?;
     field.masked = nboard::masked(&text);
+    if composed && !field.masked {
+        return None;
+    }
     if field.masked {
         field.surrounding = true;
         field.composer.forget();
@@ -952,6 +995,9 @@ unsafe fn call(
     let has = |ty: Str| !args.is_null() && (api().g_variant_is_of_type)(args, ty) != 0;
     match member {
         "CreateInputContext" => {
+            if let Some(name) = &peer {
+                recognize(bus, name.clone(), id);
+            }
             all.next += 1;
             let path = format!("/org/freedesktop/IBus/InputContext_{}", all.next);
             let client = strings(args).into_iter().next().unwrap_or_default();
@@ -962,6 +1008,7 @@ unsafe fn call(
                 path: CString::new(path.as_str()).unwrap_or_default(),
                 utf16: client.starts_with('Q'),
                 shell: client == "gnome-shell",
+                prompt: PROMPT.load(Ordering::Relaxed),
                 bridge: client == "xim",
                 editor: Editor::default(),
                 typed: Session::default(),
@@ -1030,6 +1077,10 @@ unsafe fn call(
         "ProcessKeyEvent" if has(c!("(uuu)")) => {
             let (mut sym, mut code, mut state) = (0u32, 0u32, 0u32);
             (api().g_variant_get)(args, c!("(uuu)"), &mut sym, &mut code, &mut state);
+            let silent = state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym);
+            if field.prompt && silent {
+                return Ok(Some((api().g_variant_new)(c!("(b)"), 0i32)));
+            }
             field.queue.push_back(Press {
                 msg: (gio().g_object_ref)(msg),
                 sym,
@@ -1037,10 +1088,14 @@ unsafe fn call(
                 state,
             });
             field.drain(off);
+            if field.prompt {
+                field.hurry();
+            }
             return Err(());
         }
         "SetSurroundingText" if has(c!("(vuu)")) => {
-            if surrounding(field, args) == Some(true) {
+            let composed = all.gecko.contains(&id);
+            if surrounding(field, args, composed) == Some(true) {
                 field.drain(off);
             }
         }
@@ -1088,27 +1143,79 @@ unsafe fn guest(all: &mut Service, msg: P) -> Option<(u64, CString)> {
     });
     Some((id, peer))
 }
+/// Find out whether a guest is Firefox. The filter must not wait for the bus.
+fn recognize(bus: P, name: CString, id: u64) {
+    let bus = bus as usize;
+    std::thread::spawn(move || unsafe {
+        let Some(pid) = process(bus as P, &name) else {
+            return;
+        };
+        let maps = fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+        if maps.windows(10).any(|w| w == b"/libxul.so") {
+            if let Some(all) = service().as_mut() {
+                all.gecko.insert(id);
+                for field in all.fields.values_mut().filter(|f| f.owner == id) {
+                    if std::mem::take(&mut field.surrounding) {
+                        field.forget();
+                    }
+                }
+            }
+        }
+    });
+}
 unsafe fn leave(all: &mut Service, id: u64) {
+    all.gecko.remove(&id);
     all.fields.retain(|_, f| {
         if f.owner == id {
-            for press in f.queue.drain(..) {
+            for press in f.queue.drain(..).filter(|p| !p.msg.is_null()) {
                 (api().g_object_unref)(press.msg);
             }
         }
         f.owner != id
     });
 }
+/// GTK programs that use the service meant for Qt, as those in a Snap do.
+static PROMPT: AtomicBool = AtomicBool::new(false);
+pub fn serve_gtk() -> io::Result<()> {
+    let _ = GIO.set(unsafe { Api::load()? });
+    PROMPT.store(true, Ordering::Relaxed);
+    *service() = Some(Service {
+        off: !nboard::settings::starts_vietnamese(""),
+        ..Service::default()
+    });
+    std::thread::spawn(|| unsafe {
+        (gio().g_main_loop_run)((gio().g_main_loop_new)(nil(), 0));
+    });
+    Ok(())
+}
+/// Whether this call comes from such a program.
+pub unsafe fn takes(msg: P) -> bool {
+    let sender = CStr::from_ptr((api().g_dbus_message_get_sender)(msg)).to_string_lossy();
+    let member = CStr::from_ptr((api().g_dbus_message_get_member)(msg));
+    let new = member.to_bytes() == b"CreateInputContext" && {
+        let names = strings((api().g_dbus_message_get_body)(msg));
+        names.first().is_some_and(|name| name.starts_with("gtk"))
+    };
+    let guard = service();
+    let known = |all: &Service| all.guests.contains_key(&*sender);
+    new || guard.as_ref().is_some_and(known)
+}
+pub unsafe fn gone(name: &str) {
+    if let Some(all) = service().as_mut() {
+        if let Some(id) = all.guests.remove(name) {
+            leave(all, id);
+        }
+    }
+}
 unsafe extern "C" fn renamed(_: P, _: Str, _: Str, _: Str, _: Str, args: P, _: P) {
     if let [name, _, new] = strings(args).as_slice() {
-        if let Some(all) = service().as_mut().filter(|_| new.is_empty()) {
-            if let Some(id) = all.guests.remove(name) {
-                leave(all, id);
-            }
+        if new.is_empty() {
+            gone(name);
         }
     }
 }
 
-unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
+pub unsafe extern "C" fn filter(bus: P, msg: P, incoming: i32, data: P) -> P {
     if incoming == 0 || (api().g_dbus_message_get_message_type)(msg) != 1 {
         return msg;
     }
@@ -1430,13 +1537,17 @@ pub fn run() -> io::Result<()> {
             ..Service::default()
         });
         let id = std::process::id();
-        let dir = directory(id, instance());
+        let nonce = instance();
+        let dir = directory(id, nonce);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let shared = shared(id, nonce).filter(prepare);
+        let socket = (shared.as_ref()).map_or(dir.join("bus"), |(socket, _)| socket.clone());
         let _guard = Private {
             dir: dir.clone(),
+            shared,
             bus: None,
         };
-        let address = CString::new(format!("unix:path={}/bus", dir.display()))
+        let address = CString::new(format!("unix:path={}", socket.display()))
             .map_err(|_| io::Error::other("Invalid bus address"))?;
         let guid = (gio().g_dbus_generate_guid)();
         let server = (gio().g_dbus_server_new_sync)(address.as_ptr(), 0, guid, nil(), nil(), nil());
