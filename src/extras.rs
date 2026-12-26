@@ -10,7 +10,7 @@ const CHAT: &str = "ko không|k không|hok không|dc được|đc được|dk đ
     sđt số điện thoại|sdt số điện thoại|đhqg đại học quốc gia|kq kết quả|kh khách hàng|\
     tks cảm ơn|cmt bình luận|lquan liên quan|hnay hôm nay|hqua hôm qua|tgian thời gian|\
     ctrinh chương trình|qtrong quan trọng|kbt không biết|chx chưa|thui thôi|đg đang|\
-    ns nói|nhg nhưng|vch vãi chưởng|gđ gia đình|tq trung quốc|vn việt nam|hn hà nội|\
+    nhg nhưng|vch vãi chưởng|gđ gia đình|tq trung quốc|vn việt nam|hn hà nội|\
     sg sài gòn|tphcm thành phố hồ chí minh";
 
 const LATEX: &str = "alpha α|beta β|gamma γ|delta δ|epsilon ε|zeta ζ|eta η|theta θ|iota ι|\

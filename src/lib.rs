@@ -12,7 +12,7 @@ mod telex;
 pub mod turn;
 mod vim;
 use settings::{Method, Settings};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use telex::{letter, Change};
 
 /// Whether this is what a field shows instead of a password. Some do not say
@@ -163,7 +163,11 @@ fn adjacent_qwerty(a: char, b: char) -> bool {
 }
 
 fn tail(input: &str) -> &str {
-    input.rsplit(|c| !letter(c)).next().unwrap_or("")
+    let mut start = input.len();
+    for c in input.chars().rev().take_while(|c| letter(*c)) {
+        start -= c.len_utf8();
+    }
+    &input[start..]
 }
 
 /// Limit a browser context request to one Telex word and the spaces that
@@ -259,15 +263,24 @@ impl Session {
     fn replay(&self) -> Self {
         let rules = self.rules.clone().or_else(|| self.fixed.clone());
         let rules = rules.unwrap_or_else(settings::current);
-        Self::with(Arc::new(Settings {
-            method: rules.method,
-            modern_tone: rules.modern_tone,
-            english: false,
-            code: false,
-            repair: false,
-            macros: false,
-            ..Settings::default()
-        }))
+        // A repair replays the keys many times. Only these two settings
+        // matter, so there are six different sessions at most.
+        #[allow(clippy::declare_interior_mutable_const)]
+        const EMPTY: OnceLock<Arc<Settings>> = OnceLock::new();
+        static BARE: [OnceLock<Arc<Settings>>; 6] = [EMPTY; 6];
+        let bare = &BARE[rules.method as usize * 2 + usize::from(rules.modern_tone)];
+        let bare = bare.get_or_init(|| {
+            Arc::new(Settings {
+                method: rules.method,
+                modern_tone: rules.modern_tone,
+                english: false,
+                code: false,
+                repair: false,
+                macros: false,
+                ..Settings::default()
+            })
+        });
+        Self::with(bare.clone())
     }
     pub fn clear(&mut self) {
         self.undo = None;

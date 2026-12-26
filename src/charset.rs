@@ -1,6 +1,7 @@
 //! Text written with the old Vietnamese fonts, which reuse Latin letters:
 //! TCVN3 (.VnTime) and VNI-Windows (VNI-Times). Such a file or a copied
 //! paragraph reads "ViÖt Nam" or "Vieät Nam" in any other font.
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Charset {
@@ -75,42 +76,79 @@ fn pairs(charset: Charset) -> Vec<(char, String)> {
     all
 }
 
+struct Table {
+    // Every code consists of characters below U+0100, one or two of them.
+    // Those of two end in one beyond ASCII. '\0' stands for no letter.
+    one: [char; 256],
+    two: Vec<((char, char), char)>,
+    codes: Vec<(char, String)>,
+}
+impl Table {
+    fn new(charset: Charset) -> Self {
+        let mut codes = pairs(charset);
+        let (mut one, mut two) = (['\0'; 256], Vec::new());
+        for (letter, code) in &codes {
+            let mut code = code.chars();
+            match (code.next(), code.next()) {
+                (Some(a), Some(b)) => two.push(((a, b), *letter)),
+                (Some(a), None) if one[a as usize] == '\0' => one[a as usize] = *letter,
+                _ => {}
+            }
+        }
+        // The first of several entries counts: sorting is stable.
+        two.sort_by_key(|(code, _)| *code);
+        two.dedup_by_key(|(code, _)| *code);
+        codes.sort_by_key(|(letter, _)| *letter);
+        codes.dedup_by_key(|(letter, _)| *letter);
+        Self { one, two, codes }
+    }
+    fn of(charset: Charset) -> &'static Self {
+        static TABLES: [OnceLock<Table>; 2] = [OnceLock::new(), OnceLock::new()];
+        TABLES[usize::from(charset == Vni)].get_or_init(|| Self::new(charset))
+    }
+    fn decode(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(a) = chars.next() {
+            let pair = chars.peek().filter(|b| !b.is_ascii()).and_then(|&b| {
+                let at = self.two.binary_search_by_key(&(a, b), |(code, _)| *code);
+                at.ok().map(|at| self.two[at].1)
+            });
+            if pair.is_some() {
+                chars.next();
+            }
+            let one = self.one.get(a as usize).filter(|l| **l != '\0');
+            out.push(pair.or(one.copied()).unwrap_or(a));
+        }
+        out
+    }
+    fn encode(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_ascii() {
+                out.push(c);
+                continue;
+            }
+            match self.codes.binary_search_by_key(&c, |(letter, _)| *letter) {
+                Ok(at) => out += &self.codes[at].1,
+                Err(_) => out.push(c),
+            }
+        }
+        out
+    }
+}
+
 /// Change the encoding of `text`. TCVN3 keeps capitals with a tone in a font
 /// of their own, so they come back as small letters.
 pub fn change(text: &str, from: Charset, to: Charset) -> String {
-    let unicode = if from == Unicode {
-        compose(text)
-    } else {
-        let table = pairs(from);
-        let find = |code: &str| table.iter().find(|(_, c)| c == code).map(|(l, _)| *l);
-        let chars: Vec<char> = text.chars().collect();
-        let mut out = String::with_capacity(text.len());
-        let mut at = 0;
-        while at < chars.len() {
-            let two: String = chars[at..].iter().take(2).collect();
-            let one: String = chars[at].into();
-            let (letter, used) = match (find(&two), find(&one)) {
-                (Some(letter), _) if two != one => (letter, 2),
-                (_, Some(letter)) => (letter, 1),
-                _ => (chars[at], 1),
-            };
-            out.push(letter);
-            at += used;
-        }
-        out
+    let unicode = match from {
+        Unicode => compose(text),
+        _ => Table::of(from).decode(text),
     };
-    if to == Unicode {
-        return unicode;
+    match to {
+        Unicode => unicode,
+        _ => Table::of(to).encode(&unicode),
     }
-    let table = pairs(to);
-    let mut out = String::with_capacity(unicode.len());
-    for c in unicode.chars() {
-        match table.iter().find(|(letter, _)| *letter == c) {
-            Some((_, code)) => out += code,
-            None => out.push(c),
-        }
-    }
-    out
 }
 
 /// Combining marks, as some documents and macOS file names have them, joined
@@ -141,6 +179,10 @@ fn compose(text: &str) -> String {
     ];
     let mut out: Vec<char> = Vec::with_capacity(text.len());
     for c in text.chars() {
+        if !('\u{300}'..='\u{335}').contains(&c) {
+            out.push(c);
+            continue;
+        }
         let joined = out.last().and_then(|&last| {
             let small = last.to_lowercase().next()?;
             let row = ROWS.iter().find(|r| r.contains(small));
