@@ -762,3 +762,186 @@ fn selecting_more_keeps_the_selection() {
         }
     }
 }
+
+/// Letters followed by their marks, as macOS and some web pages write them.
+fn decomposed(text: &str) -> String {
+    const SHAPES: [(char, &str); 7] = [
+        ('ă', "a\u{306}"),
+        ('â', "a\u{302}"),
+        ('ê', "e\u{302}"),
+        ('ô', "o\u{302}"),
+        ('ơ', "o\u{31b}"),
+        ('ư', "u\u{31b}"),
+        ('đ', "đ"),
+    ];
+    let mut out = String::new();
+    for c in text.chars() {
+        let base = toneless(c);
+        match SHAPES.iter().find(|(shape, _)| *shape == base) {
+            Some((_, parts)) => out += parts,
+            None => out.push(base),
+        }
+        let tone = (0..5).find(|n| {
+            let marks = ['\u{301}', '\u{300}', '\u{309}', '\u{303}', '\u{323}'];
+            c != base && composed(&format!("{base}{}", marks[*n])) == c.to_string()
+        });
+        out.extend(tone.map(|n| ['\u{301}', '\u{300}', '\u{309}', '\u{303}', '\u{323}'][n]));
+    }
+    out
+}
+fn composed(text: &str) -> String {
+    charset::change(text, Charset::Unicode, Charset::Unicode)
+}
+/// Old text around a caret, and one key that may delete on both sides of it.
+fn press_between(session: &mut Session, left: &mut String, right: &mut String, key: Key) {
+    let (edit, after) = session.press_range(key);
+    let count = right.chars().count();
+    assert!(after <= count, "{left:?}|{right:?} {key:?} deletes {after}");
+    for _ in 0..edit.remove {
+        assert!(left.pop().is_some(), "{key:?} deletes past the start");
+    }
+    *left += &edit.text;
+    *right = right.chars().skip(after).collect();
+    if edit.forward {
+        match key {
+            Key::Char(c) => left.push(c),
+            Key::Backspace => drop(left.pop()),
+            _ => {}
+        }
+    }
+    assert!(left.ends_with(session.prefix()), "{left:?} {key:?}");
+    assert!(right.starts_with(&session.suffix()), "{right:?} {key:?}");
+}
+
+/// Wherever the caret stands in a syllable with a tone, a tone key between
+/// its vowels gives what it gives at the end, and leaves the neighbours alone.
+#[test]
+fn a_tone_between_the_vowels_is_the_same_as_at_the_end() {
+    let settings = bare(false, Method::Telex);
+    let vowel = |c: char| "aăâeêioôơuưy".contains(toneless(c));
+    let mut seen = 0;
+    syllables(|plain| {
+        if plain.contains("oo") {
+            return;
+        }
+        let word = convert_with(
+            Session::with(settings.clone()),
+            &format!("{}s", keys(plain, false)),
+        );
+        if !is_syllable(&word) {
+            return;
+        }
+        for key in "fjz".chars() {
+            let mut end = Session::with(settings.clone());
+            end.sync(&word, "", false);
+            end.press(Key::Char(key));
+            let want = end.prefix().to_owned();
+            for text in [word.clone(), decomposed(&word)] {
+                assert_eq!(composed(&text), word);
+                for (at, _) in text.char_indices().skip(1) {
+                    let (a, b) = text.split_at(at);
+                    let inside = a.chars().next_back().is_some_and(vowel)
+                        && b.chars().next().is_some_and(vowel);
+                    if !inside || a.starts_with("qu") && at == 2 || a == "gi" {
+                        continue;
+                    }
+                    let (mut left, mut right) = (format!("🙂 {a}"), format!("{b} kia"));
+                    let mut session = Session::with(settings.clone());
+                    session.sync(&left, &right, false);
+                    press_between(&mut session, &mut left, &mut right, Key::Char(key));
+                    let got = composed(&(left + &right));
+                    assert_eq!(got, format!("🙂 {want} kia"), "{a}|{b} {key}");
+                    seen += 1;
+                }
+            }
+        }
+    });
+    assert!(seen > 10_000, "{seen}");
+}
+
+/// Text with marks of its own, any caret, any keys and settings.
+#[test]
+fn editing_on_both_sides_never_touches_the_neighbours() {
+    let mut random = Random(0x2510e);
+    let words = &[
+        "tiếng",
+        "đường",
+        "hoàn",
+        "khuỷu",
+        "Việt",
+        "read",
+        "ẩn",
+        "quý",
+        "🙂",
+        "a/b",
+    ];
+    for _ in 0..8_000 {
+        let mut text = String::new();
+        for _ in 0..random.below(4) + 1 {
+            let word = random.pick(words);
+            text += &if random.below(2) == 0 {
+                decomposed(word)
+            } else {
+                word.to_owned()
+            };
+            text.push(' ');
+        }
+        let at = random.below(text.chars().count() + 1);
+        let mut left: String = text.chars().take(at).collect();
+        let mut right: String = text.chars().skip(at).collect();
+        let edge = |t: &str, last: bool| {
+            let mut words = t.split(' ');
+            let near = if last {
+                words.next_back()
+            } else {
+                words.next()
+            };
+            t.len() - near.unwrap_or("").len()
+        };
+        let before = left[..edge(&left, true)].to_owned();
+        let behind = right[right.len() - edge(&right, false)..].to_owned();
+        let mut session = Session::with(Arc::new(random.settings()));
+        session.sync(&left, &right, false);
+        for _ in 0..random.below(5) + 1 {
+            let c = random.pick(&[
+                's', 'f', 'z', 'd', 'w', 'a', 'o', 'e', 'n', 'g', '1', '6', '9',
+            ]);
+            press_between(&mut session, &mut left, &mut right, Key::Char(c));
+            assert!(left.starts_with(&before), "{before:?} became {left:?}");
+            assert!(right.ends_with(&behind), "{behind:?} became {right:?}");
+            if random.below(2) == 0 {
+                session.sync(&left, &right, false);
+            }
+        }
+    }
+}
+
+/// However long a run without a space gets, no composed letter is lost.
+#[test]
+fn a_long_composition_loses_nothing() {
+    let mut random = Random(0x10f6);
+    let mut composer = Composer::default();
+    for _ in 0..60 {
+        let mut want = String::new();
+        let mut out = String::new();
+        let mut shown = String::new();
+        let mut session = Session::default();
+        for _ in 0..random.below(900) + 400 {
+            let c = random.pick(&['b', 'a', 's', 'o', 'w', 'd', 'x', 'e', 'n', 'u']);
+            let edit = session.press(Key::Char(c));
+            for _ in 0..edit.remove {
+                want.pop();
+            }
+            want += &edit.text;
+            if edit.forward {
+                want.push(c);
+            }
+            let step = composer.key(Key::Char(c));
+            out += &step.commit;
+            shown = step.show;
+            assert!(shown.len() <= 512);
+        }
+        assert_eq!(out.clone() + &shown, want);
+        composer.forget();
+    }
+}
