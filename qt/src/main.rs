@@ -215,7 +215,9 @@ impl Context {
                 !(before.ends_with(char::is_alphanumeric)
                     && typed.starts_with(char::is_alphanumeric))
             });
-        self.confirmed_plain = same && !typed.is_empty();
+        // The first report establishes the location. Only a subsequent
+        // matching report can authorize deletion there.
+        self.confirmed_plain = same && self.plain_caret.is_some() && !typed.is_empty();
         if !same {
             // Even an identical suffix elsewhere is not our original edit.
             self.session.clear();
@@ -339,8 +341,8 @@ impl Request {
                 typed.set_app(app);
                 field.session.set_app(app);
             }
+            self.signal(c!("RequireSurroundingText"), nil());
             if !field.off {
-                self.signal(c!("RequireSurroundingText"), nil());
                 // This request is asynchronous. Never delete on the strength
                 // of a request that has not even reached the client yet.
                 if !confirmed {
@@ -1038,12 +1040,20 @@ mod tests {
         }
         assert!(!field.confirmed_plain);
         field.plain_report("tieengs tieengs", 15, 15);
+        assert!(!field.confirmed_plain);
+        field.reset();
+        field.plain_report("tieengs ", 8, 8);
+        for c in "tieengs".chars() {
+            field.plain_key(Key::Char(c));
+        }
+        field.plain_report("tieengs tieengs", 15, 15);
         assert!(field.confirmed_plain);
         field.plain_report("tieengs", 7, 7);
         assert!(!field.confirmed_plain);
         assert!(field.session.prefix().is_empty());
         for (left, caret, anchor) in [("tieengs", 7, 4), ("1234567", 7, 7), ("atieengs", 8, 8)] {
             field.reset();
+            field.plain_report("", 0, 0);
             for c in "tieengs".chars() {
                 field.plain_key(Key::Char(c));
             }
