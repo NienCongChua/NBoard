@@ -9,6 +9,7 @@ pub mod guess;
 pub mod patience;
 pub mod settings;
 mod telex;
+pub mod turn;
 mod vim;
 use settings::{Method, Settings};
 use std::sync::Arc;

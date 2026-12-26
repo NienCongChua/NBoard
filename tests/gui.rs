@@ -12,6 +12,8 @@ mod gnome;
 mod latency;
 #[path = "gui/office.rs"]
 mod office;
+#[path = "gui/slow.rs"]
+mod slow;
 #[path = "gui/sway.rs"]
 mod sway;
 #[path = "gui/wayland.rs"]

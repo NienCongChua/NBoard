@@ -140,6 +140,10 @@ pub(super) unsafe fn kwin(home: &Path) {
             .find(|s| s.contains(display) && s.contains("1024x720"))?;
         usize::from_str_radix(line.split_whitespace().next()?.trim_start_matches("0x"), 16).ok()
     });
+    if super::slow::wanted() {
+        super::slow::firefox(home, window, display);
+        return;
+    }
     browser(home, window, display, 3);
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");

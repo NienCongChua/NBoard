@@ -13,6 +13,7 @@
 use super::*;
 use editing::Editor;
 use nboard::compose::{Composer, Step};
+use nboard::turn::{is_tab, Turn};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::MutexGuard;
@@ -97,6 +98,10 @@ struct Field {
     /// for a field that reports nothing itself, such as a terminal.
     left: Option<(String, u32, u32)>,
     protected: bool,
+    /// What kind of field it is, as the client says it.
+    kind: (u32, u32),
+    /// Keys after Tab belong to another field.
+    turn: Turn,
     queue: VecDeque<Press>,
     deadline: Option<Instant>,
     /// The application has not reported the predicted text yet.
@@ -388,6 +393,10 @@ impl Field {
                 unsafe { self.until(patience) };
             }
         }
+        if known {
+            self.turn.answer(Instant::now());
+        }
+        self.turn.hear(&text, Instant::now());
         self.blind = false;
         self.shy &= !self.even;
         self.even &= !new;
@@ -514,6 +523,10 @@ impl Field {
             return Some(true);
         }
         let key = Key::from_sym(sym, state);
+        if self.turn.pending(Instant::now()) {
+            self.editor.reset();
+            return Some(false);
+        }
         if *off {
             self.typed.observe(key);
             self.editor.press_plain();
@@ -579,6 +592,15 @@ impl Field {
             self.editor = before;
             return None;
         }
+        if is_tab((sym, state)) {
+            let known = self.text.as_ref();
+            let known = known.is_some_and(|(text, at, end)| before.confirmed(text, *at, *end));
+            let word = before.left().split_whitespace().next_back();
+            self.turn.tab = Some(Instant::now());
+            self.turn.word = word.filter(|_| !known).map(str::to_owned);
+        } else {
+            self.turn.send(Instant::now());
+        }
         if typing {
             self.pending = true;
             self.settle = false;
@@ -623,6 +645,7 @@ impl Field {
             self.left = Some(text);
         }
         self.surrounding = false;
+        self.turn = Turn::default();
         self.mute = false;
         self.shy = false;
         self.answers = false;
@@ -794,6 +817,10 @@ fn protect(field: &mut Field, purpose: u32, hints: u32) {
         field.text = None;
     }
     field.protected = protected;
+    if field.kind != (purpose, hints) {
+        field.kind = (purpose, hints);
+        field.turn.tab = None;
+    }
 }
 
 unsafe fn surrounding(field: &mut Field, args: P) -> Option<bool> {
@@ -863,6 +890,8 @@ unsafe fn call(
                 text: None,
                 left: None,
                 protected: false,
+                kind: (0, 0),
+                turn: Turn::default(),
                 queue: VecDeque::new(),
                 deadline: None,
                 pending: false,
