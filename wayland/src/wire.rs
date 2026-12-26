@@ -235,13 +235,26 @@ impl Way {
         self.lost.extend(waiting.map(|e| (e, now)));
     }
     /// What the next field gets. A release always counts, a press only if the
-    /// focus moved on at once.
+    /// focus moved on at once. No key stays down: between two fields KWin does
+    /// not send keys here, so its release may have passed unseen, and the key
+    /// would repeat for ever. A second release does nothing.
     fn again(&mut self, now: Instant) -> Vec<Event> {
         let soon = |t: Instant| now.saturating_duration_since(t) < Duration::from_millis(500);
         let lost = std::mem::take(&mut self.lost).into_iter();
-        lost.filter(|(e, t)| matches!(e, Event::Key(_, _, _, 0)) || soon(*t))
+        let mut keys: Vec<_> = lost
+            .filter(|(e, t)| matches!(e, Event::Key(_, _, _, 0)) || soon(*t))
             .map(|(e, _)| e)
-            .collect()
+            .collect();
+        for i in 0..keys.len() {
+            let Event::Key(serial, time, code, 1) = keys[i] else {
+                continue;
+            };
+            let up = |e: &Event| matches!(e, Event::Key(_, _, c, 0) if *c == code);
+            if !keys[i..].iter().any(up) {
+                keys.push(Event::Key(serial, time, code, 0));
+            }
+        }
+        keys
     }
 }
 
@@ -971,7 +984,8 @@ fn keys_for_a_field_that_is_gone_go_to_the_next() {
     let mask = Event::Modifiers(0, 1, 0, 0, 0);
     way.leave([mask, key(50, 0), key(30, 1)].into_iter(), now);
     let soon = now + Duration::from_millis(100);
-    assert_eq!(codes(&mut way, soon), [(15, 0), (50, 1), (50, 0), (30, 1)]);
+    let all = [(15, 0), (50, 1), (50, 0), (30, 1), (30, 0)];
+    assert_eq!(codes(&mut way, soon), all);
     assert!(codes(&mut way, soon).is_empty());
     way.leave([key(30, 1), key(30, 0)].into_iter(), now);
     assert_eq!(codes(&mut way, now + Duration::from_secs(2)), [(30, 0)]);
