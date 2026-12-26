@@ -489,7 +489,7 @@ impl Input {
                 return false;
             }
             let mut tabbed = false;
-            if self.turn.pending(Instant::now()) {
+            if self.turn.key(Instant::now()) {
                 self.editor.reset();
                 return false;
             }

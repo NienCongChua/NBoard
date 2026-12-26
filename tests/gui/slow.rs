@@ -21,7 +21,9 @@ const busy = () => { const uneven = seed = seed * 5 % 251;
     const t = performance.now() + (slow === 120 ? uneven : slow); while (performance.now() < t); tell(); };
 f.oninput = p.oninput = p.onfocus = busy;
 onkeydown = e => {
-    if (e.key === 'Enter') { e.preventDefault(); f.value = p.value = ''; f.focus(); slow = (slow + 30) % 150; tell(); }
+    if (e.key === 'Enter') { e.preventDefault(); const t = performance.now() + 380; while (performance.now() < t);
+        if (p.value) slow = (slow + 30) % 150;
+        f.value = p.value = ''; f.focus(); tell(); }
 };
 onload = () => { f.focus(); tell(); };
 </script>"#;
@@ -117,6 +119,15 @@ pub unsafe fn firefox(home: &Path, window: usize, display: &str) {
     let mut failures = Vec::new();
     for delay in [120, 60, 25] {
         for slow in [0, 30, 60, 90, 120] {
+            super::wayland::wait_for("empty fields", || {
+                (text() == format!("{slow}:|")).then_some(())
+            });
+            thread::sleep(Duration::from_millis(400));
+            // As in a chat. Emptying the field takes longer than the pause: the
+            // first letters are on their way before the old text is gone.
+            key(d, 'a' as usize, false);
+            key(d, 0xff0d, false);
+            thread::sleep(Duration::from_millis(300));
             for c in "xin chaof vieetj nam, dduowcj roofi. tieengs\tmatjkhaaur".chars() {
                 key(d, if c == '\t' { 0xff09 } else { c as usize }, false);
                 thread::sleep(Duration::from_millis(delay));
@@ -131,7 +142,6 @@ pub unsafe fn firefox(home: &Path, window: usize, display: &str) {
                 failures.push(format!("{delay} ms/key, {got:?}"));
             }
             key(d, 0xff0d, false);
-            thread::sleep(Duration::from_millis(400));
         }
     }
     XCloseDisplay(d);

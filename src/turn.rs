@@ -18,7 +18,11 @@ pub struct Turn {
     /// The last word from before Tab, until a report shows it. Firefox tells
     /// at once what it knew before the page got to the latest keys.
     pub word: Option<String>,
+    /// The last key that was passed on.
+    last: Option<Instant>,
 }
+/// Nobody types that fast for long. A password manager does, right after Tab.
+const BURST: Duration = Duration::from_millis(45);
 impl Turn {
     const LEAST: Duration = Duration::from_millis(150);
     const MOST: Duration = Duration::from_secs(3);
@@ -39,6 +43,12 @@ impl Turn {
             }
         }
     }
+    /// Whether this key has to be passed on as it is.
+    pub fn key(&mut self, now: Instant) -> bool {
+        let pending = self.pending(now);
+        self.last = pending.then_some(now);
+        pending
+    }
     pub fn pending(&mut self, now: Instant) -> bool {
         let Some(tab) = self.tab else { return false };
         let silent = self.sent.map_or(Duration::ZERO, |sent| now - sent);
@@ -46,8 +56,10 @@ impl Turn {
         if self.word.is_some() {
             wait = Self::MOST;
         }
-        if now - tab >= wait {
+        let burst = |last| now.saturating_duration_since(last) < BURST;
+        if now - tab >= wait && !self.last.is_some_and(burst) {
             self.tab = None;
+            self.last = None;
         }
         self.tab.is_some()
     }
@@ -87,6 +99,16 @@ mod tests {
         turn.hear("được rồi. tiếng ", start + ms(500));
         assert!(turn.pending(start + ms(1400)));
         assert!(!turn.pending(start + ms(1600)));
+        // Typed by a program: all of it belongs together.
+        turn = Turn {
+            tab: Some(start),
+            ..Turn::default()
+        };
+        for i in 1..20 {
+            assert!(turn.key(start + ms(25 * i)));
+        }
+        assert!(!turn.key(start + ms(600)));
+        assert!(!turn.key(start + ms(610)));
         assert!(is_tab((0xfe20, 1)) && !is_tab((0xff09, 4)));
     }
 }

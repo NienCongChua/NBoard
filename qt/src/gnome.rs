@@ -136,6 +136,8 @@ struct Field {
     /// The last edit kept the length of the text. Firefox does not notice
     /// such an edit and goes on reporting the text before it.
     even: bool,
+    /// Letters it has not reported yet, with no edit among them.
+    flying: Option<String>,
     /// It was taken as done without a report: the old text means nothing.
     assumed: bool,
     /// How long it takes to report a key, and since when it is being asked.
@@ -284,6 +286,7 @@ impl Field {
         self.heard = false;
         self.even = false;
         self.assumed = false;
+        self.flying = Some(String::new());
         self.blind = false;
     }
     /// The time to wait for a report is over.
@@ -411,6 +414,7 @@ impl Field {
                 self.pace.answered(since.elapsed());
             }
         }
+        let stale = self.heard && self.pending;
         self.heard = self.asked > 1;
         if known && self.pending && !self.heard {
             self.tells[usize::from(self.edit)] = true;
@@ -447,6 +451,21 @@ impl Field {
             return self.deadline.is_none();
         }
         self.selecting = None;
+        if self.pending && !known && new && !late && !self.early && cursor == anchor {
+            // An answer to what was asked before these letters.
+            let mut limit = self.pace.limit(SLOW, SELECT * 3);
+            if stale {
+                // It said something old since then: it is behind.
+                limit = limit.max(Duration::from_secs(2));
+            }
+            let recent = self.last.is_some_and(|last| last.elapsed() < limit);
+            let flying = self.flying.as_ref().filter(|_| recent);
+            if let (Some((text, at, _)), Some(flying)) = (&self.text, flying) {
+                if self.editor.rebase(text, *at, flying) {
+                    return self.deadline.is_none();
+                }
+            }
+        }
         // Neither expected nor said before: something else changed the text.
         if known || !self.pending || (new && !late && !self.early) {
             self.give_up();
@@ -464,6 +483,7 @@ impl Field {
         self.even = false;
         self.assumed = false;
         self.blind = false;
+        self.flying = Some(String::new());
         if let Some((text, cursor, anchor)) = &self.text {
             self.editor.press_plain();
             self.editor.sync(text, *cursor, *anchor);
@@ -559,7 +579,7 @@ impl Field {
             return Some(true);
         }
         let key = Key::from_sym(sym, state);
-        if self.turn.pending(Instant::now()) {
+        if self.turn.key(Instant::now()) {
             self.editor.reset();
             return Some(false);
         }
@@ -636,6 +656,10 @@ impl Field {
             self.turn.word = word.filter(|_| !known).map(str::to_owned);
         } else {
             self.turn.send(Instant::now());
+        }
+        match (key, &mut self.flying) {
+            (Key::Char(c), Some(flying)) if action.forward && action.count == 0 => flying.push(c),
+            _ => self.flying = None,
         }
         if typing {
             self.pending = true;
@@ -943,6 +967,7 @@ unsafe fn call(
                 tells: [false; 2],
                 edit: false,
                 even: false,
+                flying: Some(String::new()),
                 assumed: false,
                 pace: Patience::default(),
                 asking: None,
