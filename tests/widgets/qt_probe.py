@@ -1,7 +1,12 @@
+import os
 import sys
 import time
-from PyQt5.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
-from PyQt5.QtCore import qVersion, QPoint
+if os.getenv("NBOARD_TEST_QT") == "6":
+    from PyQt6.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
+    from PyQt6.QtCore import qVersion, QPoint
+else:
+    from PyQt5.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
+    from PyQt5.QtCore import qVersion, QPoint
 from common import send, check, focus, click
 
 app = QApplication([])
@@ -70,11 +75,11 @@ if rescue == "on":
     run("tieengs vieetj", 0)
     check("Qt burst", box.text(), "tiếng việt")
     setup("")
-    box.setEchoMode(QLineEdit.Password)
+    box.setEchoMode(QLineEdit.EchoMode.Password)
     spin()
     run("ddaauf")
     check("Qt password", box.text(), "ddaauf")
-    box.setEchoMode(QLineEdit.Normal)
+    box.setEchoMode(QLineEdit.EchoMode.Normal)
     spin()
 
 for how in ("in_place", "click1", "click2", "click3", "select", "replace"):

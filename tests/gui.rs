@@ -246,13 +246,13 @@ unsafe fn test_field() {
     }
     set("");
     check("tir\x08eengs ddas\x08auf", "tiếng đầu");
+    set("🙂 tie\u{302}\u{301}ng kia");
+    gtk_editable_set_position(entry, 4);
+    check("f", "🙂 tiềng kia");
+    set("🙂 da\u{302}\u{300}u kia");
+    gtk_editable_set_position(entry, 7);
+    check("d", "🙂 đầu kia");
     if env::var("GTK_IM_MODULE").unwrap().starts_with("nboard") {
-        set("🙂 tie\u{302}\u{301}ng kia");
-        gtk_editable_set_position(entry, 4);
-        check("f", "🙂 tiềng kia");
-        set("🙂 da\u{302}\u{300}u kia");
-        gtk_editable_set_position(entry, 7);
-        check("d", "🙂 đầu kia");
         set("cũ");
         gtk_editable_select_region(entry, 0, -1);
         check("wngs", "ứng");
