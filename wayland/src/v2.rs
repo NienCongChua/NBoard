@@ -1,8 +1,9 @@
 //! input-method-v2 for text-input-v3 clients. Only a focused, enabled
 //! text field can own a grab. Return unhandled events through the same
 //! seat's virtual keyboard, never to another display or through uinput.
+use super::sway::Version;
 use super::*;
-use crate::browser::{Browser, Reply};
+use crate::browser::{Answer, Reader, Reply};
 use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
 use std::collections::VecDeque;
@@ -113,6 +114,36 @@ struct Field {
     /// A key like Left went out and nothing was reported since.
     stale: bool,
     disabled: bool,
+    /// It is for a password, as the accessibility service or its hidden text
+    /// told, and which question about this field was the latest.
+    secret: bool,
+    looked: Option<u64>,
+    /// Whether it hides its text shows only once there is some, and once it
+    /// did not.
+    unsure: bool,
+    sure: bool,
+    /// Explicit permission for this activation only, never for known secrets.
+    opted_in: bool,
+    /// Nobody describes the field, so its own report on the first letter
+    /// has to tell. Firefox sends one when asked, even for a password.
+    telling: bool,
+    /// It did not answer, so keys are passed on as they are.
+    silent: bool,
+    /// What the application last reported, and what it did before this
+    /// field: that can still be on its way.
+    told: String,
+    past: String,
+    /// Its report showed that the text is hidden.
+    veiled: bool,
+    /// The space that only moves the caret is there.
+    space: bool,
+    /// The GTK of the application, once looked up.
+    gtk: Option<Option<Version>>,
+    /// Which program this is.
+    pid: Option<u32>,
+    first: Option<First>,
+    /// The service also told what is behind the caret.
+    behind: bool,
     serial: u32,
     waiting: Option<Instant>,
     probe: Option<u64>,
@@ -223,6 +254,10 @@ fn common(a: &str, b: &str) -> usize {
     same.map(|(a, _)| a.len_utf8()).sum()
 }
 
+/// Toolkits show one of these for each letter that is not to be seen.
+fn masked(text: &str) -> bool {
+    ['●', '•'].iter().any(|c| text.chars().all(|x| x == *c))
+}
 impl Field {
     /// The application has caught up: what turns its text into the right one?
     fn heal(&mut self) -> Option<Action> {
@@ -355,6 +390,28 @@ impl Field {
             self.composer = Some(Composer::default());
         }
     }
+    fn gtk(&mut self) -> Option<Version> {
+        *self.gtk.get_or_insert_with(super::sway::gtk)
+    }
+    /// GTK before 3.24.36 and 4.10 takes the bytes to delete for characters,
+    /// and would delete more than that.
+    fn units(&mut self, bytes: u32, after: u32) -> (u32, u32) {
+        let Some((text, at, _)) = &self.seen else {
+            return (bytes, after);
+        };
+        let at = *at as usize;
+        let left = at.checked_sub(bytes as usize).and_then(|i| text.get(i..at));
+        let right = text.get(at..).and_then(|s| s.get(..after as usize));
+        let (Some(left), Some(right)) = (left, right) else {
+            return (bytes, after);
+        };
+        let chars = (left.chars().count() as u32, right.chars().count() as u32);
+        let old = |v| v < (3, 24, 36) || ((4, 0, 0)..(4, 9, 0)).contains(&v);
+        if chars != (bytes, after) && self.gtk().is_some_and(old) {
+            return chars;
+        }
+        (bytes, after)
+    }
     /// Applications count the bytes to delete in the text they reported.
     fn bytes(&self, action: &Action) -> usize {
         let Some((text, at, anchor)) = &self.seen else {
@@ -380,6 +437,119 @@ impl Field {
                         .is_some_and(|left| left.chars().count() == self.length)
             })
     }
+    /// The text of a field that otherwise says nothing. It comes late and not
+    /// always, but tells whether the field hides what is typed.
+    fn overhear(&mut self, text: String, at: u32) {
+        if text.is_empty() {
+            if let Some(first) = &mut self.first {
+                first.heard = true;
+            }
+            return;
+        }
+        if text == self.past {
+            return;
+        }
+        if masked(&text) {
+            self.secret = true;
+            self.veiled = true;
+            self.telling = false;
+            self.first = None;
+        } else if self.veiled {
+            self.secret = false;
+            self.veiled = false;
+        }
+        if let Some(first) = self.first.as_mut().filter(|_| self.telling) {
+            first.heard = true;
+            if std::mem::take(&mut first.due) {
+                first.check = Instant::now();
+            }
+            let left = text.get(..at as usize).unwrap_or_default();
+            if let Some(left) = left.strip_suffix(first.typed) {
+                let left = nboard::correction_prefix(left);
+                let right = text.get(at as usize..).unwrap_or_default();
+                let right = nboard::correction_suffix(right);
+                let alone = left.is_empty() && right.is_empty();
+                let around = (!alone && !left.ends_with([' ', '\u{a0}']))
+                    .then(|| (left.to_owned(), right.to_owned()));
+                // The text from before the letter may look the same. The
+                // next answer, or none for a while, settles it.
+                let again = first.questions > first.told_at;
+                first.shown = around.is_none() || again && first.around == around;
+                if !first.shown && first.around != around {
+                    first.told_at = first.questions;
+                    let soon = Instant::now() + PAUSE + AGAIN;
+                    first.until = first.until.min(soon);
+                    first.around = around;
+                }
+            } else {
+                first.around = None;
+            }
+            if first.shown {
+                self.settle();
+            }
+        }
+        self.told = text;
+    }
+    /// It is an ordinary field.
+    fn settle(&mut self) {
+        self.sure = true;
+        self.unsure = false;
+        self.telling = false;
+    }
+    // Without either a purpose or a positive answer, even a completely
+    // ordinary looking sequence of keys may be a password.
+    fn unidentified(&self) -> bool {
+        self.pace.chatty
+            && !self.terminal
+            && !self.direct
+            && !self.sure
+            && !self.unsure
+            && !self.opted_in
+    }
+
+    /// What the accessibility service said. An answer to an earlier question
+    /// must never reach a new field.
+    fn learn(&mut self, answer: Answer) {
+        // That it is a password still counts when it comes late.
+        if answer.secret && self.looked == Some(answer.serial) {
+            self.secret = true;
+            self.first = None;
+            self.editor.reset();
+        }
+        if self.probe != Some(answer.serial) {
+            return;
+        }
+        self.probe = None;
+        self.waiting = None;
+        self.last_key = Some(Instant::now());
+        if self.telling && !answer.secret && answer.word.is_none() {
+            // The application itself can still tell.
+            if let Some(first) = &mut self.first {
+                first.unlisted = true;
+            }
+            return;
+        }
+        self.telling = false;
+        self.unsure = answer.unsure && !self.sure;
+        let Some((left, right)) = answer.word else {
+            self.first = None;
+            return;
+        };
+        self.sure |= !answer.unsure;
+        if let Some(first) = &mut self.first {
+            if self.unsure {
+                first.check = Instant::now() + AGAIN / 4;
+                return;
+            }
+            if right.is_empty() && left.chars().eq([first.typed]) {
+                first.shown = true;
+                return;
+            }
+            self.first = None;
+        }
+        self.behind = true;
+        self.editor.refresh_word(&left, &right);
+    }
     fn done(&mut self) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let mut change = std::mem::take(&mut self.pending);
@@ -402,6 +572,19 @@ impl Field {
             self.skip_refresh = false;
             self.waiting = None;
             self.probe = None;
+            self.secret = false;
+            self.looked = None;
+            self.unsure = false;
+            self.sure = false;
+            self.opted_in = false;
+            self.telling = false;
+            self.silent = false;
+            self.veiled = false;
+            self.space = false;
+            self.gtk = None;
+            self.past = std::mem::take(&mut self.told);
+            self.first = None;
+            self.behind = false;
             self.editor.focus();
             self.aside.clear();
             self.blind = None;
@@ -436,7 +619,17 @@ impl Field {
             self.pace.frames = change.terminal;
         }
         if self.pace.chatty {
-            change.text = None;
+            if let Some((text, at, _)) = change.text.take() {
+                self.overhear(text, at);
+            } else if let Some(first) = &mut self.first {
+                if std::mem::take(&mut first.due) {
+                    first.bare = first.bare.saturating_add(1);
+                    first.check = Instant::now();
+                }
+            }
+        }
+        if let Some((text, ..)) = change.text.as_ref().filter(|(s, ..)| !s.is_empty()) {
+            self.secret = masked(text);
         }
         self.pace.reply(Instant::now());
         let halfway =
@@ -458,12 +651,12 @@ impl Field {
             self.seen.clone_from(&change.text);
             self.stale = false;
         }
-        if !listen || self.disabled {
+        if !listen || self.disabled || self.secret {
             self.editor.reset();
             self.refreshing = false;
             self.waiting = None;
             self.probe = None;
-            if !listen {
+            if !listen || self.secret {
                 self.aside.clear();
             } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
                 self.surrounding = true;
@@ -604,23 +797,56 @@ impl Field {
     }
 }
 
+/// The first letter in a field that may hide its text. It is passed on as it
+/// is, and the keys after it wait until the service has seen it.
+struct First {
+    typed: char,
+    /// What it becomes if the field is an ordinary one.
+    text: String,
+    shown: bool,
+    /// The application answered, whatever it said.
+    heard: bool,
+    /// The word it was put into, as told by the application.
+    around: Option<(String, String)>,
+    /// To press it once more.
+    key: (u32, u32),
+    /// The accessibility service does not know the field.
+    unlisted: bool,
+    /// How often it was asked, and how often before it told that word.
+    questions: u32,
+    told_at: u32,
+    /// The answer to the latest question is still due.
+    due: bool,
+    /// How many were answered without its text, which wlroots withholds if
+    /// the application was late with it.
+    bare: u8,
+    check: Instant,
+    until: Instant,
+}
+
 enum Event {
     Key(u32, u32, u32),
     Modifiers(u32, u32, u32, u32),
 }
 
 const TERMINAL: u32 = 13;
+const BACKSPACE: u32 = 14;
+const LEFT: u32 = 105;
+const DELETE: u32 = 111;
 /// So many edits in a row may stay unconfirmed.
 const STRIKES: u8 = 3;
 /// A terminal has drawn a picture after that, if the computer is not slow.
 const FRAME: Duration = Duration::from_millis(25);
 /// GTK that answers one key several times is done with it after that.
-const QUIET: Duration = Duration::from_millis(12);
+const QUIET: Duration = Duration::from_millis(20);
 const REPLY_LIMIT: Duration = Duration::from_millis(600);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
 /// An application that takes this long may still be busy with older keys.
 const SLOW: Duration = Duration::from_millis(30);
+/// Several times there and back with the caret, as some of the answers may
+/// be to what was typed before.
+const BARE: u8 = 6;
 /// Nobody types on for so long without an answer.
 const SLOWEST: Duration = Duration::from_millis(1000);
 const HOLD: Duration = Duration::from_millis(600);
@@ -820,7 +1046,7 @@ struct Client {
     /// does. Hyprland ignores the serial, and Smithay leaves the decision to
     /// the application, which should take the text.
     strict: Option<bool>,
-    browser: Option<Browser>,
+    reader: Option<Reader>,
     seat_name: Option<u32>,
     seat: Obj,
     display: Obj,
@@ -901,7 +1127,7 @@ impl Client {
             extras: 0,
             // Without reported text there is no way to find out later.
             strict: strict(|name| std::env::var(name).unwrap_or_default()),
-            browser: None,
+            reader: None,
             seat_name: None,
             seat: null_mut(),
             display: null_mut(),
@@ -974,7 +1200,8 @@ impl Client {
         let data = std::ptr::addr_of_mut!(*self).cast();
         let Some(f) = &mut self.flight else { return };
         if f.bytes != 0 || f.after != 0 {
-            wl_proxy_marshal(self.method, 2, f.bytes, f.after);
+            let (bytes, after) = self.field.units(f.bytes, f.after);
+            wl_proxy_marshal(self.method, 2, bytes, after);
         }
         if !f.text.as_bytes().is_empty() {
             wl_proxy_marshal(self.method, 0, f.text.as_ptr());
@@ -1180,21 +1407,30 @@ impl Client {
         {
             self.field.asked += 1;
             self.field.ask = Some(now + Duration::from_millis(6 << self.field.asked.min(5)));
-            wl_proxy_marshal(self.method, 0, name!(""));
-            wl_proxy_marshal(self.method, 3, self.field.serial);
+            // It has its text ready, but sends it with a move of the caret.
+            let late = self.field.asked > 1 && self.field.surrounding;
+            let space = late && self.field.gtk() == Some((3, 24, 33));
+            self.nudge(space);
             self.ping();
         }
     }
     /// Until when the next key, if it is text, waits for the caret.
     fn held_back(&self) -> Option<Instant> {
-        let until = self.field.moved.filter(|t| Instant::now() < *t)?;
+        let now = Instant::now();
+        let until = if self.field.unidentified() && self.field.looked.is_none() {
+            // Wait for an initial Ctrl+A or cursor move before reading the field.
+            self.field.pace.until()
+        } else {
+            self.field.moved.filter(|_| self.field.surrounding)
+        }
+        .filter(|t| now < *t)?;
         let Some(Event::Key(_, code, 1)) = self.queue.front() else {
             return None;
         };
         let (sym, flags) = self.layout.key(*code)?;
         let text =
             !(0xffe1..=0xffee).contains(&sym) && matches!(Key::from_sym(sym, flags), Key::Char(_));
-        (text && self.field.surrounding && !self.field.disabled).then_some(until)
+        (text && !self.field.disabled).then_some(until)
     }
     /// Whether the next event is a key that has to wait for `convert`.
     /// A shortcut must not: Ctrl would never come up behind it.
@@ -1214,7 +1450,12 @@ impl Client {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        match (next, self.field.blind.filter(|_| self.flight.is_none())) {
+        let first = self.field.first.as_ref().map(|f| f.check);
+        let blind = match (first, self.field.blind) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (next, blind.filter(|_| self.flight.is_none())) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -1235,7 +1476,10 @@ impl Client {
         if self.queue.is_empty() && self.flight.is_none() || !self.pulse.is_null() {
             return None;
         }
-        let ask = self.field.ask.filter(|_| self.flight.is_none());
+        // Only a field that reports its text is asked. For another one, a time
+        // left from the field before would keep this loop spinning.
+        let asks = self.flight.is_none() && self.field.surrounding;
+        let ask = self.field.ask.filter(|_| asks);
         Some(ask.map_or(waiting, |t| t.min(waiting)))
     }
     unsafe fn release(&mut self) {
@@ -1412,6 +1656,9 @@ impl Client {
                 self.field.flying = Some(String::new());
             }
         }
+        if self.finding_out() {
+            return;
+        }
         while !self.queue.is_empty() && self.error.is_none() {
             let ahead = self.field.waiting.is_some() && self.ahead();
             self.field.outrun |= ahead;
@@ -1450,7 +1697,7 @@ impl Client {
                 }
                 self.field.waiting = None;
             }
-            if self.held_back().is_some() || self.early() {
+            if self.held_back().is_some() || self.early() || self.finding_out() {
                 return;
             }
             match self.queue.pop_front() {
@@ -1470,6 +1717,140 @@ impl Client {
                 }
                 None => return,
             }
+        }
+    }
+
+    fn chromium(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.chromium)
+    }
+    /// Ask the accessibility service about a field that says nothing itself.
+    fn look(&mut self) -> Option<u64> {
+        let f = &mut self.field;
+        let mute = f.pace.chatty && !f.terminal && !f.direct;
+        // What is on its way there would be missing in the answer.
+        if mute && f.pace.busy(Instant::now()).is_some() {
+            return None;
+        }
+        self.reader
+            .as_mut()
+            .filter(|r| mute || r.chromium)?
+            .request(mute)
+    }
+
+    /// Ask the application for its text. Firefox answers when nothing is
+    /// written. GTK keeps its answer until the caret moves, so a space that is
+    /// not part of the text moves it for a moment.
+    unsafe fn nudge(&mut self, space: bool) {
+        self.field.space = space;
+        if space {
+            wl_proxy_marshal(self.method, 1, name!(" "), 1i32, 1i32);
+        } else {
+            wl_proxy_marshal(self.method, 0, name!(""));
+        }
+        wl_proxy_marshal(self.method, 3, self.field.serial);
+    }
+    /// Whether the keys have to wait for what the first letter tells.
+    unsafe fn finding_out(&mut self) -> bool {
+        let now = Instant::now();
+        let telling = self.field.telling;
+        let alone = self.reader.is_none();
+        if let Some(first) = self.field.first.as_mut().filter(|_| telling) {
+            // Its text would have come with the last of these.
+            if first.bare >= BARE && !first.heard && (alone || first.unlisted) {
+                first.until = now;
+                if let Some(pid) = self.field.pid {
+                    super::sway::redirect(pid);
+                }
+            }
+        }
+        let first = self.field.first.as_ref();
+        if self.field.space && !first.is_some_and(|f| !f.shown && now < f.until) {
+            self.nudge(false);
+        }
+        let Some(first) = &self.field.first else {
+            return false;
+        };
+        if first.shown {
+            let Some(first) = self.field.first.take() else {
+                return false;
+            };
+            if let Some((left, right)) = first.around {
+                self.field.behind = true;
+                self.field.editor.refresh_word(&left, &right);
+                let key = Key::Char(first.typed);
+                let (action, after) = self.field.editor.press_delete_client(key);
+                let plain = action.forward && action.bytes == 0 && action.text.is_empty();
+                if !(plain && after == 0) && self.erases(BACKSPACE) {
+                    // It belongs to that word. Take it back and start over.
+                    self.field.editor.refresh_word(&left, &right);
+                    let (time, code) = first.key;
+                    self.forward(time, code, 0);
+                    self.erase(time, BACKSPACE, 1);
+                    self.queue.push_front(Event::Key(time, code, 1));
+                }
+                return false;
+            }
+            let text = CString::new(first.text).unwrap_or_default();
+            if !text.as_bytes().is_empty() && self.erases(BACKSPACE) {
+                self.erase(0, BACKSPACE, 1);
+                self.start(0, 0, text, None);
+            }
+            return self.flight.is_some();
+        }
+        if now >= first.until {
+            // A password would have been hidden in the answer by now. Some
+            // pages empty their field as soon as they have the letter.
+            if self.field.telling && first.heard {
+                self.field.settle();
+                if let Some(first) = &mut self.field.first {
+                    first.shown = true;
+                }
+                return self.finding_out();
+            }
+            self.field.silent = self.field.telling;
+            self.field.telling = false;
+            self.field.first = None;
+            self.field.unsure = false;
+            self.field.editor.reset();
+            return false;
+        }
+        if now >= first.check {
+            // Enough. The service is not asked while an answer is due.
+            let nudge = self.field.telling && first.bare < BARE;
+            if nudge {
+                self.nudge(!self.field.space);
+            }
+            // A new question also replaces one without an answer.
+            let id = self.look();
+            self.field.probe = id;
+            if id.is_some() {
+                self.field.looked = id;
+            }
+            // Its reply to the letter ends the wait sooner than known here.
+            let wait = if id.is_some() { PAUSE / 2 } else { AGAIN / 8 };
+            // The next question is due with the answer, or if there is none.
+            let wait = if nudge { AGAIN } else { wait };
+            if let Some(first) = &mut self.field.first {
+                first.due = nudge;
+                first.questions += u32::from(nudge);
+                first.check = now + wait;
+            }
+        }
+        true
+    }
+    /// A client that omits surrounding_text may ignore deletions in bytes.
+    /// Only use the physical keys if this layout really has them there.
+    fn erases(&self, code: u32) -> bool {
+        let sym = if code == DELETE { 0xffff } else { 0xff08 };
+        self.layout
+            .key(code)
+            .is_some_and(|(found, flags)| found == sym && flags <= 1)
+    }
+    unsafe fn erase(&mut self, time: u32, code: u32, count: usize) {
+        for _ in 0..count {
+            wl_proxy_marshal(self.virtual_kb, 1, time, code, 1u32);
+            wl_proxy_marshal(self.virtual_kb, 1, time, code, 0u32);
+            self.field.pace.send();
         }
     }
 
@@ -1493,6 +1874,12 @@ impl Client {
             return;
         }
         if let Some((sym, flags)) = self.layout.key(code) {
+            if sym == 32 && flags == 5 && !self.field.secret && self.field.unidentified() {
+                self.field.opted_in = true;
+                self.field.editor.reset();
+                self.eaten.insert(code);
+                return;
+            }
             if nboard::is_toggle(sym, flags) {
                 self.field.disabled = !self.field.disabled;
                 self.eaten.insert(code);
@@ -1530,7 +1917,14 @@ impl Client {
                 }
                 return;
             }
-            if self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
+            if self.field.secret {
+                self.forward(time, code, down);
+                return;
+            }
+            if self.field.disabled
+                && !self.field.unidentified()
+                && !(0xffe1..=0xffee).contains(&sym)
+            {
                 self.field.aside.key(Key::from_sym(sym, flags));
             }
             if !self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
@@ -1563,7 +1957,7 @@ impl Client {
                 if !self.field.surrounding
                     && !self.field.terminal
                     && !self.field.direct
-                    && self.browser.is_none()
+                    && !self.chromium()
                     && matches!(key, Key::Char(_))
                     && self.field.ask_text()
                 {
@@ -1579,7 +1973,7 @@ impl Client {
                 // A new browser activation can precede the corresponding ATK
                 // caret by several frames. Query after those updates, not while
                 // an older prefix could cause us to delete the wrong letters.
-                if initial_delete && self.browser.is_some() && !self.field.surrounding {
+                if initial_delete && self.chromium() && !self.field.surrounding {
                     if let Some(at) = self.field.activated.take() {
                         let until = at + Duration::from_millis(75);
                         if Instant::now() < until {
@@ -1595,20 +1989,43 @@ impl Client {
                 if rested && self.field.lost.take().is_some() {
                     self.field.editor.reset();
                 }
-                if paused
+                if (paused || self.field.unidentified() && self.field.looked.is_none())
                     && !self.field.surrounding
-                    && !self.field.selecting
+                    && (!self.field.selecting || self.field.unidentified())
                     && matches!(key, Key::Char(_) | Key::Backspace)
                 {
-                    if let Some(id) = self.browser.as_mut().and_then(Browser::request) {
+                    if let Some(id) = self.look() {
                         self.queue.push_front(Event::Key(time, code, down));
                         self.field.probe = Some(id);
-                        // During browser startup an activation can fall between
-                        // Space and Backspace before the renderer is responsive.
-                        let ms = if initial_delete { 45 } else { 30 };
+                        let first = self.field.looked.replace(id).is_none();
+                        // The answer usually takes a few milliseconds. The first
+                        // one can come late while a browser starts, and what
+                        // could be a password is worth a longer wait.
+                        let ms = match (first, self.field.pace.chatty) {
+                            (true, true) => 300,
+                            (true, false) => 150,
+                            _ => 60,
+                        };
                         self.field.waiting = Some(Instant::now() + Duration::from_millis(ms));
                         return;
                     }
+                }
+                let letter = matches!(key, Key::Char(_));
+                if self.field.unidentified() && letter && !self.field.silent {
+                    let (pid, gtk) = super::sway::program();
+                    self.field.pid = pid;
+                    if gtk {
+                        self.field.unsure = true;
+                        self.field.telling = true;
+                    } else {
+                        // It is none of those that keep it to themselves.
+                        self.field.settle();
+                    }
+                }
+                if self.field.unidentified() {
+                    self.field.editor.reset();
+                    self.forward(time, code, down);
+                    return;
                 }
                 if (paused || self.field.stale)
                     && self.field.surrounding
@@ -1680,8 +2097,9 @@ impl Client {
                     return;
                 }
                 let left = self.field.editor.left();
-                let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
+                let from = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
+                let deletes = self.erases(BACKSPACE) && self.erases(DELETE);
                 let field = &mut self.field;
                 let report = field.seen.as_ref().filter(|_| {
                     field.surrounding
@@ -1691,14 +2109,37 @@ impl Client {
                         && !field.outrun
                         && field.waiting.is_none()
                 });
-                let (mut action, right) = if field.surrounding {
-                    field.editor.press_reported(key, report)
+                // Bytes after the caret, or characters for the Delete key.
+                let (mut action, mut after) = if field.surrounding {
+                    let (action, right) = field.editor.press_reported(key, report);
+                    (action, right.len())
+                } else if field.behind && deletes {
+                    field.editor.press_delete_client(key)
                 } else {
-                    (field.editor.press_backspace_client(key), "")
+                    (field.editor.press_backspace_client(key), 0)
                 };
-                let after = right.len();
                 let plain =
                     action.forward && action.bytes == 0 && after == 0 && action.text.is_empty();
+                if let (true, Key::Char(typed)) = (field.unsure, key) {
+                    let now = Instant::now();
+                    field.first = Some(First {
+                        typed,
+                        text: action.text,
+                        shown: false,
+                        heard: false,
+                        around: None,
+                        key: (time, code),
+                        unlisted: false,
+                        questions: 0,
+                        told_at: 0,
+                        due: false,
+                        bare: 0,
+                        check: now,
+                        until: now + REPLY_LIMIT,
+                    });
+                    self.forward(time, code, down);
+                    return;
+                }
                 if self.field.direct && plain {
                     let letter = match key {
                         Key::Char(c) => Some(c),
@@ -1752,22 +2193,37 @@ impl Client {
                         let all = [erase.as_slice(), text.as_bytes()].concat();
                         text = CString::new(all).unwrap_or_default();
                         bytes = 0;
-                    } else if bytes != 0 && !self.field.surrounding {
+                    } else if !self.field.surrounding {
                         bytes = 0;
-                        // A client that omits surrounding_text may ignore
-                        // byte deletions. Only use the physical Backspace
-                        // when this layout really maps it to BackSpace.
-                        const BACKSPACE: u32 = 14;
-                        if !matches!(self.layout.key(BACKSPACE), Some((0xff08, 0 | 1))) {
+                        if action.count != 0 && !self.erases(BACKSPACE) {
                             self.field.editor.reset();
                             self.forward(time, code, down);
                             return;
                         }
-                        for _ in 0..action.count {
-                            wl_proxy_marshal(vk, 1, time, BACKSPACE, 1u32);
-                            wl_proxy_marshal(vk, 1, time, BACKSPACE, 0u32);
-                            self.field.pace.send();
+                        // Backspace may peel off just one mark. Move to the
+                        // start and Delete whole clusters in that case.
+                        let steps = self
+                            .field
+                            .before
+                            .len()
+                            .checked_sub(action.bytes)
+                            .and_then(|start| self.field.before.get(start..))
+                            .and_then(nboard::vietnamese_steps);
+                        if self.field.behind && steps != Some(action.count) {
+                            let Some(steps) = steps
+                                .filter(|_| deletes && self.layout.key(LEFT) == Some((0xff51, 0)))
+                            else {
+                                self.field.editor.reset();
+                                self.forward(time, code, down);
+                                return;
+                            };
+                            self.erase(time, LEFT, steps);
+                            after += steps;
+                        } else {
+                            self.erase(time, BACKSPACE, action.count);
                         }
+                        self.erase(time, DELETE, after);
+                        after = 0;
                     }
                     self.start(bytes, after as u32, text, None);
                     if action.forward {
@@ -1870,8 +2326,8 @@ unsafe extern "C" fn method(
             if !listening {
                 c.release();
             } else if c.grab.is_null() {
-                if let Some(browser) = &mut c.browser {
-                    browser.activate();
+                if c.field.pace.chatty && c.reader.is_none() {
+                    c.reader = Reader::open(None).ok();
                 }
                 c.grab =
                     wl_proxy_marshal_constructor_versioned(im, 5, &GRAB, 1, null_mut::<c_void>());
@@ -1962,6 +2418,7 @@ fn sole(runtime: &str, display: &str) -> io::Result<UnixListener> {
 pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> io::Result<()> {
     let var = |name| std::env::var(name).unwrap_or_default();
     let _sole = sole(&var("XDG_RUNTIME_DIR"), &var("WAYLAND_DISPLAY"))?;
+    crate::service::start();
     let mut client = Client::new();
     client.display = display;
     // Keep the allocation stable and do not hold Rust references into
@@ -2002,32 +2459,24 @@ pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> 
                     "Wayland input method unavailable on this seat",
                 ));
             }
-            (*c).browser = Some(Browser::open(args)?);
+            (*c).reader = Some(Reader::open(Some(args))?);
         }
         while (*c).error.is_none() {
             (*c).drain();
             let deadline = (*c).deadline();
-            let browser = (*c).browser.as_ref().map(Browser::fd);
-            if deadline.is_some() || browser.is_some() {
-                match readable(display, deadline, browser)? {
+            let reader = (*c).reader.as_ref().map(Reader::fd);
+            if deadline.is_some() || reader.is_some() {
+                match readable(display, deadline, reader)? {
                     Ready::Compositor => {}
                     Ready::Timeout => continue,
                     Ready::Browser => {
-                        let Some(browser) = (*c).browser.as_mut() else {
+                        let Some(reader) = (*c).reader.as_mut() else {
                             continue;
                         };
-                        let field = &mut (*c).field;
-                        match browser.reply(field.probe) {
+                        match reader.reply() {
                             Reply::Ignore => {}
                             Reply::Closed => break,
-                            Reply::Context(prefix) => {
-                                field.probe = None;
-                                field.waiting = None;
-                                field.last_key = Some(Instant::now());
-                                if let Some(text) = prefix {
-                                    field.editor.refresh_prefix(&text);
-                                }
-                            }
+                            Reply::Context(answer) => (*c).field.learn(answer),
                         }
                         continue;
                     }
@@ -2346,6 +2795,271 @@ mod tests {
         assert!(!field.done());
         field.pending = activation("", true);
         assert!(field.done() && !field.pace.chatty && field.surrounding);
+    }
+
+    #[test]
+    fn hidden_text_is_a_password() {
+        let mut field = Field {
+            pending: activation("", true),
+            ..Field::default()
+        };
+        assert!(field.done() && !field.secret);
+        for (text, secret) in [("●", true), ("●●", true), ("• d", false), ("dầu", false)]
+        {
+            let end = text.len() as u32;
+            field.pending.text = Some((text.into(), end, end));
+            assert!(field.done());
+            assert_eq!(field.secret, secret, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_time_to_ask_the_last_field_does_not_count_for_the_next() {
+        let mut client = Client::new();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(9);
+        client.queue.push_back(Event::Key(0, 30, 1));
+        (client.field.waiting, client.field.ask) = (Some(until), Some(now));
+        client.field.surrounding = true;
+        assert_eq!(client.deadline(), Some(now));
+        client.field.surrounding = false;
+        assert_eq!(client.deadline(), Some(until));
+    }
+
+    #[test]
+    fn a_report_on_the_first_letter_tells_as_well() {
+        let begin = || {
+            let mut field = Field::default();
+            let mute = || Update {
+                activation: Some(true),
+                ..Update::default()
+            };
+            // The name typed in the field before can still be reported.
+            field.pending = mute();
+            assert!(field.done());
+            field.overhear("ad".into(), 2);
+            field.pending = mute();
+            assert!(field.done() && field.unidentified());
+            (field.unsure, field.telling) = (true, true);
+            assert_eq!(field.editor.press(Key::Char('d')).text, "");
+            let now = Instant::now();
+            field.first = Some(First {
+                typed: 'd',
+                text: String::new(),
+                shown: false,
+                heard: false,
+                around: None,
+                key: (0, 0),
+                unlisted: false,
+                questions: 0,
+                told_at: 0,
+                due: false,
+                bare: 0,
+                check: now,
+                until: now,
+            });
+            let mut hear = move |text: &str| {
+                field.pending.text = Some((text.into(), text.len() as u32, text.len() as u32));
+                assert!(field.done() && !field.surrounding);
+                let first = field.first.as_ref().map(|f| (f.shown, f.heard));
+                (first, field.sure, field.secret)
+            };
+            assert_eq!(hear("ad"), (Some((false, false)), false, false));
+            hear
+        };
+        let mut hear = begin();
+        assert_eq!(hear(""), (Some((false, true)), false, false));
+        assert_eq!(hear("d"), (Some((true, true)), true, false));
+        let mut hear = begin();
+        assert_eq!(hear("●"), (None, false, true));
+        assert_eq!(hear("●●"), (None, false, true));
+        assert_eq!(hear("x"), (None, false, false));
+    }
+
+    #[test]
+    fn the_first_letter_joins_the_word_around_it() {
+        let around = |text: &str, at: u32| {
+            let now = Instant::now();
+            let mut field = Field {
+                telling: true,
+                first: Some(First {
+                    typed: 'a',
+                    text: String::new(),
+                    shown: false,
+                    heard: false,
+                    around: None,
+                    key: (0, 0),
+                    unlisted: false,
+                    questions: 0,
+                    told_at: 0,
+                    due: false,
+                    bare: 0,
+                    check: now,
+                    until: now,
+                }),
+                ..Field::default()
+            };
+            field.overhear(text.into(), at);
+            // The same answer once more tells nothing new.
+            field.overhear(text.into(), at);
+            let sure = field.sure;
+            if let Some(first) = &mut field.first {
+                first.questions = 1;
+            }
+            field.overhear(text.into(), at);
+            assert!(field.sure);
+            field.first.and_then(|f| f.around).filter(|_| !sure)
+        };
+        let word = |left: &str, right: &str| Some((left.to_owned(), right.to_owned()));
+        assert_eq!(around("x daau y", 5), word("da", "u"));
+        assert_eq!(around("au", 1), word("", "u"));
+        assert_eq!(around("a", 1), None);
+        assert_eq!(around("x a y", 3), None);
+        assert_eq!(around("daua", 4), word("dau", ""));
+    }
+
+    #[test]
+    fn silent_fields_need_positive_identification() {
+        let mut field = Field::default();
+        field.pending.activation = Some(true);
+        assert!(field.done() && field.unidentified());
+        field.probe = Some(1);
+        field.learn(Answer {
+            serial: 1,
+            ..Answer::default()
+        });
+        assert!(field.unidentified());
+        field.probe = Some(2);
+        field.learn(Answer {
+            serial: 2,
+            word: Some(Default::default()),
+            ..Answer::default()
+        });
+        assert!(!field.unidentified());
+        field.opted_in = true;
+        field.pending.activation = Some(true);
+        assert!(field.done() && field.unidentified());
+    }
+
+    #[test]
+    fn only_the_latest_question_about_a_field_counts() {
+        let answer = |serial, secret, prefix: Option<&str>| Answer {
+            serial,
+            secret,
+            unsure: false,
+            word: prefix.map(|left| (left.to_owned(), String::new())),
+        };
+        let mut field = Field {
+            pending: activation("", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        (field.probe, field.looked) = (Some(7), Some(7));
+        field.learn(answer(6, true, Some("dầu")));
+        assert!(!field.secret && field.probe == Some(7));
+        field.learn(answer(7, false, Some("dầu")));
+        assert!(field.probe.is_none());
+        assert_eq!(field.editor.press(Key::Char('d')).text, "đầu");
+        // Late, but about this field.
+        field.learn(answer(7, true, None));
+        assert!(field.secret);
+        field.pending = activation("", true);
+        assert!(field.done() && !field.secret);
+        field.learn(answer(7, true, None));
+        assert!(!field.secret);
+    }
+
+    #[test]
+    fn the_first_letter_tells_whether_a_field_hides_its_text() {
+        let begin = || {
+            let mut field = Field {
+                pending: activation("", true),
+                ..Field::default()
+            };
+            assert!(field.done());
+            (field.probe, field.looked) = (Some(1), Some(1));
+            field.learn(empty(1));
+            assert!(field.unsure);
+            let now = Instant::now();
+            assert_eq!(field.editor.press(Key::Char('w')).text, "ư");
+            field.first = Some(First {
+                typed: 'w',
+                text: "ư".into(),
+                shown: false,
+                heard: false,
+                around: None,
+                key: (0, 0),
+                unlisted: false,
+                questions: 0,
+                told_at: 0,
+                due: false,
+                bare: 0,
+                check: now,
+                until: now,
+            });
+            (field.probe, field.looked) = (Some(2), Some(2));
+            field
+        };
+        fn empty(serial: u64) -> Answer {
+            Answer {
+                serial,
+                unsure: true,
+                word: Some(Default::default()),
+                ..Answer::default()
+            }
+        }
+        let word = |left: &str| Answer {
+            serial: 2,
+            word: Some((left.into(), String::new())),
+            ..Answer::default()
+        };
+        // The letter is not there yet, and then it can be seen.
+        let mut field = begin();
+        field.learn(empty(2));
+        assert!(field.unsure && !field.first.as_ref().unwrap().shown);
+        field.probe = Some(2);
+        field.learn(word("w"));
+        assert!(!field.unsure && field.first.as_ref().unwrap().shown);
+        assert_eq!(field.editor.left(), "ư");
+        // Emptied later, it is known to show its text.
+        field.first = None;
+        field.probe = Some(2);
+        field.learn(empty(2));
+        assert!(!field.unsure);
+        // The program made something else of it.
+        let mut field = begin();
+        field.learn(word("web"));
+        assert!(field.first.is_none() && field.editor.left() == "web");
+        // It is hidden: what is there stays.
+        let mut field = begin();
+        field.learn(Answer {
+            serial: 2,
+            secret: true,
+            ..Answer::default()
+        });
+        assert!(field.secret && field.first.is_none());
+    }
+
+    #[test]
+    fn old_gtk_counts_characters() {
+        for (version, expected) in [
+            (None, (3, 2)),
+            (Some((3, 24, 35)), (2, 1)),
+            (Some((3, 24, 36)), (3, 2)),
+            (Some((4, 6, 9)), (2, 1)),
+            (Some((4, 10, 0)), (3, 2)),
+        ] {
+            let mut field = Field {
+                seen: Some(("đâuô".into(), 5, 5)),
+                gtk: Some(version),
+                ..Field::default()
+            };
+            assert_eq!(field.units(3, 2), expected);
+            // Not at a letter of what was reported.
+            assert_eq!(field.units(4, 1), (4, 1));
+            field.seen = None;
+            assert_eq!(field.units(3, 2), (3, 2));
+        }
     }
 
     #[test]

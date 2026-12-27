@@ -68,7 +68,7 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Hủy dấu bằng cách gõ lặp phím, sửa lỗi bấm nhầm phím cạnh nhau sau Backspace.
 - Hỗ trợ GTK, Qt, Chromium, Electron, Firefox, VS Code, terminal VTE, LibreOffice, WebKitGTK và ứng dụng X11 dùng XIM.
 - Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river, COSMIC và Weston, không cần daemon của IBus hay Fcitx.
-- Gõ được trong ứng dụng Flatpak mà không cần `flatpak override`.
+- Gõ được trong ứng dụng Flatpak mà không cần tự chạy `flatpak override`.
 - Khi ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard có thể chuyển sang soạn tạm để tránh ghi thừa chữ. Mô-đun GTK thử lại cách ghi trực tiếp khi chuyển ô.
 - Khi bật tiếng Việt bằng Ctrl+Space, NBoard có thể đổi `tieengs` thành “tiếng”. Trên Qt, nếu vị trí con trỏ chưa được xác nhận hoặc đã đổi, NBoard chỉ bật tiếng Việt cho lần gõ tiếp theo.
 - Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
@@ -344,7 +344,7 @@ NBoard chỉ biết phần chữ đã gõ qua nó trong terminal. Bộ gõ khôn
 <summary><b>Flatpak</b></summary>
 
 
-Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
+Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần tự chạy `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
 
 Đã thử gõ trong Flatpak thật trên X11 với GNOME Text Editor (GTK 4), Mousepad (GTK 3) và KWrite (Qt 6). Khi một bộ gõ khác đang giữ cổng này, NBoard nhường cho tới lần đăng nhập sau. GTK 3 không báo vùng chọn qua cổng này, nên khi gõ đè lên chữ đang chọn, phím dấu có thể sửa nhầm từ đó.
 
@@ -382,8 +382,6 @@ Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được
 
 NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như một số terminal, NBoard soạn tạm và ứng dụng có thể gạch chân từ đang gõ. Ô mật khẩu giữ nguyên phím.
 
-Trên các trình quản lý cửa sổ này, vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho biết chữ trong ô, cũng không cho biết đó có phải ô mật khẩu hay không. NBoard vẫn gõ được từ mới, nhưng không sửa dấu được từ cũ sau khi bấm chuột vào giữa từ, và **ô mật khẩu cũng bị bỏ dấu**. Hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu trong các ứng dụng đó.
-
 </details>
 
 <details>
@@ -409,7 +407,19 @@ Hyprland, niri và river chỉ được cấu hình khi tài khoản đã có t�
 
 Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ hai tự dừng, và cần tắt Fcitx hoặc IBus nếu chúng khởi động trước.
 
-Ứng dụng GTK dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
+Ứng dụng GTK thường dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
+
+**Ô nhập không tự mô tả.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ trợ năng AT-SPI để sửa được từ cũ, cả khi con trỏ ở giữa từ, và để giữ nguyên phím trong ô mật khẩu.
+
+- Khi máy thiếu `at-spi2-core`, lệnh `nboard default` đăng ký dịch vụ dự phòng với D-Bus cho các trình quản lý cửa sổ trên. Ứng dụng dùng trợ năng có thể khởi chạy dịch vụ trước khi bàn phím NBoard chạy. Dịch vụ chỉ nhận kết nối của cùng tài khoản và giữ kết nối khi bàn phím khởi động lại. Ứng dụng đã bỏ qua trợ năng trước khi cài đặt có thể cần mở lại một lần. Lệnh `nboard rollback` gỡ đăng ký và dừng dịch vụ dự phòng.
+- Trên GTK 3.24.33 và 3.24.34, NBoard dùng `org.gtk.Settings` để đề nghị ứng dụng nạp mô-đun GTK. Mô-đun này kết nối ứng dụng với dịch vụ trợ năng **kể cả khi có `NO_AT_BRIDGE=1`**.
+- Với GTK 4.6.2, nếu ô trống chỉ ẩn chữ mà không khai là ô mật khẩu, NBoard gửi nguyên phím đầu tiên rồi kiểm tra xem chữ có hiện ra không.
+- Ứng dụng không có trong dịch vụ trợ năng, như Firefox: NBoard gửi nguyên chữ đầu tiên rồi hỏi chính ứng dụng xem ô có hiện nó ra không. Ô thường gõ tiếng Việt như mọi khi, ô mật khẩu trên trang web giữ nguyên phím.
+- Nếu trợ năng cũng tắt, NBoard cho con trỏ nhích đi rồi về bằng một dấu cách tạm, không ghi vào ô, để GTK cũ gửi chữ của nó ngay. Trên Hyprland và niri, cách này đủ để gõ tiếng Việt trong ô thường và giữ nguyên phím trong ô mật khẩu.
+- Sway và labwc không chuyển tiếp chữ mà GTK gửi muộn, nên ở đó **NBoard giữ nguyên phím**, vì đó có thể là ô mật khẩu. Nếu chắc chắn đó là ô văn bản thường, khi bộ gõ đang bật, bấm **Ctrl+Shift+Space** để gõ tiếng Việt trong ô đó. Quyền này hết khi ứng dụng báo kích hoạt ô lần nữa.
+- Riêng ứng dụng **Flatpak** như vậy trên Sway: NBoard ghi `GTK_IM_MODULE=ibus` vào tệp `~/.local/share/flatpak/overrides/` của ứng dụng đó. **Từ lần mở sau**, ứng dụng hỏi thẳng NBoard qua cổng IBus và gõ được tiếng Việt. NBoard không đổi lựa chọn `GTK_IM_MODULE` có sẵn, và `nboard rollback` hoàn tác phần nó đã ghi.
+- Trên Sway, Hyprland và niri, ứng dụng không dùng GTK, như phần lớn terminal, không bị kiểm tra như vậy.
+- Khi đọc được từ qua trợ năng, NBoard sửa được cả chữ có dấu rời (NFD) ở hai bên con trỏ. Cách này cần ứng dụng di chuyển con trỏ và xóa bằng Delete theo từng cụm chữ. Nếu con trỏ nằm giữa chữ cái và dấu của chính nó, NBoard giữ nguyên phím.
 
 </details>
 
@@ -441,6 +451,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
 - Giao diện được thử trên X11 với Linux Mint 22. Trong máy ảo có trình quản lý đăng nhập, các phiên sau được thử từ lúc đăng nhập tới khi gõ: Plasma và labwc (SDDM), GNOME (GDM), COSMIC (greetd) và Hyprland. Ô mật khẩu trên màn hình khóa được thử với GNOME và Plasma. Sway, river, niri, cosmic-comp và GNOME Shell của Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13 được thử trong container. Chưa có phép thử nào trên màn hình và GPU thật.
 - Biên dịch, cài đặt và gõ trong GTK 3 được thử trong Docker với Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine 3.25. Trên Alpine chưa thử Chromium, vì gói của Alpine không khởi động được trong container.
+- Hyprland thật được thử trong máy ảo với bàn phím ảo của máy: foot, Alacritty, Kitty và ô GTK 3. Bộ thử tự động chạy foot và GTK trên niri và Sway.
 - niri từ chối đồ họa phần mềm nên được thử trong máy ảo có GPU ảo (virgl): đăng nhập, rồi gõ đúng trong foot, Firefox 162 và Chromium 159. Máy ARM hoặc i686 thật chưa được thử.
 
 ## Phát triển

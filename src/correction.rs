@@ -2,7 +2,7 @@
 //! offsets, and normalize only the short syllable passed to the Telex rules.
 use super::{charset, letter, telex, Change, Edit, Key, Method, Session, HISTORY};
 
-fn combining(c: char) -> bool {
+pub(super) fn combining(c: char) -> bool {
     matches!(
         c,
         '\u{300}'
@@ -36,6 +36,20 @@ impl Session {
             return Edit::PASS;
         }
         self.press(key)
+    }
+
+    /// Physical Delete and cursor movement operate on graphemes. Keep
+    /// scalar offsets in the edit for bookkeeping, but count each Vietnamese
+    /// base with its marks as one Delete. Never start inside a cluster.
+    pub fn press_delete_client(&mut self, key: Key) -> (Edit, usize) {
+        if self.right.last().is_some_and(|c| combining(*c)) && matches!(key, Key::Char(_)) {
+            self.observe(key);
+            return (Edit::PASS, 0);
+        }
+        let right = self.suffix();
+        let (edit, after) = self.press_range(key);
+        let deletes = right.chars().take(after).filter(|c| !combining(*c)).count();
+        (edit, deletes)
     }
 
     /// Like press, for an authoritative surrounding-text snapshot. The

@@ -18,7 +18,7 @@ debian | ubuntu)
     apt-get update -qq
     apt-get install -qqy --no-install-recommends ca-certificates curl gcc libc6-dev \
         libgtk-3-0 libx11-6 libxtst6 libwayland-client0 libxkbcommon0 ibus-gtk3 dbus \
-        xvfb xauth x11-utils xclip fontconfig fonts-dejavu-core sway >/dev/null
+        xvfb xauth x11-utils xclip fontconfig fonts-dejavu-core sway at-spi2-core >/dev/null
     # Ubuntu has Chromium only as a snap.
     [ "$ID" = ubuntu ] || apt-get install -qqy --no-install-recommends chromium >/dev/null
     # Exercise a terminal without surrounding text on the Debian 13 runners.
@@ -34,17 +34,17 @@ debian | ubuntu)
 fedora)
     dnf install -qy --setopt=install_weak_deps=False cargo gcc gtk3 libX11 libXtst libwayland-client libxkbcommon ibus-gtk3 gtk3-immodule-xim \
         dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth xwininfo xclip dejavu-sans-fonts \
-        util-linux procps-ng sway labwc chromium >/dev/null
+        util-linux procps-ng sway labwc chromium at-spi2-core >/dev/null
     ;;
 arch)
     pacman -Syu --noconfirm --needed rust gcc gtk3 libxtst wayland libxkbcommon ibus dbus \
         xorg-server-xvfb xorg-xauth xorg-xwininfo xclip ttf-dejavu \
-        sway labwc niri chromium >/dev/null
+        sway labwc niri foot chromium firefox at-spi2-core >/dev/null
     ;;
 opensuse*)
     zypper -nq install cargo gcc libgtk-3-0 libX11-6 libXtst6 libwayland-client0 \
         libxkbcommon0 ibus-gtk3 gtk3-immodule-xim dbus-1-daemon xorg-x11-server-Xvfb xvfb-run xauth xwininfo \
-        xclip dejavu-fonts util-linux gawk sway labwc chromium >/dev/null
+        xclip dejavu-fonts util-linux gawk sway labwc chromium at-spi2-core >/dev/null
     ;;
 alpine)
     # Its Chromium does not start in a container, with or without NBoard.
@@ -112,18 +112,42 @@ if command -v chromium >/dev/null; then
     suites="$suites NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_SWAY=1"
 else
     echo "== Sway without Chromium"
-    ! grep -q '"22.04"' /etc/os-release || export NBOARD_TEST_MUTE_GTK=1
+    if grep -q '"22.04"' /etc/os-release; then
+        echo "== Sway with the direct GTK 3 module, including passwords"
+        NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_SWAY_GTK_MODULE=1 cargo test --offline --locked --features gui-tests --test gui
+        export NBOARD_TEST_MUTE_GTK=1
+        echo "== Sway with the accessibility service, including passwords"
+        NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
+        echo "== Sway without the accessibility service, including passwords"
+        NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
+        echo "== GTK before the keyboard and across a restart"
+        NBOARD_TEST_EARLY_GTK=1 NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
+        echo "== GTK without a host module or accessibility"
+        NBOARD_TEST_ISOLATED_GTK=1 NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
+    fi
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
 fi
 for only in $suites; do
     echo "== gui $only"
     env "$only" cargo test --offline --locked --features gui-tests --test gui
 done
+if command -v niri >/dev/null; then
+    echo "== GTK and foot on niri"
+    NBOARD_TEST_COMPOSITOR=niri NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
+fi
+if command -v firefox >/dev/null; then
+    echo "== Firefox in Sway, including passwords"
+    NBOARD_TEST_SWAY=1 NBOARD_TEST_SLOW_FIREFOX=1 cargo test --offline --locked --features gui-tests --test gui
+fi
 if command -v foot >/dev/null; then
     echo "== Sway stalls with GTK and foot"
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_STALL=1 cargo test --offline --locked --features gui-tests --test gui
 fi
 if command -v chromium >/dev/null; then
+    echo "== Sway with the Chromium started by NBoard"
+    NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
+    echo "== The same without the accessibility service"
+    NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
     echo "== Chromium startup and automatic focus change"
     NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_STARTUP=1 cargo test --offline --locked --features gui-tests --test gui
 fi

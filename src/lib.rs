@@ -10,6 +10,8 @@ mod english;
 mod extras;
 pub mod guess;
 pub mod patience;
+#[doc(hidden)]
+pub mod sandbox;
 pub mod settings;
 mod telex;
 pub mod turn;
@@ -197,6 +199,18 @@ pub fn correction_prefix(input: &str) -> &str {
         .next()
         .unwrap_or("");
     &input[trimmed.len() - word.len()..]
+}
+/// The rest of that word, behind the caret.
+pub fn correction_suffix(input: &str) -> &str {
+    let end = input.find(|c| !correction::part(c));
+    &input[..end.unwrap_or(input.len())]
+}
+
+/// Count cursor steps in an already validated Vietnamese deletion range.
+/// A leading mark would belong to a letter outside that range.
+pub fn vietnamese_steps(text: &str) -> Option<usize> {
+    (!text.starts_with(correction::combining))
+        .then(|| text.chars().filter(|c| !correction::combining(*c)).count())
 }
 
 impl Session {
@@ -445,6 +459,12 @@ impl Session {
     /// instead of guessing what lies beyond it.
     pub fn sync_partial(&mut self, left: &str, selection: bool) {
         self.import(left, "", selection, true);
+        self.start_known = false;
+        self.end_known = false;
+    }
+    /// Like `sync_partial`, for the word around the caret.
+    pub fn sync_word(&mut self, left: &str, right: &str) {
+        self.import(left, right, false, true);
         self.start_known = false;
         self.end_known = false;
     }

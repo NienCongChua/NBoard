@@ -440,6 +440,24 @@ fn plain_session() -> &'static str {
     }
 }
 
+const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/>
+<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
+"#;
+
+/// NBoard itself. It must not find the service of this computer if there is
+/// none in the session, while GTK needs its data all the same.
+fn nboard_wayland(home: &std::path::Path) -> Command {
+    let mut command = Command::new(home.join("data/nboard-rust/nboard-wayland"));
+    if env::var_os("NBOARD_TEST_NO_ATSPI").is_some() {
+        command.env("XDG_DATA_DIRS", "/nowhere");
+    }
+    command
+}
+
 fn main() {
     if env::var_os("NBOARD_TEST_CODE_LOAD").is_some() {
         code::load();
@@ -552,9 +570,38 @@ fn main() {
         "NBOARD_TEST_GNOME",
     ];
     if compositors.iter().any(|v| env::var_os(v).is_some()) {
+        let mut bus = None;
+        if env::var_os("NBOARD_TEST_NO_ATSPI").is_some() {
+            // Nothing can be started, as on a computer without at-spi2-core.
+            let path = home.join("bus.conf");
+            let mut config = BUS.to_owned();
+            if env::var_os("NBOARD_TEST_EARLY_GTK").is_some() {
+                let services = home.join("services");
+                fs::create_dir(&services).unwrap();
+                let helper = home.join("data/nboard-rust/nboard-wayland");
+                fs::write(
+                    services.join("org.a11y.Bus.service"),
+                    format!(
+                        "[D-BUS Service]\nName=org.a11y.Bus\nExec=/usr/bin/env XDG_DATA_DIRS=/nowhere \"{}\" --accessibility\n",
+                        helper.display()
+                    ),
+                )
+                .unwrap();
+                config = config.replace(
+                    "</busconfig>",
+                    &format!(
+                        "<servicedir>{}</servicedir></busconfig>",
+                        services.display()
+                    ),
+                );
+            }
+            fs::write(&path, config).unwrap();
+            bus = Some(format!("--config-file={}", path.display()));
+        }
         assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "-s", "-screen 0 1280x1024x24"])
-            .args(["dbus-run-session", "--", "timeout", "240"])
+            .args(["-a", "-s", "-screen 0 1280x1024x24", "dbus-run-session"])
+            .args(bus)
+            .args(["--", "timeout", "240"])
             .arg(env::current_exe().unwrap())
             .arg("--wayland")
             .status()

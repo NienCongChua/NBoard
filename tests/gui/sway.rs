@@ -70,9 +70,18 @@ pub unsafe fn run(home: &Path) {
             usize::from_str_radix(id.trim_start_matches("0x"), 16).ok()?,
         ))
     });
+    // NBoard asks these which program has the keyboard, as in a real session.
+    for entry in fs::read_dir(home.join("run")).unwrap().flatten() {
+        let name = entry.file_name();
+        for (start, var) in [("sway-ipc.", "SWAYSOCK"), ("niri.", "NIRI_SOCKET")] {
+            if name.as_encoded_bytes().starts_with(start.as_bytes()) {
+                env::set_var(var, entry.path());
+            }
+        }
+    }
     if super::slow::wanted() {
         let _im = Process(
-            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+            super::nboard_wayland(home)
                 .env("WAYLAND_DISPLAY", &display)
                 .spawn()
                 .unwrap(),
@@ -84,13 +93,32 @@ pub unsafe fn run(home: &Path) {
         browser(home, window, &display, 3);
         return;
     }
-    let mut im = Process(
-        Command::new(home.join("data/nboard-rust/nboard-wayland"))
-            .arg("--v2")
-            .env("WAYLAND_DISPLAY", &display)
-            .spawn()
-            .unwrap(),
-    );
+    // Model a sandbox that cannot load host modules and has no AT bridge.
+    if env::var_os("NBOARD_TEST_ISOLATED_GTK").is_some() {
+        assert_eq!(env::var("NO_AT_BRIDGE").unwrap(), "1");
+        fs::remove_file(home.join("data/nboard-rust/gtk/4.0.0/immodules/libim-nboard.so")).unwrap();
+    }
+    let early = env::var_os("NBOARD_TEST_EARLY_GTK").is_some();
+    if early {
+        env::set_var("WAYLAND_DISPLAY", &display);
+        env::set_var("GDK_BACKEND", "wayland");
+        env::set_var("GTK_IM_MODULE", "wayland");
+        env::remove_var("NO_AT_BRIDGE");
+        gtk_init(ptr::null_mut(), ptr::null_mut());
+        for _ in 0..5 {
+            pump();
+        }
+    }
+    let start = || {
+        Process(
+            super::nboard_wayland(home)
+                .arg("--v2")
+                .env("WAYLAND_DISPLAY", &display)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut im = start();
     thread::sleep(Duration::from_millis(200));
     assert!(im.0.try_wait().unwrap().is_none());
     // A second copy must report unavailable, never displace the first.
@@ -109,10 +137,19 @@ pub unsafe fn run(home: &Path) {
     if !stall && env::var_os("NBOARD_TEST_SWAY_NO_BROWSER").is_none() {
         browser(home, window, &display, 3);
     }
-    env::set_var("WAYLAND_DISPLAY", display);
+    if early {
+        drop(im);
+        im = start();
+        thread::sleep(Duration::from_millis(300));
+    }
+    env::set_var("WAYLAND_DISPLAY", &display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
+    // The real one describes itself to the accessibility service.
+    if env::var_os("NBOARD_TEST_ATSPI").is_some() {
+        env::remove_var("NO_AT_BRIDGE");
+    }
     if stall {
         gtk_init(ptr::null_mut(), ptr::null_mut());
         for (stop, go) in [(150, 1), (400, 3)] {
@@ -120,6 +157,14 @@ pub unsafe fn run(home: &Path) {
             terminal(home, window, place, sway.0.id(), stop, go);
         }
         return;
+    }
+    // Match the GTK 3 input module selected by `nboard run PROGRAM`.
+    if env::var_os("NBOARD_TEST_SWAY_GTK_MODULE").is_some() {
+        env::set_var("GTK_IM_MODULE", "nboard");
+        env::set_var(
+            "GTK_IM_MODULE_FILE",
+            home.join("data/nboard-rust/immodules.cache"),
+        );
     }
     gtk_test(window, place);
     if latency::wanted() {
@@ -194,6 +239,24 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
         }
     };
     settle();
+    if env::var_os("NBOARD_TEST_ISOLATED_GTK").is_some() {
+        gtk_widget_grab_focus(password);
+        settle();
+        check(password, "ddaauf", "ddaauf", 0);
+        gtk_widget_grab_focus(field);
+        settle();
+        check(field, "ddaauf", "ddaauf", 0);
+        gtk_entry_set_input_purpose(password, 0);
+        gtk_entry_set_text(password, b"\0".as_ptr().cast());
+        gtk_widget_grab_focus(password);
+        settle();
+        check(password, "tieengs", "tieengs", 0);
+        gtk_widget_destroy(win);
+        pump();
+        XCloseDisplay(d);
+        println!("PASS isolated GTK fields preserve raw keys without a toggle");
+        return;
+    }
     if latency::wanted() {
         latency::entry(d, field, &format!("GTK 3 {compositor}"));
         gtk_widget_destroy(win);
@@ -228,13 +291,8 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     check(field, "Masssachusetts", "Massachusetts", 1);
     end();
     // GTK of Ubuntu 22.04 tells neither the text of a field, needed to correct
-    // a word that was not just typed, nor whether it is for a password.
-    if env::var_os("NBOARD_TEST_MUTE_GTK").is_some() {
-        println!("PASS GTK that does not describe its fields: only new words");
-        gtk_widget_destroy(win);
-        XCloseDisplay(d);
-        return;
-    }
+    // a word that was not just typed, nor whether it is for a password. NBoard
+    // finds out all the same, whatever the application was told (NO_AT_BRIDGE).
     let original = CString::new("🙂 dầu cuối").unwrap();
     gtk_entry_set_text(field, original.as_ptr());
     gtk_editable_set_position(field, -1);
@@ -253,10 +311,12 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "d", "🙂 đầu cuối", 0);
     check(field, "s", "🙂 đấu cuối", 0);
+    // Correct a decomposed cluster on either side without losing neighbours.
+    let words = ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"];
     if matches!(compositor, "Sway" | "KWin") {
-        for word in ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"] {
+        for (word, position) in [(words[0], 4), (words[1], 4), (words[1], 7)] {
             gtk_entry_set_text(field, CString::new(word).unwrap().as_ptr());
-            gtk_editable_set_position(field, 4);
+            gtk_editable_set_position(field, position);
             settle();
             check(field, "f", "🙂 tiềng cuối", 0);
         }
@@ -525,6 +585,28 @@ pub(super) unsafe fn stubborn(window: usize, compositor: &str) {
     };
     XSetInputFocus(d, window, 2, 0);
     for _ in 0..5 {
+        pump();
+    }
+    // This widget has no accessible text or role. On old GTK even its
+    // purpose is missing, just as when the sandbox blocks accessibility.
+    if compositor == "Sway"
+        && env::var_os("NBOARD_TEST_MUTE_GTK").is_some()
+        && env::var_os("NBOARD_TEST_SWAY_GTK_MODULE").is_none()
+    {
+        for c in "ddaauf ".chars() {
+            key(d, c as usize, false);
+        }
+        // The keys wait a moment for the widget to say something.
+        let end = Instant::now() + Duration::from_secs(3);
+        while state.text != "ddaauf " && Instant::now() < end {
+            pump();
+        }
+        assert_eq!(state.text, "ddaauf ");
+        let shift = XKeysymToKeycode(d, 0xffe1);
+        XTestFakeKeyEvent(d, shift.into(), 1, 0);
+        key(d, 32, true);
+        XTestFakeKeyEvent(d, shift.into(), 0, 0);
+        XSync(d, 0);
         pump();
     }
     let want = "tiếng Việt đầu tiên ";

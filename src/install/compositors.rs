@@ -325,6 +325,11 @@ impl Layout {
         let program = self.wayland().display().to_string();
         let all = fs::read_dir("/proc").into_iter().flatten().flatten();
         all.filter(|p| {
+            if fs::read(p.path().join("cmdline"))
+                .is_ok_and(|args| args.split(|v| *v == 0).nth(1) == Some(b"--accessibility"))
+            {
+                return false;
+            }
             // An update leaves the old program running: "... (deleted)".
             let exe = fs::read_link(p.path().join("exe")).unwrap_or_default();
             let exe = exe.to_string_lossy();

@@ -322,50 +322,6 @@ unsafe fn search(
     None
 }
 
-// The optional Wayland launcher asks only its own Chromium process. Ignore
-// inactive frames: they can keep an old editable descendant marked focused.
-pub(super) unsafe fn browser_prefix() -> Option<String> {
-    let r = root();
-    if r.is_null() {
-        return None;
-    }
-    let count = symbol!(
-        "atk_object_get_n_accessible_children",
-        unsafe extern "C" fn(Ptr) -> i32
-    )?;
-    let child = symbol!(
-        "atk_object_ref_accessible_child",
-        unsafe extern "C" fn(Ptr, i32) -> Ptr
-    )?;
-    let states = symbol!("atk_object_ref_state_set", unsafe extern "C" fn(Ptr) -> Ptr)?;
-    let has = symbol!(
-        "atk_state_set_contains_state",
-        unsafe extern "C" fn(Ptr, i32) -> i32
-    )?;
-    let mut left = 20_000;
-    for i in 0..count(r).min(32) {
-        let frame = child(r, i);
-        if frame.is_null() {
-            continue;
-        }
-        let state = states(frame);
-        let active = !state.is_null() && has(state, 1) != 0;
-        if !state.is_null() {
-            g_object_unref(state);
-        }
-        let field = active.then(|| search(frame, 96, &mut left, None)).flatten();
-        g_object_unref(frame);
-        if let Some(f) = field {
-            if f.selected || f.unresolved {
-                return Some(String::new());
-            }
-            return f.read((f.caret - 32).max(0), f.caret, |text| {
-                nboard::correction_prefix(text).to_owned()
-            });
-        }
-    }
-    None
-}
 pub unsafe fn focused(s: &State) -> Option<Field> {
     // The ATK tree can be large. Recheck focus/role on each use but only
     // walk the tree when the previously focused object is gone or changed.

@@ -19,6 +19,19 @@ pub struct Action {
     pub forward: bool,
 }
 
+/// How the client lets its text be changed.
+#[derive(Clone, Copy)]
+enum By {
+    /// It is told how much to delete before the caret.
+    Left,
+    /// And after it.
+    Range,
+    /// It is sent keys that delete.
+    Backspace,
+    #[allow(dead_code)]
+    Delete,
+}
+
 fn suffix(left: &str) -> &str {
     let start = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
     &left[start..]
@@ -46,9 +59,10 @@ impl Editor {
 
     // A direct caret query is authoritative even if the same word also
     // happens to appear in the list of unconfirmed compositor echoes.
-    pub fn refresh_prefix(&mut self, text: &str) {
+    #[allow(dead_code)]
+    pub fn refresh_word(&mut self, left: &str, right: &str) {
         self.expected.clear();
-        self.input.sync_partial(text, false);
+        self.input.sync_word(left, right);
     }
 
     pub fn sync(&mut self, text: &str, cursor: u32, anchor: u32) {
@@ -190,7 +204,13 @@ impl Editor {
     // offsets. The GNOME backend includes this module but uses IBus.
     #[allow(dead_code)]
     pub fn press_backspace_client(&mut self, key: Key) -> Action {
-        self.press_inner(key, None, true).0
+        self.press_inner(key, By::Backspace).0
+    }
+    /// The same for a client that is sent Delete, too: how many graphemes to
+    /// erase behind the caret.
+    #[allow(dead_code)]
+    pub fn press_delete_client(&mut self, key: Key) -> (Action, usize) {
+        self.press_inner(key, By::Delete)
     }
 
     /// The returned slice is the exact additional text to erase on the
@@ -200,15 +220,6 @@ impl Editor {
         &mut self,
         key: Key,
         report: Option<&'a (String, u32, u32)>,
-    ) -> (Action, &'a str) {
-        self.press_inner(key, report, false)
-    }
-
-    fn press_inner<'a>(
-        &mut self,
-        key: Key,
-        report: Option<&'a (String, u32, u32)>,
-        backspaces: bool,
     ) -> (Action, &'a str) {
         let right = report.and_then(|(text, at, end)| {
             let i = *at as usize;
@@ -223,17 +234,22 @@ impl Editor {
             let suffix = self.input.suffix();
             (!suffix.is_empty() && text[i..].starts_with(&suffix)).then_some(&text[i..])
         });
+        let by = if right.is_some() { By::Range } else { By::Left };
+        let (action, after) = self.press_inner(key, by);
+        let right = right.unwrap_or_default();
+        let bytes: usize = right.chars().take(after).map(char::len_utf8).sum();
+        (action, &right[..bytes])
+    }
+
+    fn press_inner(&mut self, key: Key, by: By) -> (Action, usize) {
         let left = self.input.prefix();
         let start = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
         let mut before = left[start..].to_owned();
-        let (mut result, removed) = if let Some(right) = right {
-            let (edit, after) = self.input.press_range(key);
-            let bytes: usize = right.chars().take(after).map(char::len_utf8).sum();
-            (edit, &right[..bytes])
-        } else if backspaces {
-            (self.input.press_backspace_client(key), "")
-        } else {
-            (self.input.press(key), "")
+        let (mut result, after) = match by {
+            By::Left => (self.input.press(key), 0),
+            By::Range => self.input.press_range(key),
+            By::Backspace => (self.input.press_backspace_client(key), 0),
+            By::Delete => self.input.press_delete_client(key),
         };
         let hard = std::mem::take(&mut self.hard);
         let n = result.remove;
@@ -246,7 +262,7 @@ impl Editor {
                     text: String::new(),
                     forward: true,
                 },
-                "",
+                0,
             );
         }
         // Some clients echo every intermediate deletion. A single edit
@@ -278,7 +294,7 @@ impl Editor {
                 text: result.text,
                 forward: result.forward,
             },
-            removed,
+            after,
         )
     }
 }
@@ -371,6 +387,31 @@ impl Aside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keys_that_delete_reach_both_sides_of_the_caret() {
+        // The letters before and after the caret, a key, and what is there.
+        for (left, right, key, count, after, text, forward) in [
+            ("ti", "ếng", 'f', 0, 1, "ề", false),
+            ("ti", "ếng", 'z', 0, 1, "ê", false),
+            ("d", "ầu", 'd', 1, 0, "đ", false),
+            ("tiê", "ng", 's', 1, 0, "ế", false),
+            ("ti", "", 's', 1, 0, "í", false),
+            // Delete takes the whole grapheme. Never split one.
+            ("ti", "e\u{302}\u{301}ng", 'f', 0, 1, "ề", false),
+            ("tie", "\u{302}\u{301}ng", 'f', 0, 0, "", true),
+            ("ho\u{301}", "a", 'f', 2, 0, "ò", false),
+        ] {
+            let mut editor = Editor::default();
+            editor.refresh_word(left, right);
+            let (action, behind) = editor.press_delete_client(Key::Char(key));
+            assert_eq!(
+                (action.count, behind, &*action.text, action.forward),
+                (count, after, text, forward),
+                "{left}|{right} {key}"
+            );
+        }
+    }
+
     #[test]
     fn erase_across_the_caret_only_after_a_matching_report() {
         let at = "🙂 ti".len() as u32;

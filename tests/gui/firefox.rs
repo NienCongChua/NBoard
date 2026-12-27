@@ -110,6 +110,9 @@ pub unsafe fn run(home: &Path) {
         user_pref("browser.shell.checkDefaultBrowser", false);
         user_pref("datareporting.policy.dataSubmissionEnabled", false);
         user_pref("browser.aboutwelcome.enabled", false);
+        // Its terms of use would cover the page and take all keys.
+        user_pref("browser.preonboarding.enabled", false);
+        user_pref("termsofuse.bypassNotification", true);
         user_pref("browser.startup.homepage_override.mstone", "ignore");
         user_pref("browser.places.importBookmarksHTML", true);
         user_pref("browser.urlbar.suggest.searches", false);
