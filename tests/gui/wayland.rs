@@ -181,7 +181,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         concat!(
             "<style>body{margin:0}input{position:absolute;left:0;top:0;width:780px;height:150px;",
             "font:24px monospace;padding:0;border:none}input[id=g]{top:160px}input[id=p]{top:320px}</style>",
-            "<input id=g value='xin d%E1%BA%A7u cu%E1%BB%91i'>"
+            "<input id=g value='xin dầu cuối'>"
         )
     } else {
         ""
@@ -194,6 +194,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     };
     let url = chromium::local_page(format!(
         concat!(
+            "<!doctype html><meta charset=utf-8>",
             "<input autofocus id=f>{}<input type=password id=p>",
             "<script>const tag='NB-'+'FIXTURE[';let report=()=>console.log(tag+f.value+']');",
             "f.oninput=window.onload=report;",

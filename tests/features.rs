@@ -393,7 +393,8 @@ fn corrections_use_original_scalar_positions_and_keep_neighbors() {
 
 #[test]
 fn tab_and_language_switch_respect_locks_and_shortcuts() {
-    for locks in [0, 2, 16, 18] {
+    // Bits 13 and 14 are the keyboard group: a second or third layout.
+    for locks in [0, 2, 16, 18, 32, 1 << 13, 1 << 14 | 2] {
         assert!(nboard::is_toggle(32, 4 | locks));
         for modifier in [1, 8, 64, 128, 1 << 26, 1 << 27, 1 << 28] {
             assert!(!nboard::is_toggle(32, 4 | locks | modifier));
