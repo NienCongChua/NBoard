@@ -146,7 +146,9 @@ pub(super) unsafe fn kwin(home: &Path) {
         super::slow::firefox(home, window, display);
         return;
     }
-    browser(home, window, display, 3);
+    if env::var_os("NBOARD_TEST_GTK_ONLY").is_none() {
+        browser(home, window, display, 3);
+    }
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
@@ -190,9 +192,8 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     } else {
         ""
     };
-    let url = format!(
+    let url = chromium::local_page(format!(
         concat!(
-            "data:text/html;charset=utf-8,",
             "<input autofocus id=f>{}<input type=password id=p>",
             "<script>const tag='NB-'+'FIXTURE[';let report=()=>console.log(tag+f.value+']');",
             "f.oninput=window.onload=report;",
@@ -205,7 +206,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>{}"
         ),
         extra, measure
-    );
+    ));
     let mut launch = if paired {
         let mut cmd = Command::new(home.join("data/nboard-rust/nboard-wayland"));
         cmd.args(["--v2", "--chromium"]).env_remove("NO_AT_BRIDGE");
@@ -226,7 +227,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             .env("GDK_BACKEND", "wayland")
             .args([
                 "--disable-background-networking",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--disable-sync",
                 "--disable-extensions",
                 "--no-first-run",

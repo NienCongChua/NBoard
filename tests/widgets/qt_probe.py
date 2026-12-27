@@ -50,6 +50,18 @@ if rescue == "on":
     setup("")
     run("tieengs vieetj")
     check("Qt baseline", box.text(), "tiếng việt")
+    # One burst, including a focus change to a password field. The first
+    # field needs a final correction and the second must get literal keys.
+    secret = QLineEdit()
+    secret.setEchoMode(QLineEdit.EchoMode.Password)
+    layout.addWidget(secret)
+    setup("")
+    run([*"vieet", 0xff09, *"ddaauf"], 0)
+    check("Qt before Tab", box.text(), "vieet")
+    check("Qt after Tab", secret.text(), "ddaauf")
+    box.setFocus()
+    secret.hide()
+    spin()
     setup("🙂 mua dầu ăn", 10)
     run("ds")
     check("Qt emoji", box.text(), "🙂 mua đấu ăn")

@@ -111,7 +111,7 @@ impl Preedit {
         if (0xffe1..=0xffee).contains(&sym) {
             return false;
         }
-        let toggle = sym == 32 && flags & 13 == 4;
+        let toggle = nboard::is_toggle(sym, flags);
         if sensitive(ctx, s.widget.get()) {
             // Never commit an earlier composition into a protected field.
             self.forget();

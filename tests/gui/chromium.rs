@@ -143,11 +143,9 @@ pub(super) unsafe fn selected_text(d: P) -> String {
 // A fresh profile never offers inline history completions. Visit one
 // synthetic site on loopback, then prove the "d" prefix really completes.
 unsafe fn history_completion(d: P, window: usize) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    server.set_nonblocking(true).unwrap();
-    let url = format!("http://daily.test:{}/", server.local_addr().unwrap().port());
+    use std::io::Write;
+    let url = local_page("<title>NBoard regression history</title>".into())
+        .replace("127.0.0.1", "daily.test");
     let sleep = |ms| thread::sleep(Duration::from_millis(ms));
     let address = || {
         key(d, 'l' as usize, true);
@@ -177,22 +175,6 @@ unsafe fn history_completion(d: P, window: usize) {
     sleep(650);
     assert_eq!(copy_after(d, source).as_deref(), Some(url.as_str()));
     key(d, 0xff0d, false);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(Instant::now() < deadline, "No loopback history request");
-        if let Ok((mut stream, _)) = server.accept() {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            let mut request = [0; 4096];
-            if stream.read(&mut request).unwrap_or(0) > 0 && request.starts_with(b"GET / ") {
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>NBoard regression history</title>").unwrap();
-                break;
-            }
-        }
-        sleep(20);
-    }
-    drop(server);
     wait_field(window, "history");
     sleep(350);
     address();
@@ -304,6 +286,8 @@ unsafe fn plain_test(d: P, w: usize) {
             " truowngf hocj windows ddepj.",
             " trường học windows đẹp.",
         ),
+        (4, " Ddaay laf tieengs Vieetj.", " Đây là tiếng Việt."),
+        (0, " Tooi yeeu tieengs Vieetj.", " Tôi yêu tiếng Việt."),
         (60, " daauf \u{8}ds.", " đấu."),
     ] {
         for c in keys.chars() {
@@ -315,7 +299,7 @@ unsafe fn plain_test(d: P, w: usize) {
         thread::sleep(Duration::from_millis(250));
         wait_value(w, &expected);
     }
-    println!("PASS Chromium without an accessibility tree: words are composed");
+    println!("PASS plain text composition at 60, 30, 12, 4 and 0 ms");
 }
 
 fn window_title(window: usize) -> String {
@@ -493,11 +477,45 @@ unsafe fn suggest_test(d: P, window: usize) {
     println!("PASS Chromium bare contenteditable and combo box suggestions");
 }
 
+// Managed browsers can allow HTTP while blocking file: and data: URLs.
+// Serve only the synthetic test page, never files from the test profile.
+// Each GUI child runs one fixture and exits with its listener.
+pub(super) fn local_page(page: String) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        for mut client in listener.incoming().flatten() {
+            let timeout = Some(Duration::from_secs(1));
+            let _ = client.set_read_timeout(timeout);
+            let _ = client.set_write_timeout(timeout);
+            let mut request = [0; 8192];
+            let mut used = 0;
+            while let Ok(n) = client.read(&mut request[used..]) {
+                used += n;
+                if n == 0 || request[..used].ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if request[..used].starts_with(b"GET / ") {
+                let _ = client.write_all(response.as_bytes());
+            } else {
+                let _ = client.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+    url
+}
+
 pub unsafe fn run(home: &std::path::Path) {
     assert!(home.join("private-test").is_file());
     assert!(env::var_os("XAUTHORITY").is_some());
     assert_eq!(env::var("GTK_IM_MODULE").unwrap(), "nboard");
-    let file = home.join("browser.html");
     let normal_page = concat!(
         "<!doctype html><meta charset=utf-8><title>NBoard regression</title>",
         "<input autofocus value='bạn ' onfocus=\"document.title='NBoard regression first'\" ",
@@ -627,28 +645,28 @@ pub unsafe fn run(home: &std::path::Path) {
     } else {
         normal_page
     };
-    fs::write(&file, page).unwrap();
-    let mut url = String::from("file://");
-    for byte in file.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._".contains(byte) {
-            url.push(*byte as char);
-        } else {
-            use std::fmt::Write;
-            write!(url, "%{byte:02X}").unwrap();
-        }
-    }
+    let url = local_page(page.to_owned());
     // Keep one connection alive. Otherwise Xvfb may reset when the
     // initial xwininfo exits just as Chromium is opening its connection.
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
-    let mut browser = Browser(
+    let mut command = if let Some(exe) = env::var_os("NBOARD_TEST_ELECTRON").filter(|_| plain) {
+        let script = home.join("electron.cjs");
+        fs::write(&script, include_str!("electron.cjs")).unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.arg(script);
+        cmd
+    } else {
         Command::new(super::browser())
+    };
+    let mut browser = Browser(
+        command
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
                 "--no-proxy-server",
-                "--host-resolver-rules=MAP daily.test 127.0.0.1, MAP * ~NOTFOUND",
+                "--host-resolver-rules=MAP daily.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--disable-sync",
                 "--disable-gpu",
                 "--password-store=basic",
@@ -887,7 +905,7 @@ pub unsafe fn run(home: &std::path::Path) {
     }
     println!("PASS Ctrl+A while the previous edit is still pending");
     // A function key that does nothing must not take the edit before it along.
-    for (gap, delay) in [(3, 0), (12, 20)] {
+    for (gap, delay) in [(3, 0), (12, 20), (0, 0), (5, 10)] {
         // The page stands still for 900 ms after the 'k'.
         for (word, expected) in [("dd", "đx"), ("vieetj", "việtx"), ("kieem", "kiêmx")] {
             key(d, 'a' as usize, true);

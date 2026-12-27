@@ -106,7 +106,7 @@ pub unsafe fn run(home: &Path) {
         "{other:?}"
     );
     let stall = env::var_os("NBOARD_TEST_SWAY_STALL").is_some();
-    if !stall {
+    if !stall && env::var_os("NBOARD_TEST_SWAY_NO_BROWSER").is_none() {
         browser(home, window, &display, 3);
     }
     env::set_var("WAYLAND_DISPLAY", display);

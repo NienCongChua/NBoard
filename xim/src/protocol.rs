@@ -312,7 +312,7 @@ impl Client {
             // and when this very key is the shortcut to re-enable it.
             c.session.clear();
         }
-        if sym == 32 && flags & 13 == 4 {
+        if nboard::is_toggle(sym, flags) {
             c.disabled = !c.disabled;
             nboard::settings::toggled(c.app.as_deref().unwrap_or(""), !c.disabled);
             let edit = if c.disabled {

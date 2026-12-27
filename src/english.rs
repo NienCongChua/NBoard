@@ -93,9 +93,19 @@ impl<const N: usize> List<N> {
     }
 }
 
+// Most lookups are already lower-case, including the prefixes checked
+// after each new mark. Only allocate when a letter actually changes.
+fn ascii_lower(word: &str) -> std::borrow::Cow<'_, str> {
+    if word.bytes().any(|b| b.is_ascii_uppercase()) {
+        word.to_ascii_lowercase().into()
+    } else {
+        word.into()
+    }
+}
+
 /// An English word that short typing or a swap of two keys would change.
 pub(crate) fn kept(typed: &str) -> bool {
-    KEPT.has_sorted(&typed.to_ascii_lowercase())
+    KEPT.has_sorted(&ascii_lower(typed))
 }
 
 fn listed(words: &str, word: &str) -> bool {
@@ -122,7 +132,7 @@ fn listed(words: &str, word: &str) -> bool {
 
 /// English whatever the sentence says.
 pub(crate) fn always(typed: &str) -> bool {
-    let word = typed.to_ascii_lowercase();
+    let word = ascii_lower(typed);
     ALWAYS.has(&word)
         || WORDS.has_sorted(&word)
         || typed.starts_with(|c: char| c.is_ascii_uppercase()) && NAMES.has(&word)
@@ -138,7 +148,7 @@ fn kind(word: &str) -> Kind {
     if !word.is_ascii() {
         return Kind::Vietnamese;
     }
-    let lower = word.to_ascii_lowercase();
+    let lower = ascii_lower(word);
     if word == "I" || ALWAYS.has(&lower) || LIKELY.has(&lower) {
         Kind::English
     } else if NEUTRAL.has(&lower) {
@@ -180,7 +190,7 @@ static GRAMMAR: List<32> = List::new(
 
 /// Whether a word that also spells a syllable is English after `before`.
 pub(crate) fn in_context(typed: &str, before: &str) -> bool {
-    let word = typed.to_ascii_lowercase();
+    let word = ascii_lower(typed);
     let likely = LIKELY.has(&word);
     let after = AFTER.has(&word);
     if !likely && !after && word != "been" {
@@ -200,7 +210,7 @@ pub(crate) fn in_context(typed: &str, before: &str) -> bool {
         .filter(|w| !w.is_empty());
     let last = gap.rsplit(|c: char| !telex::letter(c)).next().unwrap_or("");
     let lower = last.to_lowercase();
-    match word.as_str() {
+    match word.as_ref() {
         "been" => return !last.is_empty() && BEEN.has(&lower),
         "bus" if ["xe", "tuyến", "trạm", "bến", "vé"].contains(&lower.as_str()) => {
             return true
@@ -228,7 +238,7 @@ pub(crate) fn in_context(typed: &str, before: &str) -> bool {
     let mut empty = true;
     for w in words.take(12) {
         empty = false;
-        grammar |= GRAMMAR.has(&w.to_ascii_lowercase());
+        grammar |= GRAMMAR.has(&ascii_lower(w));
         match kind(w) {
             Kind::Vietnamese => return false,
             Kind::English if !capitals(w) => english += 1,
@@ -261,7 +271,9 @@ pub(crate) fn code(before: &str) -> bool {
         || token.contains(['@', '_', '\\', '='])
         || token.contains("://")
         || token.contains("::")
-        || token.to_ascii_lowercase().starts_with("www.")
+        || token
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("www."))
     {
         return true;
     }

@@ -595,7 +595,7 @@ impl Field {
         if state & 0x4000_0000 != 0 || (0xffe1..=0xffee).contains(&sym) || secret {
             return Some(false);
         }
-        if sym == 32 && state & 13 == 4 {
+        if nboard::is_toggle(sym, state) {
             *off = !*off;
             let step = self.composer.take();
             self.preedit("");

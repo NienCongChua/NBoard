@@ -267,7 +267,7 @@ impl Context {
         if matches!(key, Key::Cancel | Key::Escape) {
             // Leave application shortcuts and unrecognized keysyms native.
             self.queue = Queue::Idle;
-        } else if self.queue == Queue::Writing && matches!(sym, 0xff09 | 0xfe20) {
+        } else if self.queue == Queue::Writing && nboard::turn::is_tab((sym, state)) {
             self.queue = Queue::Tab;
         }
         (edit, after)
@@ -331,7 +331,7 @@ impl Request {
             return false;
         }
         field.identify();
-        if sym == 32 && state & 13 == 4 {
+        if nboard::is_toggle(sym, state) {
             field.off = !field.off;
             nboard::settings::toggled(field.app.as_deref().unwrap_or(""), !field.off);
             let confirmed = field.confirmed_plain;
@@ -1105,22 +1105,24 @@ mod tests {
 
     #[test]
     fn restore_word_before_tab_and_do_not_compose_across_fields() {
-        let mut field = Context::default();
-        type_text(&mut field, "vieet");
-        let edit = field.press(0xff09, 0).0;
-        assert!(edit.forward);
-        assert_eq!((edit.remove, edit.text.as_str()), (2, "eet"));
-        for c in "daauf".chars() {
-            assert_eq!(field.press(c as u32, 0).0, Edit::PASS);
-            assert!(field.queue == Queue::Tab);
-            assert!(field.session.prefix().is_empty());
+        for (sym, flags) in [(0xff09, 0), (0xff09, 16), (0xfe20, 17), (0xff89, 16)] {
+            let mut field = Context::default();
+            type_text(&mut field, "vieet");
+            let edit = field.press(sym, flags).0;
+            assert!(edit.forward);
+            assert_eq!((edit.remove, edit.text.as_str()), (2, "eet"));
+            for c in "daauf".chars() {
+                assert_eq!(field.press(c as u32, 0).0, Edit::PASS);
+                assert!(field.queue == Queue::Tab);
+                assert!(field.session.prefix().is_empty());
+            }
+            // A text editor can also insert a tab without changing focus.
+            field.snapshot = Some(("vieet\t".into(), String::new(), false));
+            type_text(&mut field, "daauf");
+            assert_eq!(field.session.prefix(), "vieet\tdầu");
+            field.reset();
+            assert!(field.queue == Queue::Idle);
         }
-        // A text editor can also insert a tab without changing focus.
-        field.snapshot = Some(("vieet\t".into(), String::new(), false));
-        type_text(&mut field, "daauf");
-        assert_eq!(field.session.prefix(), "vieet\tdầu");
-        field.reset();
-        assert!(field.queue == Queue::Idle);
     }
 
     #[test]

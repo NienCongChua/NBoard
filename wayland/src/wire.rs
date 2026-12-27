@@ -566,7 +566,7 @@ impl Input {
         if (0xffe1..=0xffee).contains(&sym) {
             return false;
         }
-        if sym == 32 && flags == 4 {
+        if nboard::is_toggle(sym, flags) {
             self.disabled = !self.disabled;
             self.late = None;
             self.blind = None;

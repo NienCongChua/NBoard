@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 /// Tab, also with Shift: the next keys are meant for another field.
 pub fn is_tab((sym, flags): (u32, u32)) -> bool {
-    matches!(sym, 0xff09 | 0xfe20) && flags & !3 == 0
+    // Shift, Caps Lock and Num Lock (Mod2) do not change the target.
+    matches!(sym, 0xff09 | 0xfe20 | 0xff89) && flags & !(1 | 2 | 16) == 0
 }
 
 /// The last words, enough to tell them from the text before.

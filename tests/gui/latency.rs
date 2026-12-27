@@ -214,22 +214,11 @@ pub(super) unsafe fn page(d: P, log: &Path, place: &str) {
 
 /// Chromium with the GTK module on X11.
 pub(super) unsafe fn chromium(home: &Path) {
-    let page_file = home.join("latency.html");
-    fs::write(
-        &page_file,
-        format!(
-            "<!doctype html><meta charset=utf-8><title>NBoard regression</title>\
-             <input id=f autofocus autocomplete=off spellcheck=false size=90>\
-             <script>onload=()=>document.title='NBoard regression ready'</script>{SCRIPT}"
-        ),
-    )
-    .unwrap();
-    let mut url = String::from("file://");
-    for byte in page_file.as_os_str().as_encoded_bytes() {
-        use std::fmt::Write;
-        write!(url, "%{byte:02X}").unwrap();
-    }
-    let url = url.replace("%2F", "/");
+    let url = chromium::local_page(format!(
+        "<!doctype html><meta charset=utf-8><title>NBoard regression</title>\
+         <input id=f autofocus autocomplete=off spellcheck=false size=90>\
+         <script>onload=()=>document.title='NBoard regression ready'</script>{SCRIPT}"
+    ));
     let log = home.join("latency.log");
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
@@ -239,7 +228,7 @@ pub(super) unsafe fn chromium(home: &Path) {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--disable-sync",
                 "--disable-gpu",
                 "--password-store=basic",

@@ -46,6 +46,15 @@ pub enum Key {
     Escape,
 }
 
+// Control, Alt, Super, AltGr and the virtual Super/Hyper/Meta masks.
+const SHORTCUT: u32 = 4 | 8 | 64 | 128 | 0x1c00_0000;
+
+/// Only Ctrl+Space switches languages. Leave e.g. Ctrl+Super+Space to
+/// the desktop even when it is delivered to the input method first.
+pub fn is_toggle(sym: u32, state: u32) -> bool {
+    sym == 32 && state & (SHORTCUT | 1) == 4
+}
+
 impl Key {
     /// X11, GDK and xkbcommon share these keysyms. Navigation on the keypad
     /// has its own symbol range, independent of the hardware layout.
@@ -64,7 +73,7 @@ impl Key {
         if sym == 0xff1b || state & 4 != 0 && sym == '[' as u32 {
             return Self::Escape;
         }
-        if state & (4 | 8 | 64 | 128 | 0x1c00_0000) != 0 {
+        if state & SHORTCUT != 0 {
             return Self::Cancel;
         }
         if nav != Self::Break {
@@ -73,7 +82,8 @@ impl Key {
         match sym {
             0xff08 => Self::Backspace,
             0xffff | 0xff9f => Self::Delete,
-            0xff0d | 0xff8d | 0xff09 | 0xfe20 => Self::Break,
+            0xff0d | 0xff8d => Self::Break,
+            _ if turn::is_tab((sym, state)) => Self::Break,
             32..=126 => Self::Char(char::from_u32(sym).unwrap()),
             // KP_0 .. KP_9, only when the layout actually resolves a digit.
             // With Num Lock off these keys have navigation symbols above.
@@ -983,10 +993,7 @@ impl Session {
             self.typed.clear();
         }
         let word = &self.left[start..];
-        if !self.typed.is_empty()
-            && word != self.typed
-            && self.keep_keys(&rules, &self.before(start), word)
-        {
+        if !self.typed.is_empty() && word != self.typed && self.keep_keys(&rules, start, word) {
             self.composed = Some(word.to_owned());
             self.left.truncate(start);
             self.left.push_str(&self.typed);
@@ -1000,13 +1007,13 @@ impl Session {
             Edit::replace(&shown, word, false)
         }
     }
-    fn keep_keys(&self, rules: &Settings, before: &str, word: &str) -> bool {
+    fn keep_keys(&self, rules: &Settings, start: usize, word: &str) -> bool {
         // Without a tone the word may be half of a syllable: "coo" is on its
         // way to "công" more often than it is English.
         rules.english
             && (self.literal || telex::has_tone(word) || telex::impossible(word))
             && english::always(&self.typed)
-            && !english::phrase(&self.typed, before)
+            && !english::phrase(&self.typed, &self.before(start))
             || rules.code && english::identifier(&self.typed, word)
     }
 

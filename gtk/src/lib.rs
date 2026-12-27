@@ -450,7 +450,7 @@ unsafe fn process(
     native: &mut bool,
 ) -> bool {
     s.suspended.set(None);
-    if sym == 32 && flags & 13 == 4 {
+    if nboard::is_toggle(sym, flags) {
         s.terminal.finish(ctx, s);
         s.terminal.cancel(s);
         s.webkit.toggle();
@@ -554,7 +554,10 @@ unsafe fn process(
         {
             s.pending.take();
             s.input.borrow_mut().clear();
-            return false;
+            // Returning false here would still call commit_plain in the
+            // outer filter. Let Chromium deliver the physical key instead.
+            *native = true;
+            return true;
         }
     }
     if s.widget.get().is_null() && accessible::code_terminal(ctx, s, k, event, native) {
@@ -957,8 +960,8 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         fn g_object_unref(obj: Ptr);
     }
     let save = editor_save(sym, flags);
-    let pin =
-        (matches!(sym, 0xff09 | 0xfe20 | 0xff0d | 0xff8d) || save) && s.widget.get().is_null();
+    let pin = (nboard::turn::is_tab((sym, flags)) || matches!(sym, 0xff0d | 0xff8d) || save)
+        && s.widget.get().is_null();
     if pin {
         g_object_ref(ctx);
     }

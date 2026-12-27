@@ -65,7 +65,9 @@ pub unsafe fn run(home: &Path) {
         super::slow::firefox(home, window, display);
         return;
     }
-    browser(home, window, display, 3);
+    if env::var_os("NBOARD_TEST_GTK_ONLY").is_none() {
+        browser(home, window, display, 3);
+    }
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");

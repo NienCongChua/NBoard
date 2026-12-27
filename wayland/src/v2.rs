@@ -1456,7 +1456,7 @@ impl Client {
             return;
         }
         if let Some((sym, flags)) = self.layout.key(code) {
-            if sym == 32 && flags == 4 {
+            if nboard::is_toggle(sym, flags) {
                 self.field.disabled = !self.field.disabled;
                 self.eaten.insert(code);
                 if let Some(composer) = self.field.composer.as_mut().filter(|c| !c.idle()) {

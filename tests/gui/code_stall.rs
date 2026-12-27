@@ -18,7 +18,40 @@ const PIDFD_SEND_SIGNAL: c_long = 424;
 const STOP: c_int = 19;
 const CONTINUE: c_int = 18;
 
+// Some kernels omit /proc/PID/task/TID/children (CONFIG_CHECKPOINT_RESTORE).
+// Reconstruct only the private editor's tree from parent IDs in that case.
+// Renderer identity, profile and ancestry are still checked after pidfd_open.
 fn children(pid: u32, result: &mut HashSet<u32>) {
+    if Path::new("/proc/thread-self/children").exists() {
+        task_children(pid, result);
+        return;
+    }
+    let mut tree = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(id) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        if let Some(parent) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+        {
+            tree.entry(parent).or_default().push(id);
+        }
+    }
+    let mut stack = vec![pid];
+    while let Some(parent) = stack.pop() {
+        for child in tree.remove(&parent).unwrap_or_default() {
+            if result.insert(child) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+fn task_children(pid: u32, result: &mut HashSet<u32>) {
     let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
         return;
     };
@@ -28,7 +61,7 @@ fn children(pid: u32, result: &mut HashSet<u32>) {
         };
         for id in ids.split_whitespace().filter_map(|s| s.parse().ok()) {
             if result.insert(id) {
-                children(id, result);
+                task_children(id, result);
             }
         }
     }
