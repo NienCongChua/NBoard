@@ -321,6 +321,9 @@ const ACTIVE: u32 = 1 << 1;
 const EDITABLE: u32 = 1 << 7;
 const FOCUSED: u32 = 1 << 12;
 const SHOWING: u32 = 1 << 25;
+const SHOWN: u32 = 1 << 25 | 1 << 30;
+/// The role of a password field.
+const PASSWORD: u32 = 40;
 const HOLE: char = '\u{fffc}';
 
 impl Service {
@@ -374,14 +377,42 @@ impl Service {
         let state = state.and_then(|v| v.at(0)?.at(0)?.uint());
         state.unwrap_or_default()
     }
+    fn secret(&self, field: &Object) -> bool {
+        // The number, because GTK 4.6 has no name of its own for it.
+        let role = self.ask(field, "Accessible.GetRole", "()");
+        role.and_then(|v| v.at(0)?.uint()) == Some(PASSWORD)
+    }
+    /// GTK 4 cannot look for it. Its windows are small trees, so go there.
+    fn walk(&self, of: &Object, secret: bool, left: &mut u32) -> Option<(Object, bool)> {
+        for part in self.children(of) {
+            *left = left.checked_sub(1)?;
+            let state = self.state(&part);
+            if state & SHOWN == 0 {
+                continue;
+            }
+            // The part of an entry that has the focus can be inside it.
+            let secret = secret || self.secret(&part);
+            if state & FOCUSED != 0 && (secret || state & EDITABLE != 0) {
+                return Some((part, secret));
+            }
+            if let Some(found) = self.walk(&part, secret, left) {
+                return Some(found);
+            }
+        }
+        None
+    }
     /// The program looks for it, which is one call however large a page is.
-    fn focused(&self, window: &Object) -> Option<Object> {
+    fn focused(&self, window: &Object) -> Option<(Object, bool)> {
         let states = EDITABLE | FOCUSED;
         let rule = format!(
             "(([{states}, 0], 1, @a{{ss}} {{}}, 1, @ai [], 1, @as [], 1, false), uint32 1, 1, true)"
         );
-        let found = self.ask(window, "Collection.GetMatches", &rule)?;
-        Object::from(&found.at(0)?.at(0)?)
+        let Some(found) = self.ask(window, "Collection.GetMatches", &rule) else {
+            return self.walk(window, false, &mut 1000);
+        };
+        let field = Object::from(&found.at(0)?.at(0)?)?;
+        let secret = self.secret(&field);
+        Some((field, secret))
     }
 
     /// Whether the field in the active window is for a password, and else
@@ -409,16 +440,12 @@ impl Service {
         let fields = windows
             .iter()
             .filter_map(|(_, window)| this.focused(window));
-        let fields: Vec<Object> = fields.collect();
-        let secret = |field| {
-            let role = this.ask(field, "Accessible.GetRoleName", "()");
-            role.and_then(|v| v.at(0)?.text()).as_deref() == Some("password text")
-        };
-        if fields.iter().any(secret) {
+        let fields: Vec<_> = fields.collect();
+        if fields.iter().any(|(_, secret)| *secret) {
             return (true, None);
         }
         // Two windows that both claim the keyboard tell nothing.
-        let [field] = fields.as_slice() else {
+        let [(field, _)] = fields.as_slice() else {
             return (false, None);
         };
         (false, this.word(field.clone()))

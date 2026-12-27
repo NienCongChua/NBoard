@@ -113,8 +113,8 @@ struct Field {
     /// A key like Left went out and nothing was reported since.
     stale: bool,
     disabled: bool,
-    /// The accessibility service said that it is for a password, and which
-    /// question about this field was the latest.
+    /// It is for a password, as the accessibility service or its hidden text
+    /// told, and which question about this field was the latest.
     secret: bool,
     looked: Option<u64>,
     serial: u32,
@@ -227,6 +227,10 @@ fn common(a: &str, b: &str) -> usize {
     same.map(|(a, _)| a.len_utf8()).sum()
 }
 
+/// Toolkits show one of these for each letter that is not to be seen.
+fn masked(text: &str) -> bool {
+    ['●', '•'].iter().any(|c| text.chars().all(|x| x == *c))
+}
 impl Field {
     /// The application has caught up: what turns its text into the right one?
     fn heal(&mut self) -> Option<Action> {
@@ -462,6 +466,9 @@ impl Field {
         if self.pace.chatty {
             change.text = None;
         }
+        if let Some((text, ..)) = change.text.as_ref().filter(|(s, ..)| !s.is_empty()) {
+            self.secret = masked(text);
+        }
         self.pace.reply(Instant::now());
         let halfway =
             self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
@@ -482,12 +489,12 @@ impl Field {
             self.seen.clone_from(&change.text);
             self.stale = false;
         }
-        if !listen || self.disabled {
+        if !listen || self.disabled || self.secret {
             self.editor.reset();
             self.refreshing = false;
             self.waiting = None;
             self.probe = None;
-            if !listen {
+            if !listen || self.secret {
                 self.aside.clear();
             } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
                 self.surrounding = true;
@@ -2392,6 +2399,22 @@ mod tests {
         assert!(!field.done());
         field.pending = activation("", true);
         assert!(field.done() && !field.pace.chatty && field.surrounding);
+    }
+
+    #[test]
+    fn hidden_text_is_a_password() {
+        let mut field = Field {
+            pending: activation("", true),
+            ..Field::default()
+        };
+        assert!(field.done() && !field.secret);
+        for (text, secret) in [("●", true), ("●●", true), ("• d", false), ("dầu", false)]
+        {
+            let end = text.len() as u32;
+            field.pending.text = Some((text.into(), end, end));
+            assert!(field.done());
+            assert_eq!(field.secret, secret, "{text}");
+        }
     }
 
     #[test]

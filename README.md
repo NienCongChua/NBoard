@@ -409,9 +409,9 @@ Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ 
 
 Ứng dụng GTK thường dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
 
-**Dịch vụ trợ năng AT-SPI.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK 3 (3.24.33 của Ubuntu 22.04 và 3.24.34) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ AT-SPI của hệ thống để sửa được từ cũ sau khi bấm chuột và để giữ nguyên phím trong ô mật khẩu. Dịch vụ này nằm trong gói `at-spi2-core` và thường có sẵn trên máy để bàn.
+**Dịch vụ trợ năng AT-SPI.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ AT-SPI của hệ thống để sửa được từ cũ sau khi bấm chuột và để giữ nguyên phím trong ô mật khẩu. Dịch vụ này nằm trong gói `at-spi2-core` và thường có sẵn trên máy để bàn. `nboard doctor` cho biết nếu thiếu.
 
-Nếu thiếu dịch vụ, hoặc ứng dụng tắt trợ năng (`NO_AT_BRIDGE=1`), NBoard vẫn gõ được từ mới, nhưng phím dấu gõ vào từ cũ được ghi nguyên dạng và **ô mật khẩu của các bản GTK trên có thể bị bỏ dấu**. GTK 4.6.2 cũng vậy, kể cả khi có dịch vụ. Khi đó hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu, hoặc với ứng dụng GTK 3, mở bằng `~/.local/bin/nboard run TÊN_CHƯƠNG_TRÌNH`.
+Nếu thiếu dịch vụ, hoặc ứng dụng tắt trợ năng (`NO_AT_BRIDGE=1`), NBoard vẫn gõ được từ mới, nhưng phím dấu gõ vào từ cũ được ghi nguyên dạng và **ô mật khẩu của các bản GTK trên có thể bị bỏ dấu**. Khi đó hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu, hoặc với ứng dụng GTK 3, mở bằng `~/.local/bin/nboard run TÊN_CHƯƠNG_TRÌNH`. Với GTK 4.6.2, ô chỉ ẩn chữ mà không khai là ô mật khẩu thì không cách nào nhận ra được, nên cũng cần Ctrl+Space.
 
 </details>
 
