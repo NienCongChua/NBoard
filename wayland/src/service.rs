@@ -5,6 +5,7 @@
 //! it loads the module of NBoard, which `org.gtk.Settings` can ask it to.
 use super::gio::{Bus, Gio, Object, Value, P};
 use std::ffi::{c_int, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -94,9 +95,6 @@ pub fn start() {
         .name("nboard-service".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            if mute_gtk() {
-                offer_module();
-            }
             let Some(session) = session() else { return };
             // Installed systems use D-Bus activation, even before the
             // keyboard starts. A standalone build may need to start it here.
@@ -111,19 +109,51 @@ pub fn start() {
                         .stderr(Stdio::null())
                         .spawn()
                     {
+                        // It offers the module once it is ready.
                         let _ = child.wait();
                     }
                 }
+            } else if mute_gtk() {
+                offer_module();
             }
         });
 }
 
+fn system_dirs() -> Vec<PathBuf> {
+    let dirs = std::env::var_os("XDG_DATA_DIRS").filter(|dirs| !dirs.is_empty());
+    let dirs = dirs.unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&dirs).collect()
+}
+
+/// The program that a package of the system starts as this service.
+fn launcher(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().filter(|dir| dir.is_absolute()).find_map(|dir| {
+        let file = dir.join("dbus-1/services/org.a11y.Bus.service");
+        let text = std::fs::read_to_string(file).ok()?;
+        let line = text.lines().find_map(|line| line.strip_prefix("Exec="))?;
+        let program = PathBuf::from(line.split_whitespace().next()?);
+        (program.is_absolute() && !same_program(&program) && program.is_file()).then_some(program)
+    })
+}
+
+/// An update leaves the old one running: "... (deleted)".
+fn same_program(other: &Path) -> bool {
+    let name = |path: &Path| {
+        let path = path.to_string_lossy();
+        path.strip_suffix(" (deleted)").unwrap_or(&path).to_owned()
+    };
+    std::env::current_exe().is_ok_and(|own| name(&own) == name(other))
+}
+
 /// Connections belong to the login session, independent of the keyboard.
 pub fn run() {
-    let Some(session) = session() else { return };
-    if mute_gtk() {
-        offer_module();
+    // The file that starts this hides one of the system. at-spi2-core may
+    // have been installed since then, and is the better service.
+    if let Some(program) = launcher(&system_dirs()) {
+        use std::os::unix::process::CommandExt;
+        let _ = Command::new(program).exec();
     }
+    let Some(session) = session() else { return };
     let monitor = std::thread::Builder::new().spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
         if session
@@ -258,6 +288,10 @@ unsafe fn serve() -> Option<()> {
         let _ = std::fs::remove_file(path);
         return None;
     }
+    // Its first step is to look for this service.
+    if mute_gtk() {
+        offer_module();
+    }
     loop {
         (gio.iterate)(context, 1);
     }
@@ -347,7 +381,7 @@ unsafe extern "C" fn called(connection: P, msg: P, incoming: c_int, id: P) -> P 
         let exe = peer
             .peer()
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
-        if exe.is_some() && exe == std::env::current_exe().ok() {
+        if exe.is_some_and(|exe| same_program(&exe)) {
             if let Some(programs) = programs() {
                 if let Some((root, _)) =
                     programs.list().iter_mut().find(|(obj, _)| obj.name == name)
@@ -462,6 +496,28 @@ mod tests {
         // 3.24.33 and 3.24.34, as in the module itself.
         assert!(mute("libgtk-3.so.0.2404.29") && mute("libgtk-3.so.0.2404.30"));
         assert!(!mute("libgtk-3.so.0.2404.28") && !mute("libgtk-3.so.0.2409.32"));
+    }
+
+    #[test]
+    fn the_service_of_the_system_comes_first() {
+        let own = std::env::current_exe().unwrap();
+        assert!(same_program(&own) && !same_program(Path::new("/bin/sh")));
+        assert!(same_program(Path::new(&format!(
+            "{} (deleted)",
+            own.display()
+        ))));
+        let root = std::env::temp_dir().join(format!("nboard-a11y-{}", std::process::id()));
+        let services = root.join("dbus-1/services");
+        std::fs::create_dir_all(&services).unwrap();
+        let found = |line: &str| {
+            let text = format!("[D-BUS Service]\nName=org.a11y.Bus\n{line}\n");
+            std::fs::write(services.join("org.a11y.Bus.service"), text).unwrap();
+            launcher(&[PathBuf::from("none"), root.clone()])
+        };
+        assert_eq!(found("Exec=/bin/sh -c x"), Some("/bin/sh".into()));
+        assert_eq!(found(&format!("Exec={}", own.display())), None);
+        assert_eq!(found("Exec=/nowhere/launcher"), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

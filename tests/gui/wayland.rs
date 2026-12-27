@@ -209,7 +209,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         extra, measure
     ));
     let mut launch = if paired {
-        let mut cmd = Command::new(home.join("data/nboard-rust/nboard-wayland"));
+        let mut cmd = super::nboard_wayland(home);
         cmd.args(["--v2", "--chromium"]).env_remove("NO_AT_BRIDGE");
         cmd
     } else {

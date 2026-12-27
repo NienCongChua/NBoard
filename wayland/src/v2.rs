@@ -123,6 +123,17 @@ struct Field {
     sure: bool,
     /// Explicit permission for this activation only, never for known secrets.
     opted_in: bool,
+    /// Nobody describes the field, so its own report on the first letter
+    /// has to tell. Firefox sends one when asked, even for a password.
+    telling: bool,
+    /// It did not answer, so keys are passed on as they are.
+    silent: bool,
+    /// What the application last reported, and what it did before this
+    /// field: that can still be on its way.
+    told: String,
+    past: String,
+    /// Its report showed that the text is hidden.
+    veiled: bool,
     first: Option<First>,
     /// The service also told what is behind the caret.
     behind: bool,
@@ -397,6 +408,43 @@ impl Field {
                         .is_some_and(|left| left.chars().count() == self.length)
             })
     }
+    /// The text of a field that otherwise says nothing. It comes late and not
+    /// always, but tells whether the field hides what is typed.
+    fn overhear(&mut self, text: String, at: u32) {
+        if text.is_empty() {
+            if let Some(first) = &mut self.first {
+                first.heard = true;
+            }
+            return;
+        }
+        if text == self.past {
+            return;
+        }
+        if masked(&text) {
+            self.secret = true;
+            self.veiled = true;
+            self.telling = false;
+            self.first = None;
+        } else if self.veiled {
+            self.secret = false;
+            self.veiled = false;
+        }
+        if let Some(first) = self.first.as_mut().filter(|_| self.telling) {
+            first.heard = true;
+            let left = text.get(..at as usize).unwrap_or_default();
+            if left.ends_with(first.typed) {
+                first.shown = true;
+                self.settle();
+            }
+        }
+        self.told = text;
+    }
+    /// It is an ordinary field.
+    fn settle(&mut self) {
+        self.sure = true;
+        self.unsure = false;
+        self.telling = false;
+    }
     // Without either a purpose or a positive answer, even a completely
     // ordinary looking sequence of keys may be a password.
     fn unidentified(&self) -> bool {
@@ -423,6 +471,11 @@ impl Field {
         self.probe = None;
         self.waiting = None;
         self.last_key = Some(Instant::now());
+        if self.telling && !answer.secret && answer.word.is_none() {
+            // The application itself can still tell.
+            return;
+        }
+        self.telling = false;
         self.unsure = answer.unsure && !self.sure;
         let Some((left, right)) = answer.word else {
             self.first = None;
@@ -470,6 +523,10 @@ impl Field {
             self.unsure = false;
             self.sure = false;
             self.opted_in = false;
+            self.telling = false;
+            self.silent = false;
+            self.veiled = false;
+            self.past = std::mem::take(&mut self.told);
             self.first = None;
             self.behind = false;
             self.editor.focus();
@@ -506,7 +563,9 @@ impl Field {
             self.pace.frames = change.terminal;
         }
         if self.pace.chatty {
-            change.text = None;
+            if let Some((text, at, _)) = change.text.take() {
+                self.overhear(text, at);
+            }
         }
         if let Some((text, ..)) = change.text.as_ref().filter(|(s, ..)| !s.is_empty()) {
             self.secret = masked(text);
@@ -684,6 +743,8 @@ struct First {
     /// What it becomes if the field is an ordinary one.
     text: String,
     shown: bool,
+    /// The application answered, whatever it said.
+    heard: bool,
     check: Instant,
     until: Instant,
 }
@@ -1612,12 +1673,27 @@ impl Client {
             return self.flight.is_some();
         }
         if now >= first.until {
+            // A password would have been hidden in the answer by now. Some
+            // pages empty their field as soon as they have the letter.
+            if self.field.telling && first.heard {
+                self.field.settle();
+                if let Some(first) = &mut self.field.first {
+                    first.shown = true;
+                }
+                return self.finding_out();
+            }
+            self.field.silent = self.field.telling;
+            self.field.telling = false;
             self.field.first = None;
             self.field.unsure = false;
             self.field.editor.reset();
             return false;
         }
         if now >= first.check {
+            if self.field.telling {
+                wl_proxy_marshal(self.method, 0, name!(""));
+                wl_proxy_marshal(self.method, 3, self.field.serial);
+            }
             // A new question also replaces one without an answer.
             let id = self.look();
             self.field.probe = id;
@@ -1804,6 +1880,16 @@ impl Client {
                         return;
                     }
                 }
+                let letter = matches!(key, Key::Char(_));
+                if self.field.unidentified() && letter && !self.field.silent {
+                    if super::sway::uses_gtk() {
+                        self.field.unsure = true;
+                        self.field.telling = true;
+                    } else {
+                        // It is none of those that keep it to themselves.
+                        self.field.settle();
+                    }
+                }
                 if self.field.unidentified() {
                     self.field.editor.reset();
                     self.forward(time, code, down);
@@ -1908,6 +1994,7 @@ impl Client {
                         typed,
                         text: action.text,
                         shown: false,
+                        heard: false,
                         check: now,
                         until: now + REPLY_LIMIT,
                     });
@@ -2601,6 +2688,49 @@ mod tests {
     }
 
     #[test]
+    fn a_report_on_the_first_letter_tells_as_well() {
+        let begin = || {
+            let mut field = Field::default();
+            let mute = || Update {
+                activation: Some(true),
+                ..Update::default()
+            };
+            // The name typed in the field before can still be reported.
+            field.pending = mute();
+            assert!(field.done());
+            field.overhear("ad".into(), 2);
+            field.pending = mute();
+            assert!(field.done() && field.unidentified());
+            (field.unsure, field.telling) = (true, true);
+            assert_eq!(field.editor.press(Key::Char('d')).text, "");
+            let now = Instant::now();
+            field.first = Some(First {
+                typed: 'd',
+                text: String::new(),
+                shown: false,
+                heard: false,
+                check: now,
+                until: now,
+            });
+            let mut hear = move |text: &str| {
+                field.pending.text = Some((text.into(), text.len() as u32, text.len() as u32));
+                assert!(field.done() && !field.surrounding);
+                let first = field.first.as_ref().map(|f| (f.shown, f.heard));
+                (first, field.sure, field.secret)
+            };
+            assert_eq!(hear("ad"), (Some((false, false)), false, false));
+            hear
+        };
+        let mut hear = begin();
+        assert_eq!(hear(""), (Some((false, true)), false, false));
+        assert_eq!(hear("d"), (Some((true, true)), true, false));
+        let mut hear = begin();
+        assert_eq!(hear("●"), (None, false, true));
+        assert_eq!(hear("●●"), (None, false, true));
+        assert_eq!(hear("x"), (None, false, false));
+    }
+
+    #[test]
     fn silent_fields_need_positive_identification() {
         let mut field = Field::default();
         field.pending.activation = Some(true);
@@ -2668,6 +2798,7 @@ mod tests {
                 typed: 'w',
                 text: "ư".into(),
                 shown: false,
+                heard: false,
                 check: now,
                 until: now,
             });

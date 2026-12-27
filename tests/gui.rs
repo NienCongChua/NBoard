@@ -448,6 +448,16 @@ const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC
 <allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
 "#;
 
+/// NBoard itself. It must not find the service of this computer if there is
+/// none in the session, while GTK needs its data all the same.
+fn nboard_wayland(home: &std::path::Path) -> Command {
+    let mut command = Command::new(home.join("data/nboard-rust/nboard-wayland"));
+    if env::var_os("NBOARD_TEST_NO_ATSPI").is_some() {
+        command.env("XDG_DATA_DIRS", "/nowhere");
+    }
+    command
+}
+
 fn main() {
     if env::var_os("NBOARD_TEST_CODE_LOAD").is_some() {
         code::load();
@@ -572,7 +582,7 @@ fn main() {
                 fs::write(
                     services.join("org.a11y.Bus.service"),
                     format!(
-                        "[D-BUS Service]\nName=org.a11y.Bus\nExec=\"{}\" --accessibility\n",
+                        "[D-BUS Service]\nName=org.a11y.Bus\nExec=/usr/bin/env XDG_DATA_DIRS=/nowhere \"{}\" --accessibility\n",
                         helper.display()
                     ),
                 )

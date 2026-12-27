@@ -614,7 +614,9 @@ impl Input {
             if self.mute && self.reports && matches!(key, Key::Char(_)) {
                 // Edit directly only within a word that is already there.
                 // The reports may stop at any time in such an application.
-                self.reports = self.editor.left().ends_with(char::is_alphabetic);
+                // A mark of its own is no letter, but part of one.
+                let part = |c: char| c.is_alphabetic() || ('\u{300}'..='\u{36f}').contains(&c);
+                self.reports = self.editor.left().ends_with(part);
             }
             if self.composing() {
                 if self.composer.vim_command(key) || !self.compose(key) {

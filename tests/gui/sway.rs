@@ -72,7 +72,7 @@ pub unsafe fn run(home: &Path) {
     });
     if super::slow::wanted() {
         let _im = Process(
-            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+            super::nboard_wayland(home)
                 .env("WAYLAND_DISPLAY", &display)
                 .spawn()
                 .unwrap(),
@@ -102,7 +102,7 @@ pub unsafe fn run(home: &Path) {
     }
     let start = || {
         Process(
-            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+            super::nboard_wayland(home)
                 .arg("--v2")
                 .env("WAYLAND_DISPLAY", &display)
                 .spawn()
@@ -587,7 +587,9 @@ pub(super) unsafe fn stubborn(window: usize, compositor: &str) {
         for c in "ddaauf ".chars() {
             key(d, c as usize, false);
         }
-        for _ in 0..10 {
+        // The keys wait a moment for the widget to say something.
+        let end = Instant::now() + Duration::from_secs(3);
+        while state.text != "ddaauf " && Instant::now() < end {
             pump();
         }
         assert_eq!(state.text, "ddaauf ");
