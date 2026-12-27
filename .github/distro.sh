@@ -115,7 +115,6 @@ else
     if grep -q '"22.04"' /etc/os-release; then
         echo "== Sway with the direct GTK 3 module, including passwords"
         NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_SWAY_GTK_MODULE=1 cargo test --offline --locked --features gui-tests --test gui
-        export NBOARD_TEST_MUTE_GTK=1
         echo "== Sway with the accessibility service, including passwords"
         NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
         echo "== Sway without the accessibility service, including passwords"

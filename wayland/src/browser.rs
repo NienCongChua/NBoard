@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 pub struct Reader {
     socket: UnixDatagram,
-    gone: bool,
+
     serial: u64,
     /// It belongs to a Chromium that was started here.
     pub chromium: bool,
@@ -41,7 +41,7 @@ const ANY: u8 = 1;
 const FOUND: u8 = 1;
 const SECRET: u8 = 2;
 const UNSURE: u8 = 4;
-const GONE: u8 = 0;
+
 /// Up to 32 characters on either side of the caret.
 const LONGEST: usize = 9 + 128 + 1 + 128;
 
@@ -81,7 +81,7 @@ impl Reader {
             .spawn(move || serve(&peer, pid))?;
         Ok(Self {
             socket,
-            gone: false,
+
             serial: 0,
             chromium,
         })
@@ -89,9 +89,6 @@ impl Reader {
 
     /// Never wait for the service on the input method's own thread.
     pub fn request(&mut self, any: bool) -> Option<u64> {
-        if self.gone {
-            return None;
-        }
         self.serial = self.serial.wrapping_add(1);
         let mut msg = [if any { ANY } else { 0 }; 9];
         msg[..8].copy_from_slice(&self.serial.to_le_bytes());
@@ -107,14 +104,6 @@ impl Reader {
         let mut msg = [0u8; LONGEST + 1];
         match self.socket.recv(&mut msg) {
             Ok(0) => Reply::Closed,
-            Ok(1) if msg[0] == GONE => {
-                self.gone = true;
-                // Nobody has to wait for the rest of the time.
-                Reply::Context(Answer {
-                    serial: self.serial,
-                    ..Answer::default()
-                })
-            }
             Ok(n) => context(&msg[..n]).map_or(Reply::Ignore, Reply::Context),
             Err(_) => Reply::Ignore,
         }
@@ -151,12 +140,19 @@ fn serve(peer: &UnixDatagram, pid: Option<u32>) {
         let _ = peer.set_nonblocking(true);
         while let Ok(9) = peer.recv(&mut msg) {}
         let _ = peer.set_nonblocking(false);
+        if service.as_ref().is_some_and(|s| match &s.source {
+            Source::Registry(bus) | Source::Helper(bus) => bus.closed(),
+            Source::Here(_) => false,
+        }) {
+            service = None;
+        }
         if service.is_none() {
             service = unsafe { Service::open() };
         }
         let Some(known) = &mut service else {
-            let _ = peer.send(&[GONE]);
-            return;
+            msg[8] = 0;
+            let _ = peer.send(&msg);
+            continue;
         };
         let found = known.look(if msg[8] == ANY { None } else { pid });
         let mut packet = msg[..8].to_vec();
@@ -205,6 +201,7 @@ struct Focus {
 /// Where programs describe themselves.
 enum Source {
     Registry(Bus),
+    Helper(Bus),
     /// Without such a service on the computer they are connected to NBoard.
     Here(&'static Programs),
 }
@@ -223,6 +220,22 @@ const SHOWN: u32 = 1 << 25 | 1 << 30;
 const PASSWORD: u32 = 40;
 const HOLE: char = '\u{fffc}';
 
+pub fn local_word(programs: &'static Programs, pid: Option<u32>) -> (u8, String, String) {
+    let mut service = Service {
+        source: Source::Here(programs),
+        until: Instant::now(),
+    };
+    match service.look(pid) {
+        Found::Nothing => (0, String::new(), String::new()),
+        Found::Secret => (SECRET, String::new(), String::new()),
+        Found::Word(word) => (
+            FOUND | if word.unsure { UNSURE } else { 0 },
+            word.left,
+            word.right,
+        ),
+    }
+}
+
 impl Service {
     unsafe fn open() -> Option<Self> {
         let source = match service::programs() {
@@ -232,7 +245,13 @@ impl Service {
                 let launcher = Object::new("org.a11y.Bus", "/org/a11y/bus");
                 let method = "org.a11y.Bus.GetAddress";
                 let address = Bus::session(gio)?.call(&launcher, method, "()", 3000)?;
-                Source::Registry(Bus::open(&address.at(0)?.text()?, gio)?)
+                let address = address.at(0)?.text()?;
+                let bus = Bus::open(&address, gio)?;
+                if address.contains("/nboard-accessibility-") {
+                    Source::Helper(bus)
+                } else {
+                    Source::Registry(bus)
+                }
             }
         };
         Some(Self {
@@ -243,6 +262,7 @@ impl Service {
 
     fn call(&self, to: &Object, method: &str, args: &str, ms: i32) -> Option<Value> {
         match &self.source {
+            Source::Helper(_) => None,
             Source::Registry(bus) => bus.call(to, method, args, ms),
             Source::Here(programs) => programs.call(to, method, args, ms),
         }
@@ -255,6 +275,7 @@ impl Service {
     }
     fn programs(&self) -> Vec<Object> {
         match &self.source {
+            Source::Helper(_) => Vec::new(),
             Source::Registry(_) => {
                 let root = "/org/a11y/atspi/accessible/root";
                 let root = Object::new("org.a11y.atspi.Registry", root);
@@ -332,6 +353,27 @@ impl Service {
     /// Whether the field in the active window is for a password, and else
     /// the word at its caret.
     fn look(&mut self, pid: Option<u32>) -> Found {
+        if let Source::Helper(bus) = &self.source {
+            let dest = Object::new("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
+            let args = format!("(uint32 {},)", pid.unwrap_or_default());
+            let Some(reply) = bus.call(&dest, "org.a11y.atspi.Registry.NBoardWord", &args, 450)
+            else {
+                return Found::Nothing;
+            };
+            let flags = reply.at(0).and_then(|v| v.uint()).unwrap_or_default() as u8;
+            if flags & SECRET != 0 {
+                return Found::Secret;
+            }
+            if flags & FOUND == 0 {
+                return Found::Nothing;
+            }
+            let text = |i| reply.at(i).and_then(|v| v.text()).unwrap_or_default();
+            return Found::Word(Word {
+                left: text(1),
+                right: text(2),
+                unsure: flags & UNSURE != 0,
+            });
+        }
         self.until = Instant::now() + Duration::from_millis(400);
         let this = &*self;
         let programs = this.programs().into_iter();

@@ -263,9 +263,8 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     // Without a report from the field the keys Backspace and Delete correct
     // it. What they do to marks of their own depends on the application.
     let words = ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"];
-    let marks = env::var_os("NBOARD_TEST_MUTE_GTK").is_none();
     if matches!(compositor, "Sway" | "KWin") {
-        for word in &words[..1 + usize::from(marks)] {
+        for word in &words {
             gtk_entry_set_text(field, CString::new(*word).unwrap().as_ptr());
             gtk_editable_set_position(field, 4);
             settle();

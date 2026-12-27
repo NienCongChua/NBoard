@@ -77,6 +77,25 @@ impl Layout {
         let data = self.base.parent().unwrap_or(&self.home);
         data.join("dbus-1/services").join(PORTAL)
     }
+    /// Only advertise the fallback on wlroots installations without a
+    /// system launcher. Never replace a file belonging to another package.
+    fn accessibility(&self, enable: bool) -> io::Result<()> {
+        let file = self.portal().with_file_name("org.a11y.Bus.service");
+        let program = self.base.join("nboard-wayland");
+        if file.symlink_metadata().is_ok() && !Self::own(&file) {
+            return Ok(());
+        }
+        if enable && program.is_file() {
+            let text = format!(
+                "{MANAGED}[D-BUS Service]\nName=org.a11y.Bus\nExec=\"{}\" --accessibility\n",
+                program.display()
+            );
+            write(&file, text.as_bytes(), 0o644)?;
+        } else if Self::own(&file) {
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
     fn set_portal(&self) -> io::Result<()> {
         let program = self.base.join("nboard-qt");
         let file = self.portal();
@@ -98,7 +117,7 @@ impl Layout {
             program.display().to_string().replace('%', "%%")
         );
         write(&self.portal_start(), entry.as_bytes(), 0o644)?;
-        self.stop_portal();
+        self.stop_helper("nboard-qt", "--portal");
         if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
             // It leaves at once where another service has the name.
             let null = std::process::Stdio::null;
@@ -115,9 +134,9 @@ impl Layout {
     fn portal_start(&self) -> PathBuf {
         self.config().join("autostart/nboard-portal.desktop")
     }
-    fn stop_portal(&self) {
-        let program = self.base.join("nboard-qt").display().to_string();
-        let command = format!("{program}\0--portal\0");
+    fn stop_helper(&self, name: &str, option: &str) {
+        let program = self.base.join(name).display().to_string();
+        let command = format!("{program}\0{option}\0");
         for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let same = fs::read(process.path().join("cmdline"));
             if same.is_ok_and(|line| line == command.as_bytes()) {
@@ -133,7 +152,7 @@ impl Layout {
                 fs::remove_file(file)?;
             }
         }
-        self.stop_portal();
+        self.stop_helper("nboard-qt", "--portal");
         Ok(())
     }
     fn kwin_before(&self) -> PathBuf {
@@ -323,12 +342,22 @@ impl Layout {
             println!("KDE Plasma (Wayland): NBoard is the virtual keyboard.");
         }
         self.set_compositors();
+        let dirs = env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+        let installed = env::split_paths(&dirs)
+            .chain([
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ])
+            .any(|d| d.is_absolute() && d.join("dbus-1/services/org.a11y.Bus.service").exists());
+        self.accessibility(!installed && self.compositors().next().is_some())?;
         self.set_portal()?;
         Ok(())
     }
     pub(super) fn unset_desktops(&self) -> io::Result<()> {
         self.unset_gnome()?;
         self.unset_compositors()?;
+        self.accessibility(false)?;
+        self.stop_helper("nboard-wayland", "--accessibility");
         self.unset_portal()?;
         self.unset_kwin()
     }
@@ -372,6 +401,19 @@ mod tests {
         fs::write(&file, "[Service]\nExecStart=/usr/bin/ibus-daemon\n").unwrap();
         assert!(!Layout::own(&file));
         assert!(!Layout::own(&root.join("none")));
+        fs::create_dir_all(&l.base).unwrap();
+        fs::write(l.base.join("nboard-wayland"), "").unwrap();
+        let service = l.portal().with_file_name("org.a11y.Bus.service");
+        l.accessibility(true).unwrap();
+        assert!(fs::read_to_string(&service)
+            .unwrap()
+            .contains("nboard-wayland\" --accessibility"));
+        l.accessibility(false).unwrap();
+        assert!(!service.exists());
+        fs::write(&service, "other").unwrap();
+        l.accessibility(true).unwrap();
+        l.accessibility(false).unwrap();
+        assert_eq!(fs::read_to_string(service).unwrap(), "other");
         fs::remove_dir_all(&root).unwrap();
     }
 }

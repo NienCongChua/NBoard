@@ -206,7 +206,7 @@ impl Editor {
     pub fn press_backspace_client(&mut self, key: Key) -> Action {
         self.press_inner(key, By::Backspace).0
     }
-    /// The same for a client that is sent Delete, too: how many characters to
+    /// The same for a client that is sent Delete, too: how many graphemes to
     /// erase behind the caret.
     #[allow(dead_code)]
     pub fn press_delete_client(&mut self, key: Key) -> (Action, usize) {
@@ -396,9 +396,10 @@ mod tests {
             ("d", "ầu", 'd', 1, 0, "đ", false),
             ("tiê", "ng", 's', 1, 0, "ế", false),
             ("ti", "", 's', 1, 0, "í", false),
-            // Marks of their own: how many keys erase them is not known.
-            ("ti", "e\u{302}\u{301}ng", 'f', 0, 0, "", true),
-            ("ho\u{301}", "a", 'f', 0, 0, "", true),
+            // Delete takes the whole grapheme. Never split one.
+            ("ti", "e\u{302}\u{301}ng", 'f', 0, 1, "ề", false),
+            ("tie", "\u{302}\u{301}ng", 'f', 0, 0, "", true),
+            ("ho\u{301}", "a", 'f', 2, 0, "ò", false),
         ] {
             let mut editor = Editor::default();
             editor.refresh_word(left, right);

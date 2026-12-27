@@ -395,6 +395,12 @@ impl Field {
                         .is_some_and(|left| left.chars().count() == self.length)
             })
     }
+    // Without either a purpose or a positive answer, even a completely
+    // ordinary looking sequence of keys may be a password.
+    fn unidentified(&self) -> bool {
+        self.pace.chatty && !self.terminal && !self.direct && !self.sure && !self.unsure
+    }
+
     /// What the accessibility service said. An answer to an earlier question
     /// must never reach a new field.
     fn learn(&mut self, answer: Answer) {
@@ -681,6 +687,7 @@ enum Event {
 
 const TERMINAL: u32 = 13;
 const BACKSPACE: u32 = 14;
+const LEFT: u32 = 105;
 const DELETE: u32 = 111;
 /// So many edits in a row may stay unconfirmed.
 const STRIKES: u8 = 3;
@@ -1687,7 +1694,10 @@ impl Client {
                 self.forward(time, code, down);
                 return;
             }
-            if self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
+            if self.field.disabled
+                && !self.field.unidentified()
+                && !(0xffe1..=0xffee).contains(&sym)
+            {
                 self.field.aside.key(Key::from_sym(sym, flags));
             }
             if !self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
@@ -1773,6 +1783,11 @@ impl Client {
                         return;
                     }
                 }
+                if self.field.unidentified() {
+                    self.field.editor.reset();
+                    self.forward(time, code, down);
+                    return;
+                }
                 if (paused || self.field.stale)
                     && self.field.surrounding
                     && !self.field.selecting
@@ -1843,7 +1858,7 @@ impl Client {
                     return;
                 }
                 let left = self.field.editor.left();
-                let from = left.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
+                let from = left.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
                 self.field.before = left[from..].to_owned();
                 let deletes = self.erases(BACKSPACE) && self.erases(DELETE);
                 let field = &mut self.field;
@@ -1938,7 +1953,28 @@ impl Client {
                             self.forward(time, code, down);
                             return;
                         }
-                        self.erase(time, BACKSPACE, action.count);
+                        // Backspace may peel off just one mark. Move to the
+                        // start and Delete whole clusters in that case.
+                        let steps = self
+                            .field
+                            .before
+                            .len()
+                            .checked_sub(action.bytes)
+                            .and_then(|start| self.field.before.get(start..))
+                            .and_then(nboard::vietnamese_steps);
+                        if self.field.behind && steps != Some(action.count) {
+                            let Some(steps) = steps
+                                .filter(|_| deletes && self.layout.key(LEFT) == Some((0xff51, 0)))
+                            else {
+                                self.field.editor.reset();
+                                self.forward(time, code, down);
+                                return;
+                            };
+                            self.erase(time, LEFT, steps);
+                            after += steps;
+                        } else {
+                            self.erase(time, BACKSPACE, action.count);
+                        }
                         self.erase(time, DELETE, after);
                         after = 0;
                     }
@@ -2541,6 +2577,28 @@ mod tests {
         assert_eq!(client.deadline(), Some(now));
         client.field.surrounding = false;
         assert_eq!(client.deadline(), Some(until));
+    }
+
+    #[test]
+    fn silent_fields_need_positive_identification() {
+        let mut field = Field::default();
+        field.pending.activation = Some(true);
+        assert!(field.done() && field.unidentified());
+        field.probe = Some(1);
+        field.learn(Answer {
+            serial: 1,
+            ..Answer::default()
+        });
+        assert!(field.unidentified());
+        field.probe = Some(2);
+        field.learn(Answer {
+            serial: 2,
+            word: Some(Default::default()),
+            ..Answer::default()
+        });
+        assert!(!field.unidentified());
+        field.pending.activation = Some(true);
+        assert!(field.done() && field.unidentified());
     }
 
     #[test]

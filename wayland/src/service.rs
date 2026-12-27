@@ -5,8 +5,10 @@
 //! it loads the module of NBoard, which `org.gtk.Settings` can ask it to.
 use super::gio::{Bus, Gio, Object, Value, P};
 use std::ffi::{c_int, CStr, CString};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 /// The programs that are connected, by the names they were given.
 pub struct Programs(Mutex<Vec<(Object, Bus)>>);
@@ -38,7 +40,11 @@ impl Programs {
         list
     }
     pub fn roots(&self) -> Vec<Object> {
-        self.list().iter().map(|(root, _)| root.clone()).collect()
+        self.list()
+            .iter()
+            .filter(|(root, _)| !root.path.is_empty())
+            .map(|(root, _)| root.clone())
+            .collect()
     }
     fn with<T>(&self, name: &str, f: impl FnOnce(&Bus) -> T) -> Option<T> {
         // Another program can come or go while this one thinks.
@@ -93,8 +99,46 @@ pub fn start() {
             if mute_gtk() {
                 offer_module();
             }
-            unsafe { serve() };
+            let Some(session) = session() else { return };
+            // Installed systems use D-Bus activation, even before the
+            // keyboard starts. A standalone build may need to start it here.
+            if !session.startable("org.a11y.Bus") && !session.running() {
+                if let Ok(exe) = std::env::current_exe() {
+                    use std::os::unix::process::CommandExt;
+                    if let Ok(mut child) = Command::new(exe)
+                        .arg("--accessibility")
+                        .process_group(0)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let _ = child.wait();
+                    }
+                }
+            }
         });
+}
+
+/// Connections belong to the login session, independent of the keyboard.
+pub fn run() {
+    let Some(session) = session() else { return };
+    if mute_gtk() {
+        offer_module();
+    }
+    let _ = std::thread::Builder::new().spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if session
+            .bus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed()
+        {
+            let _ = std::fs::remove_file(&session.socket);
+            std::process::exit(0);
+        }
+    });
+    unsafe { serve() };
 }
 
 /// GTK 3 programs load the module from now on.
@@ -132,10 +176,11 @@ fn session() -> Option<&'static Session> {
     }
     let gio = unsafe { Gio::load() }?;
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
-    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-    let display = display.rsplit('/').next().unwrap_or_default();
+    if !runtime.starts_with('/') {
+        return None;
+    }
     // Only the user can get there.
-    let socket = format!("{runtime}/nboard-accessibility-{display}");
+    let socket = format!("{runtime}/nboard-accessibility-{}", std::process::id());
     let _ = SESSION.set(Session {
         gio,
         bus: Mutex::new(Bus::session(gio)?),
@@ -150,6 +195,16 @@ fn session() -> Option<&'static Session> {
 }
 
 impl Session {
+    fn running(&self) -> bool {
+        let conn = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
+        conn.call(
+            &bus(),
+            "org.freedesktop.DBus.GetNameOwner",
+            "('org.a11y.Bus',)",
+            1000,
+        )
+        .is_some()
+    }
     fn startable(&self, name: &str) -> bool {
         let method = "org.freedesktop.DBus.ListActivatableNames";
         let bus_name = bus();
@@ -177,11 +232,10 @@ unsafe fn serve() -> Option<()> {
     let session = session()?;
     // What does not fit is no socket.
     let path = &session.socket;
-    if !path.starts_with('/') || path.len() > 107 || session.startable("org.a11y.Bus") {
+    if !path.starts_with('/') || path.len() > 107 {
         return None;
     }
-    // What another copy left behind. Only one runs for each display.
-    let _ = std::fs::remove_file(path);
+
     let gio = session.gio;
     let none = std::ptr::null_mut;
     let address = CString::new(session.address.as_str()).ok()?;
@@ -283,6 +337,45 @@ unsafe extern "C" fn called(connection: P, msg: P, incoming: c_int, id: P) -> P 
         return msg;
     }
     let name = format!(":1.{}", id as usize);
+    // GIO runs all filters on one worker. Querying the applications from
+    // that worker would block their replies. Only our own reader can ask.
+    let member = (gio.member)(msg);
+    if !member.is_null() && CStr::from_ptr(member).to_bytes() == b"NBoardWord" {
+        let peer = Bus::keep(connection, gio);
+        let exe = peer
+            .peer()
+            .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
+        if exe.is_some() && exe == std::env::current_exe().ok() {
+            if let Some(programs) = programs() {
+                if let Some((root, _)) =
+                    programs.list().iter_mut().find(|(obj, _)| obj.name == name)
+                {
+                    root.path.clear();
+                }
+            }
+            let owned = msg as usize;
+            if std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let msg = owned as P;
+                    answer(gio, peer.raw(), msg, |call| {
+                        let pid = call.body?.at(0)?.uint()?;
+                        let (flags, left, right) =
+                            super::browser::local_word(programs()?, (pid != 0).then_some(pid));
+                        Some(format!(
+                            "(uint32 {flags}, {}, {})",
+                            quoted(&left),
+                            quoted(&right)
+                        ))
+                    });
+                    (gio.drop)(msg);
+                })
+                .is_ok()
+            {
+                return std::ptr::null_mut();
+            }
+        }
+    }
     answer(gio, connection, msg, |call| match call.member {
         b"Hello" => Some(format!("('{name}',)")),
         b"AddMatch" | b"RemoveMatch" => Some("()".into()),

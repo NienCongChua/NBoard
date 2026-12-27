@@ -204,6 +204,13 @@ pub fn correction_suffix(input: &str) -> &str {
     &input[..end.unwrap_or(input.len())]
 }
 
+/// Count cursor steps in an already validated Vietnamese deletion range.
+/// A leading mark would belong to a letter outside that range.
+pub fn vietnamese_steps(text: &str) -> Option<usize> {
+    (!text.starts_with(correction::combining))
+        .then(|| text.chars().filter(|c| !correction::combining(*c)).count())
+}
+
 impl Session {
     /// A session with its own settings instead of those of the process.
     pub fn with(settings: Arc<Settings>) -> Self {
