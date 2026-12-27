@@ -146,7 +146,9 @@ pub(super) unsafe fn kwin(home: &Path) {
         super::slow::firefox(home, window, display);
         return;
     }
-    browser(home, window, display, 3);
+    if env::var_os("NBOARD_TEST_GTK_ONLY").is_none() {
+        browser(home, window, display, 3);
+    }
     env::set_var("WAYLAND_DISPLAY", display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
@@ -179,7 +181,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         concat!(
             "<style>body{margin:0}input{position:absolute;left:0;top:0;width:780px;height:150px;",
             "font:24px monospace;padding:0;border:none}input[id=g]{top:160px}input[id=p]{top:320px}</style>",
-            "<input id=g value='xin d%E1%BA%A7u cu%E1%BB%91i'>"
+            "<input id=g value='xin dầu cuối'>"
         )
     } else {
         ""
@@ -190,9 +192,9 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
     } else {
         ""
     };
-    let url = format!(
+    let url = chromium::local_page(format!(
         concat!(
-            "data:text/html;charset=utf-8,",
+            "<!doctype html><meta charset=utf-8>",
             "<input autofocus id=f>{}<input type=password id=p>",
             "<script>const tag='NB-'+'FIXTURE[';let report=()=>console.log(tag+f.value+']');",
             "f.oninput=window.onload=report;",
@@ -205,7 +207,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             "p.oninput=()=>{{if(p.value==='ddaauf')console.log(tag+'protected]')}}</script>{}"
         ),
         extra, measure
-    );
+    ));
     let mut launch = if paired {
         let mut cmd = Command::new(home.join("data/nboard-rust/nboard-wayland"));
         cmd.args(["--v2", "--chromium"]).env_remove("NO_AT_BRIDGE");
@@ -226,7 +228,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
             .env("GDK_BACKEND", "wayland")
             .args([
                 "--disable-background-networking",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--disable-sync",
                 "--disable-extensions",
                 "--no-first-run",

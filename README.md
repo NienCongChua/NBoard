@@ -382,6 +382,8 @@ Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được
 
 NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như một số terminal, NBoard soạn tạm và ứng dụng có thể gạch chân từ đang gõ. Ô mật khẩu giữ nguyên phím.
 
+Trên các trình quản lý cửa sổ này, vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho biết chữ trong ô, cũng không cho biết đó có phải ô mật khẩu hay không. NBoard vẫn gõ được từ mới, nhưng không sửa dấu được từ cũ sau khi bấm chuột vào giữa từ, và **ô mật khẩu cũng bị bỏ dấu**. Hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu trong các ứng dụng đó.
+
 </details>
 
 <details>
@@ -467,7 +469,7 @@ make stress       # kiểm thử tải của lõi
 make bench        # đo thời gian xử lý mỗi phím
 ~~~
 
-Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và không đụng tới phiên đang dùng. Chúng cần GTK 3, libX11, libXtst, xvfb-run, xauth, dbus-run-session, xwininfo và xclip.
+Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và không đụng tới phiên đang dùng. Bài Chromium phục vụ trang thử qua HTTP trên 127.0.0.1 với cổng tạm để chạy được cả khi trình duyệt chặn đường dẫn tệp. Chúng cần GTK 3, libX11, libXtst, xvfb-run, xauth, dbus-run-session, xwininfo và xclip.
 
 | Lệnh | Phạm vi |
 | --- | --- |
@@ -476,6 +478,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |
+| `NBOARD_TEST_ELECTRON=/đường/dẫn/electron make browser-plain` | Ô nhập trong cửa sổ Electron riêng, gồm gõ dồn và sửa dấu |
 | `make typing-test` | Trang tự xóa ô sau dấu cách, từ 0 đến 120 ms mỗi phím |
 | `make browser-suggest` | Chromium: ô `contenteditable` và ô tìm kiếm có gợi ý |
 | `make firefox` | Firefox, gồm trang treo 145 ms và sửa dấu giữa từ |
@@ -483,13 +486,17 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | `make office` | LibreOffice Writer: phím đến dồn, Backspace, AutoCorrect |
 | `make webkit` | WebKitGTK 6 trên GTK 4 |
 | `make code-test` | VS Code với hồ sơ tạm |
+| `make code-stall` | Tạm dừng tiến trình hiển thị của VS Code trong hồ sơ thử riêng 900 hoặc 1.150 ms. Dùng `NBOARD_TEST_CODE_BIN` để chỉ đường dẫn chương trình |
 | `make code-suggest` | VS Code khi danh sách gợi ý từ đang mở |
 | `make wayland`, `make kwin`, `make sway`, `make gnome` | Phiên Wayland lồng trong X11 |
+| `NBOARD_TEST_GTK_ONLY=1 make gnome`, `NBOARD_TEST_GTK_ONLY=1 make kwin` | Chỉ thử GTK trên GNOME Shell và KWin. Thêm `NBOARD_TEST_LATENCY=1` để đo độ trễ |
 | `make compositors` | `nboard default` và `rollback` trong Sway, labwc, river và niri, bỏ qua chương trình chưa cài |
-| `make slow-firefox` | Firefox với trang chậm tới 120 ms mỗi phím trên Sway và KWin, gồm Tab sang ô mật khẩu |
+| `make slow-firefox` | Firefox với trang chậm tới 120 ms mỗi phím trên Sway, GNOME và KWin, gồm Tab sang ô mật khẩu |
+| `NBOARD_TEST_SWAY_NO_BROWSER=1 make sway` | Thử GTK trên Sway khi máy thiếu Chromium. Thêm `NBOARD_TEST_LATENCY=1` để đo độ trễ gõ trong ô GTK |
 | `make sway-stall` | Sway khi chính trình quản lý cửa sổ bị khựng |
 | `make sway-browser` | Chromium trong Sway |
 | `make portal` | GTK 3 qua cổng IBus như trong Flatpak, và qua dịch vụ dành cho Qt, kể cả ở vị trí mà Snap truy cập được |
+| `NBOARD_TEST_FLATPAK=1 make integration` | Chạy GTK trong sandbox `flatpak build` dùng SDK từ /usr và cổng IBus. Cần Flatpak, GTK 3 và ibus-gtk3. Nếu thiếu mô-đun, đặt `NBOARD_TEST_IBUS_LIBS` tới thư mục chứa im-ibus.so và libibus-1.0.so.5 |
 | `make latency` | Đo lúc nội dung ô khớp với phím đã gửi hoặc một phím sau đó, ở cả chế độ tắt và Telex. Báo số mẫu, p50, p95, p99. Để chỉ đo Chromium X11, chạy `NBOARD_TEST_LATENCY=1 make browser` |
 | `make dictionary` | Đối chiếu danh sách từ tiếng Anh cục bộ |
 

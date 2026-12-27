@@ -390,3 +390,25 @@ fn corrections_use_original_scalar_positions_and_keep_neighbors() {
     s.sync("ti", "ếng", true);
     assert_eq!(s.press_range(Key::Char('f')).1, 0);
 }
+
+#[test]
+fn tab_and_language_switch_respect_locks_and_shortcuts() {
+    // Bits 13 and 14 are the keyboard group: a second or third layout.
+    for locks in [0, 2, 16, 18, 32, 1 << 13, 1 << 14 | 2] {
+        assert!(nboard::is_toggle(32, 4 | locks));
+        for modifier in [1, 8, 64, 128, 1 << 26, 1 << 27, 1 << 28] {
+            assert!(!nboard::is_toggle(32, 4 | locks | modifier));
+        }
+        for sym in [0xff09, 0xfe20, 0xff89] {
+            for shift in [0, 1] {
+                let state = locks | shift;
+                assert!(nboard::turn::is_tab((sym, state)));
+                assert_eq!(Key::from_sym(sym, state), Key::Break);
+                for modifier in [4, 8, 64, 128] {
+                    assert!(!nboard::turn::is_tab((sym, state | modifier)));
+                    assert_eq!(Key::from_sym(sym, state | modifier), Key::Cancel);
+                }
+            }
+        }
+    }
+}

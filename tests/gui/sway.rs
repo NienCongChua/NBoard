@@ -106,7 +106,7 @@ pub unsafe fn run(home: &Path) {
         "{other:?}"
     );
     let stall = env::var_os("NBOARD_TEST_SWAY_STALL").is_some();
-    if !stall {
+    if !stall && env::var_os("NBOARD_TEST_SWAY_NO_BROWSER").is_none() {
         browser(home, window, &display, 3);
     }
     env::set_var("WAYLAND_DISPLAY", display);
@@ -227,6 +227,14 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "Masssachusetts", "Massachusetts", 1);
     end();
+    // GTK of Ubuntu 22.04 tells neither the text of a field, needed to correct
+    // a word that was not just typed, nor whether it is for a password.
+    if env::var_os("NBOARD_TEST_MUTE_GTK").is_some() {
+        println!("PASS GTK that does not describe its fields: only new words");
+        gtk_widget_destroy(win);
+        XCloseDisplay(d);
+        return;
+    }
     let original = CString::new("🙂 dầu cuối").unwrap();
     gtk_entry_set_text(field, original.as_ptr());
     gtk_editable_set_position(field, -1);

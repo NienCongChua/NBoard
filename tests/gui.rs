@@ -580,6 +580,19 @@ fn main() {
         cli("uninstall");
         return;
     }
+    if env::var_os("NBOARD_TEST_FLATPAK").is_some() {
+        cli("default");
+        assert!(spawn("xvfb-run".as_ref())
+            .args(["-a", "dbus-run-session", "--", "timeout", "60", "sh", "-c"])
+            .args([include_str!("gui/flatpak.sh"), "sh"])
+            .arg(env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success());
+        cli("uninstall");
+        println!("PASS GTK 3 in a Flatpak build sandbox through the IBus portal");
+        return;
+    }
     if env::var_os("NBOARD_TEST_PORTAL").is_some() {
         // As a program in a sandbox: it only sees the session bus, which
         // has to start NBoard.
