@@ -52,8 +52,12 @@ pub type Filter = unsafe extern "C" fn(P, P, c_int, P) -> P;
 
 impl Gio {
     // The types are those of the fields.
-    #[allow(clippy::missing_transmute_annotations)]
     pub unsafe fn load() -> Option<&'static Self> {
+        static GIO: std::sync::OnceLock<Option<&'static Gio>> = std::sync::OnceLock::new();
+        *GIO.get_or_init(|| Self::resolve())
+    }
+    #[allow(clippy::missing_transmute_annotations)]
+    unsafe fn resolve() -> Option<&'static Self> {
         #[link(name = "dl")]
         extern "C" {
             fn dlopen(file: Str, flags: c_int) -> P;

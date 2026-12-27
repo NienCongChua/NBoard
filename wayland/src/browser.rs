@@ -3,7 +3,7 @@
 //! themselves: Chromium on wlroots, and some versions of GTK. Nothing is
 //! registered there, so it never sends anything about other programs.
 use super::gio::{Bus, Gio, Object, Value};
-use super::service::{self, Programs};
+use super::service::Programs;
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -238,21 +238,16 @@ pub fn local_word(programs: &'static Programs, pid: Option<u32>) -> (u8, String,
 
 impl Service {
     unsafe fn open() -> Option<Self> {
-        let source = match service::programs() {
-            Some(programs) => Source::Here(programs),
-            None => {
-                let gio = Gio::load()?;
-                let launcher = Object::new("org.a11y.Bus", "/org/a11y/bus");
-                let method = "org.a11y.Bus.GetAddress";
-                let address = Bus::session(gio)?.call(&launcher, method, "()", 3000)?;
-                let address = address.at(0)?.text()?;
-                let bus = Bus::open(&address, gio)?;
-                if address.contains("/nboard-accessibility-") {
-                    Source::Helper(bus)
-                } else {
-                    Source::Registry(bus)
-                }
-            }
+        let gio = Gio::load()?;
+        let launcher = Object::new("org.a11y.Bus", "/org/a11y/bus");
+        let method = "org.a11y.Bus.GetAddress";
+        let address = Bus::session(gio)?.call(&launcher, method, "()", 3000)?;
+        let address = address.at(0)?.text()?;
+        let bus = Bus::open(&address, gio)?;
+        let source = if address.contains("/nboard-accessibility-") {
+            Source::Helper(bus)
+        } else {
+            Source::Registry(bus)
         };
         Some(Self {
             source,
@@ -291,8 +286,10 @@ impl Service {
             .filter_map(|child| Object::from(&child))
     }
     fn pid(&self, of: &Object) -> Option<u32> {
-        let Source::Registry(bus) = &self.source else {
-            return service::programs()?.pid(&of.name);
+        let bus = match &self.source {
+            Source::Here(programs) => return programs.pid(&of.name),
+            Source::Registry(bus) => bus,
+            Source::Helper(_) => return None,
         };
         let method = "org.freedesktop.DBus.GetConnectionUnixProcessID";
         let args = format!("('{}',)", of.name);

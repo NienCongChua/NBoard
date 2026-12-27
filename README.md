@@ -411,11 +411,11 @@ Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ 
 
 **Ô nhập không tự mô tả.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ trợ năng AT-SPI để sửa được từ cũ, cả khi con trỏ ở giữa từ, và để giữ nguyên phím trong ô mật khẩu.
 
-- Máy không có gói `at-spi2-core`: NBoard tự làm một dịch vụ nhỏ cho ứng dụng kết nối tới. Chỉ ứng dụng của cùng tài khoản kết nối được, và NBoard không nhận chỗ của dịch vụ có sẵn. Ứng dụng mở trước NBoard, hoặc còn mở khi NBoard khởi động lại, phải mở lại mới được nhận ra.
-- Máy có GTK 3.24.33 hoặc 3.24.34: NBoard mời ứng dụng GTK 3 nạp mô-đun của mình qua tên `org.gtk.Settings` trên D-Bus. Mô-đun này nối ứng dụng vào dịch vụ trợ năng **kể cả khi có `NO_AT_BRIDGE=1`**, vì nếu không thì không có cách nào biết đâu là ô mật khẩu.
-- GTK 4.6.2, ô trống chỉ ẩn chữ mà không khai là ô mật khẩu: chữ đầu tiên được gửi nguyên dạng, và NBoard xem ô có hiện nó ra không rồi mới bỏ dấu. Việc này mất chưa đến một phần mười giây.
-
-Ứng dụng chạy trong hộp cát không nạp được mô-đun trên. Nếu nó vừa dùng một bản GTK này vừa tắt trợ năng, hãy bấm Ctrl+Space trước khi nhập mật khẩu.
+- Khi máy thiếu `at-spi2-core`, lệnh `nboard default` đăng ký dịch vụ dự phòng với D-Bus cho các trình quản lý cửa sổ trên. Ứng dụng dùng trợ năng có thể khởi chạy dịch vụ trước khi bàn phím NBoard chạy. Dịch vụ chỉ nhận kết nối của cùng tài khoản và giữ kết nối khi bàn phím khởi động lại. Ứng dụng đã bỏ qua trợ năng trước khi cài đặt có thể cần mở lại một lần. Lệnh `nboard rollback` gỡ đăng ký và dừng dịch vụ dự phòng.
+- Trên GTK 3.24.33 và 3.24.34, NBoard dùng `org.gtk.Settings` để đề nghị ứng dụng nạp mô-đun GTK. Mô-đun này kết nối ứng dụng với dịch vụ trợ năng **kể cả khi có `NO_AT_BRIDGE=1`**.
+- Với GTK 4.6.2, nếu ô trống chỉ ẩn chữ mà không khai là ô mật khẩu, NBoard gửi nguyên phím đầu tiên rồi kiểm tra xem chữ có hiện ra không.
+- Nếu ứng dụng không báo loại ô và NBoard cũng không xác minh được qua trợ năng, **NBoard giữ nguyên phím**. Trường hợp này có thể xảy ra khi ứng dụng Flatpak dùng GTK cũ, tắt trợ năng và không nạp được mô-đun của máy. Không cần bấm Ctrl+Space trước khi nhập mật khẩu. Nếu chắc chắn đang ở ô văn bản thường, khi bộ gõ đang bật, bấm **Ctrl+Shift+Space** để gõ tiếng Việt trong ô đó. Quyền này hết khi ứng dụng báo kích hoạt ô lần nữa.
+- Khi đọc được từ qua trợ năng, NBoard sửa được cả chữ có dấu rời (NFD) ở hai bên con trỏ. Cách này cần ứng dụng di chuyển con trỏ và xóa bằng Delete theo từng cụm chữ. Nếu con trỏ nằm giữa chữ cái và dấu của chính nó, NBoard giữ nguyên phím.
 
 </details>
 

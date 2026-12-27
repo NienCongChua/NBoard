@@ -84,13 +84,32 @@ pub unsafe fn run(home: &Path) {
         browser(home, window, &display, 3);
         return;
     }
-    let mut im = Process(
-        Command::new(home.join("data/nboard-rust/nboard-wayland"))
-            .arg("--v2")
-            .env("WAYLAND_DISPLAY", &display)
-            .spawn()
-            .unwrap(),
-    );
+    // Model a sandbox that cannot load host modules and has no AT bridge.
+    if env::var_os("NBOARD_TEST_ISOLATED_GTK").is_some() {
+        assert_eq!(env::var("NO_AT_BRIDGE").unwrap(), "1");
+        fs::remove_file(home.join("data/nboard-rust/gtk/4.0.0/immodules/libim-nboard.so")).unwrap();
+    }
+    let early = env::var_os("NBOARD_TEST_EARLY_GTK").is_some();
+    if early {
+        env::set_var("WAYLAND_DISPLAY", &display);
+        env::set_var("GDK_BACKEND", "wayland");
+        env::set_var("GTK_IM_MODULE", "wayland");
+        env::remove_var("NO_AT_BRIDGE");
+        gtk_init(ptr::null_mut(), ptr::null_mut());
+        for _ in 0..5 {
+            pump();
+        }
+    }
+    let start = || {
+        Process(
+            Command::new(home.join("data/nboard-rust/nboard-wayland"))
+                .arg("--v2")
+                .env("WAYLAND_DISPLAY", &display)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut im = start();
     thread::sleep(Duration::from_millis(200));
     assert!(im.0.try_wait().unwrap().is_none());
     // A second copy must report unavailable, never displace the first.
@@ -109,7 +128,12 @@ pub unsafe fn run(home: &Path) {
     if !stall && env::var_os("NBOARD_TEST_SWAY_NO_BROWSER").is_none() {
         browser(home, window, &display, 3);
     }
-    env::set_var("WAYLAND_DISPLAY", display);
+    if early {
+        drop(im);
+        im = start();
+        thread::sleep(Duration::from_millis(300));
+    }
+    env::set_var("WAYLAND_DISPLAY", &display);
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
@@ -206,6 +230,24 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
         }
     };
     settle();
+    if env::var_os("NBOARD_TEST_ISOLATED_GTK").is_some() {
+        gtk_widget_grab_focus(password);
+        settle();
+        check(password, "ddaauf", "ddaauf", 0);
+        gtk_widget_grab_focus(field);
+        settle();
+        check(field, "ddaauf", "ddaauf", 0);
+        gtk_entry_set_input_purpose(password, 0);
+        gtk_entry_set_text(password, b"\0".as_ptr().cast());
+        gtk_widget_grab_focus(password);
+        settle();
+        check(password, "tieengs", "tieengs", 0);
+        gtk_widget_destroy(win);
+        pump();
+        XCloseDisplay(d);
+        println!("PASS isolated GTK fields preserve raw keys without a toggle");
+        return;
+    }
     if latency::wanted() {
         latency::entry(d, field, &format!("GTK 3 {compositor}"));
         gtk_widget_destroy(win);
@@ -260,13 +302,12 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "d", "🙂 đầu cuối", 0);
     check(field, "s", "🙂 đấu cuối", 0);
-    // Without a report from the field the keys Backspace and Delete correct
-    // it. What they do to marks of their own depends on the application.
+    // Correct a decomposed cluster on either side without losing neighbours.
     let words = ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"];
     if matches!(compositor, "Sway" | "KWin") {
-        for word in &words {
-            gtk_entry_set_text(field, CString::new(*word).unwrap().as_ptr());
-            gtk_editable_set_position(field, 4);
+        for (word, position) in [(words[0], 4), (words[1], 4), (words[1], 7)] {
+            gtk_entry_set_text(field, CString::new(word).unwrap().as_ptr());
+            gtk_editable_set_position(field, position);
             settle();
             check(field, "f", "🙂 tiềng cuối", 0);
         }
@@ -535,6 +576,26 @@ pub(super) unsafe fn stubborn(window: usize, compositor: &str) {
     };
     XSetInputFocus(d, window, 2, 0);
     for _ in 0..5 {
+        pump();
+    }
+    // This widget has no accessible text or role. On old GTK even its
+    // purpose is missing, just as when the sandbox blocks accessibility.
+    if compositor == "Sway"
+        && env::var_os("NBOARD_TEST_MUTE_GTK").is_some()
+        && env::var_os("NBOARD_TEST_SWAY_GTK_MODULE").is_none()
+    {
+        for c in "ddaauf ".chars() {
+            key(d, c as usize, false);
+        }
+        for _ in 0..10 {
+            pump();
+        }
+        assert_eq!(state.text, "ddaauf ");
+        let shift = XKeysymToKeycode(d, 0xffe1);
+        XTestFakeKeyEvent(d, shift.into(), 1, 0);
+        key(d, 32, true);
+        XTestFakeKeyEvent(d, shift.into(), 0, 0);
+        XSync(d, 0);
         pump();
     }
     let want = "tiếng Việt đầu tiên ";

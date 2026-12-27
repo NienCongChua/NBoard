@@ -121,6 +121,8 @@ struct Field {
     /// did not.
     unsure: bool,
     sure: bool,
+    /// Explicit permission for this activation only, never for known secrets.
+    opted_in: bool,
     first: Option<First>,
     /// The service also told what is behind the caret.
     behind: bool,
@@ -398,7 +400,12 @@ impl Field {
     // Without either a purpose or a positive answer, even a completely
     // ordinary looking sequence of keys may be a password.
     fn unidentified(&self) -> bool {
-        self.pace.chatty && !self.terminal && !self.direct && !self.sure && !self.unsure
+        self.pace.chatty
+            && !self.terminal
+            && !self.direct
+            && !self.sure
+            && !self.unsure
+            && !self.opted_in
     }
 
     /// What the accessibility service said. An answer to an earlier question
@@ -462,6 +469,7 @@ impl Field {
             self.looked = None;
             self.unsure = false;
             self.sure = false;
+            self.opted_in = false;
             self.first = None;
             self.behind = false;
             self.editor.focus();
@@ -694,7 +702,7 @@ const STRIKES: u8 = 3;
 /// A terminal has drawn a picture after that, if the computer is not slow.
 const FRAME: Duration = Duration::from_millis(25);
 /// GTK that answers one key several times is done with it after that.
-const QUIET: Duration = Duration::from_millis(12);
+const QUIET: Duration = Duration::from_millis(20);
 const REPLY_LIMIT: Duration = Duration::from_millis(600);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
@@ -1266,14 +1274,21 @@ impl Client {
     }
     /// Until when the next key, if it is text, waits for the caret.
     fn held_back(&self) -> Option<Instant> {
-        let until = self.field.moved.filter(|t| Instant::now() < *t)?;
+        let now = Instant::now();
+        let until = if self.field.unidentified() && self.field.looked.is_none() {
+            // Wait for an initial Ctrl+A or cursor move before reading the field.
+            self.field.pace.until()
+        } else {
+            self.field.moved.filter(|_| self.field.surrounding)
+        }
+        .filter(|t| now < *t)?;
         let Some(Event::Key(_, code, 1)) = self.queue.front() else {
             return None;
         };
         let (sym, flags) = self.layout.key(*code)?;
         let text =
             !(0xffe1..=0xffee).contains(&sym) && matches!(Key::from_sym(sym, flags), Key::Char(_));
-        (text && self.field.surrounding && !self.field.disabled).then_some(until)
+        (text && !self.field.disabled).then_some(until)
     }
     /// Whether the next event is a key that has to wait for `convert`.
     /// A shortcut must not: Ctrl would never come up behind it.
@@ -1653,6 +1668,12 @@ impl Client {
             return;
         }
         if let Some((sym, flags)) = self.layout.key(code) {
+            if sym == 32 && flags == 5 && !self.field.secret && self.field.unidentified() {
+                self.field.opted_in = true;
+                self.field.editor.reset();
+                self.eaten.insert(code);
+                return;
+            }
             if nboard::is_toggle(sym, flags) {
                 self.field.disabled = !self.field.disabled;
                 self.eaten.insert(code);
@@ -1762,9 +1783,9 @@ impl Client {
                 if rested && self.field.lost.take().is_some() {
                     self.field.editor.reset();
                 }
-                if paused
+                if (paused || self.field.unidentified() && self.field.looked.is_none())
                     && !self.field.surrounding
-                    && !self.field.selecting
+                    && (!self.field.selecting || self.field.unidentified())
                     && matches!(key, Key::Char(_) | Key::Backspace)
                 {
                     if let Some(id) = self.look() {
@@ -2597,6 +2618,7 @@ mod tests {
             ..Answer::default()
         });
         assert!(!field.unidentified());
+        field.opted_in = true;
         field.pending.activation = Some(true);
         assert!(field.done() && field.unidentified());
     }

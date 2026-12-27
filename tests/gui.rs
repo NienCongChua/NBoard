@@ -564,7 +564,28 @@ fn main() {
         if env::var_os("NBOARD_TEST_NO_ATSPI").is_some() {
             // Nothing can be started, as on a computer without at-spi2-core.
             let path = home.join("bus.conf");
-            fs::write(&path, BUS).unwrap();
+            let mut config = BUS.to_owned();
+            if env::var_os("NBOARD_TEST_EARLY_GTK").is_some() {
+                let services = home.join("services");
+                fs::create_dir(&services).unwrap();
+                let helper = home.join("data/nboard-rust/nboard-wayland");
+                fs::write(
+                    services.join("org.a11y.Bus.service"),
+                    format!(
+                        "[D-BUS Service]\nName=org.a11y.Bus\nExec=\"{}\" --accessibility\n",
+                        helper.display()
+                    ),
+                )
+                .unwrap();
+                config = config.replace(
+                    "</busconfig>",
+                    &format!(
+                        "<servicedir>{}</servicedir></busconfig>",
+                        services.display()
+                    ),
+                );
+            }
+            fs::write(&path, config).unwrap();
             bus = Some(format!("--config-file={}", path.display()));
         }
         assert!(spawn("xvfb-run".as_ref())

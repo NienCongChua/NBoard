@@ -6,15 +6,13 @@
 use super::gio::{Bus, Gio, Object, Value, P};
 use std::ffi::{c_int, CStr, CString};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// The programs that are connected, by the names they were given.
 pub struct Programs(Mutex<Vec<(Object, Bus)>>);
 static PROGRAMS: OnceLock<Programs> = OnceLock::new();
-/// Not if another service turned out to be there.
-static OWNED: AtomicBool = AtomicBool::new(true);
 static SESSION: OnceLock<Session> = OnceLock::new();
 
 struct Session {
@@ -66,7 +64,7 @@ impl Programs {
 
 /// The programs here, if NBoard is the service they connect to.
 pub fn programs() -> Option<&'static Programs> {
-    PROGRAMS.get().filter(|_| OWNED.load(Relaxed))
+    PROGRAMS.get()
 }
 
 /// The versions of GTK 3 that do not describe a field any other way.
@@ -126,7 +124,7 @@ pub fn run() {
     if mute_gtk() {
         offer_module();
     }
-    let _ = std::thread::Builder::new().spawn(move || loop {
+    let monitor = std::thread::Builder::new().spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
         if session
             .bus
@@ -138,7 +136,9 @@ pub fn run() {
             std::process::exit(0);
         }
     });
-    unsafe { serve() };
+    if monitor.is_ok() {
+        unsafe { serve() };
+    }
 }
 
 /// GTK 3 programs load the module from now on.
@@ -254,7 +254,6 @@ unsafe fn serve() -> Option<()> {
     // Something may have started the service in another way.
     let _ = PROGRAMS.set(Programs(Mutex::default()));
     if !session.own("org.a11y.Bus") {
-        OWNED.store(false, Relaxed);
         (gio.drop)(server);
         let _ = std::fs::remove_file(path);
         return None;
@@ -340,7 +339,10 @@ unsafe extern "C" fn called(connection: P, msg: P, incoming: c_int, id: P) -> P 
     // GIO runs all filters on one worker. Querying the applications from
     // that worker would block their replies. Only our own reader can ask.
     let member = (gio.member)(msg);
-    if !member.is_null() && CStr::from_ptr(member).to_bytes() == b"NBoardWord" {
+    if (gio.message_type)(msg) == 1
+        && !member.is_null()
+        && CStr::from_ptr(member).to_bytes() == b"NBoardWord"
+    {
         let peer = Bus::keep(connection, gio);
         let exe = peer
             .peer()
