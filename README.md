@@ -60,7 +60,7 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Telex và VNI đầy đủ: dấu thanh, dấu mũ, dấu râu, chữ đ, chữ hoa và các từ viết tắt như HĐQT.
 - Ghi chữ thẳng vào ô nhập. Sửa lại từ đã gõ khi ứng dụng báo chữ quanh con trỏ.
 - Nhận ra tiếng Anh bằng danh sách từ và ngữ cảnh: `test case nayf` cho “test case này”, còn `ddi xe bus` và `cho con bus` cho “đi xe bus” và “cho con bú”.
-- Giữ nguyên đường dẫn, URL, email, tùy chọn dòng lệnh và tên biến như `getUserById`.
+- Giữ nguyên đường dẫn, URL, email, tùy chọn dòng lệnh và tên biến như `getUserById`. Gõ `vans@example.com` thì khi tới `@`, “ván” trở lại thành `vans`. Trong Chromium và trên KDE Plasma (Wayland), phần trước dấu chấm như `ddawng.` trong `ddawng.nhaapj@` vẫn giữ dấu. Tên trần trùng với cách gõ Telex như `vans.com`, `vans.txt` hay `vans_count` được hiểu là tiếng Việt, hãy tắt bộ gõ bằng Ctrl+Space khi gõ chúng.
 - Sửa lỗi gõ khi bấm Space: thừa phím (`dduowjcd`), thiếu `n` (`nhuwg`), dính chữ (`coongty`).
 - Gõ tắt, nhập được tệp của UniKey và EVKey.
 - Cài đặt riêng cho từng ứng dụng, nhớ trạng thái bật tắt, chế độ Vim, và cửa sổ cài đặt.

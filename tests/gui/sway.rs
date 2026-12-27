@@ -270,11 +270,19 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
             ("ddaauf \x08s daauf \x08d thuow \x08r","đấu đầu thuở"),
             ("tir\x08eengs Vier\x08etj ddas\x08auf","tiếng Việt đầu"),
             ("Masssachusetts, cofffee, asssistant.","Massachusetts, coffee, assistant."),
+            ("tooi vans@vieetj.com nhes.","tôi vans@vieetj.com nhé."),
         ] {
             key(d,'a' as usize,true);
             pump();
             check(field,input,want,delay);
         }
+    }
+    if compositor != "KWin" {
+        // There "đăng." has left the composed word for good.
+        let address = "ddawng.nhaapj@vieetj.vn ";
+        key(d, 'a' as usize, true);
+        pump();
+        check(field, address, address, 2);
     }
     key(d, 'a' as usize, true);
     pump();

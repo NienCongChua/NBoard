@@ -321,6 +321,7 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         for (input,expected) in [
             ("Ddaay laf ddaif tieengs nois Vieetj Nam, phats thanh tuwf ddaif truyeenf hinhf  Haf Nooij.","Đây là đài tiếng nói Việt Nam, phát thanh từ đài truyền hình  Hà Nội."),
             ("Masssachusetts, cofffee, asssistant.","Massachusetts, coffee, assistant."),
+            ("tooi vans@vieetj.com nhes.","tôi vans@vieetj.com nhé."),
             ("ddaauf \x08s daauf \x08d thuow \x08r","đấu đầu thuở"),
             ("tir\x08eengs Vier\x08etj ddas\x08auf","tiếng Việt đầu"),
         ] {

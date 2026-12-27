@@ -109,8 +109,14 @@ unsafe fn test_field() {
             let sym = if c == '\x08' { 0xff08 } else { c as usize };
             let code = XKeysymToKeycode(d, sym);
             assert_ne!(code, 0);
-            for down in [1, 0] {
-                assert_ne!(XTestFakeKeyEvent(d, code.into(), down, 0), 0);
+            let shift = XKeysymToKeycode(d, 0xffe1);
+            let codes = [shift, code];
+            let codes = &codes[usize::from(c != '@')..];
+            for code in codes {
+                assert_ne!(XTestFakeKeyEvent(d, (*code).into(), 1, 0), 0);
+            }
+            for code in codes.iter().rev() {
+                assert_ne!(XTestFakeKeyEvent(d, (*code).into(), 0, 0), 0);
             }
         }
         XSync(d, 0);
@@ -280,6 +286,11 @@ unsafe fn test_field() {
     gtk_entry_set_visibility(entry, 0);
     check("ddaauf", "ddaauf");
     gtk_entry_set_visibility(entry, 1);
+    set("");
+    check(
+        "vans@vieetj.com ddawng.nhaapj@a.vn ",
+        "vans@vieetj.com ddawng.nhaapj@a.vn ",
+    );
     set("");
     check(&"tieengs ".repeat(50), &"tiếng ".repeat(50));
     gtk_widget_destroy(win);

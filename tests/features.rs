@@ -64,6 +64,87 @@ fn code_is_left_alone() {
 }
 
 #[test]
+fn addresses_keep_the_name_as_typed() {
+    let same = |keys: &str, settings: &Settings| {
+        let mut table = Vec::new();
+        for (before, after) in [("", " "), ("toi (", ") "), ("Email:", "\n")] {
+            table.push((
+                format!("{before}{keys}{after}"),
+                format!("{before}{keys}{after}"),
+            ));
+        }
+        let table: Vec<_> = table
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        all(&table, settings.clone());
+    };
+    let telex = Settings::default();
+    for keys in [
+        "vans@example.com",
+        "vans@vieetj.com",
+        "VANS@example.com",
+        "tieengs@example.com",
+        "ddawng.nhaapj@example.com",
+        "test+vans@example.com",
+        "vans_tooi-yeeu@vieetj.vn",
+        "vans2026@example.com",
+        "nguyeenx.vawn.vieetj@example.com",
+    ] {
+        same(keys, &telex);
+    }
+    let vni = Settings {
+        method: Method::Vni,
+        ..Settings::default()
+    };
+    same("van1@viet65.com", &vni);
+    same("ngan2025@example.com", &vni);
+    all(
+        &[
+            // What the user made of it stays, and so do other words.
+            ("cofffee@example.com ", "coffee@example.com "),
+            ("vanss@example.com ", "vans@example.com "),
+            (
+                "tooi vaf vans@example.com nhes ",
+                "tôi và vans@example.com nhé ",
+            ),
+            ("vaf/hoawcj vans.tooi ", "và/hoặc ván.tôi "),
+            ("vans\u{8}s@example.com ", "vas@example.com "),
+            ("vans@\u{8}\u{8}s ", "ván "),
+        ],
+        telex,
+    );
+    let off = Settings {
+        code: false,
+        ..Settings::default()
+    };
+    all(&[("vans@example.com ", "ván@example.com ")], off);
+}
+
+#[test]
+fn names_from_the_highlands_end_in_k() {
+    let table = [
+        ("DDawks Lawks ", "Đắk Lắk "),
+        ("DDawsk Lawsk ", "Đắk Lắk "),
+        ("DDawk Noong ddakws ", "Đăk Nông đắk "),
+        ("DDak DDoa ", "Đak Đoa "),
+        ("DDAWKS LAWKS ", "ĐẮK LẮK "),
+        // English stays.
+        (
+            "hawks lake talk lawyer park bank ",
+            "hawks lake talk lawyer park bank ",
+        ),
+        ("squawk dark leaks paws ", "squawk dark leaks paws "),
+    ];
+    all(&table, Settings::default());
+    let vni = Settings {
+        method: Method::Vni,
+        ..Settings::default()
+    };
+    all(&[("D9a81k La81k D9ak81 ", "Đắk Lắk Đắk ")], vni);
+}
+
+#[test]
 fn slips_are_repaired_at_the_end_of_a_word() {
     all(
         &[

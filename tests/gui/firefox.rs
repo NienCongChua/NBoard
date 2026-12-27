@@ -158,6 +158,8 @@ pub unsafe fn run(home: &Path) {
             ("dduowcj", "được"),
             ("windows", "windows"),
             ("tieengs", "tiếng"),
+            ("vans@vieetj.com", "vans@vieetj.com"),
+            ("ddawng.nhaapj@a.vn", "ddawng.nhaapj@a.vn"),
         ] {
             for repeat in 0..3 {
                 // Type the second copy immediately after Enter, before

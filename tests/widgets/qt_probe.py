@@ -50,6 +50,9 @@ if rescue == "on":
     setup("")
     run("tieengs vieetj")
     check("Qt baseline", box.text(), "tiếng việt")
+    setup("")
+    run("ddawng.nhaapj@vieetj.vn vans", 0)
+    check("Qt address", box.text(), "ddawng.nhaapj@vieetj.vn ván")
     # One burst, including a focus change to a password field. The first
     # field needs a final correction and the second must get literal keys.
     secret = QLineEdit()

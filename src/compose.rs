@@ -39,9 +39,12 @@ impl Composer {
     /// The composed text, restored to its keystrokes if it is not
     /// Vietnamese. Leaves the composer empty.
     pub fn take(&mut self) -> String {
+        self.take_before(' ')
+    }
+    fn take_before(&mut self, next: char) -> String {
         let mut text = String::new();
         if !self.shown.is_empty() {
-            self.input.finish_word();
+            self.input.finish_before(next);
             text.push_str(self.input.prefix());
         }
         self.input.commit();
@@ -73,7 +76,7 @@ impl Composer {
                 true
             }
             Key::Char(c) => {
-                commit = self.take();
+                commit = self.take_before(c);
                 commit.push(c);
                 self.input.follow(c.encode_utf8(&mut [0; 4]));
                 true
@@ -111,6 +114,26 @@ impl Composer {
 mod tests {
     use super::*;
     use crate::settings::Settings;
+
+    #[test]
+    fn an_address_is_committed_as_typed() {
+        for (keys, want) in [
+            ("tooi vans@vieetj.com nhes ", "tôi vans@vieetj.com nhé "),
+            // What was committed before cannot be taken back.
+            ("ddawng.nhaapj@vieetj.com ", "đăng.nhaapj@vieetj.com "),
+        ] {
+            let mut c = Composer {
+                input: Session::with(Settings::default().into()),
+                ..Composer::default()
+            };
+            let mut got = String::new();
+            for k in keys.chars() {
+                got += &c.key(Key::Char(k)).commit;
+            }
+            got += &c.take();
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn preedit_never_discards_an_uncommitted_prefix() {
