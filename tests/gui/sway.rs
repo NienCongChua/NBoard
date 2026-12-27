@@ -113,6 +113,10 @@ pub unsafe fn run(home: &Path) {
     env::set_var("GDK_BACKEND", "wayland");
     env::set_var("GTK_IM_MODULE", "wayland");
     env::set_var("XDG_SESSION_TYPE", "wayland");
+    // The real one describes itself to the accessibility service.
+    if env::var_os("NBOARD_TEST_ATSPI").is_some() {
+        env::remove_var("NO_AT_BRIDGE");
+    }
     if stall {
         gtk_init(ptr::null_mut(), ptr::null_mut());
         for (stop, go) in [(150, 1), (400, 3)] {
@@ -237,7 +241,9 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     end();
     // GTK of Ubuntu 22.04 tells neither the text of a field, needed to correct
     // a word that was not just typed, nor whether it is for a password.
-    if env::var_os("NBOARD_TEST_MUTE_GTK").is_some() {
+    // The accessibility service does.
+    let silent = env::var_os("NBOARD_TEST_ATSPI").is_none();
+    if silent && env::var_os("NBOARD_TEST_MUTE_GTK").is_some() {
         println!("PASS GTK that does not describe its fields: only new words");
         gtk_widget_destroy(win);
         XCloseDisplay(d);
@@ -261,7 +267,9 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "d", "🙂 đầu cuối", 0);
     check(field, "s", "🙂 đấu cuối", 0);
-    if matches!(compositor, "Sway" | "KWin") {
+    // Without a report only the letters before the caret can change.
+    let whole = env::var_os("NBOARD_TEST_MUTE_GTK").is_none();
+    if whole && matches!(compositor, "Sway" | "KWin") {
         for word in ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"] {
             gtk_entry_set_text(field, CString::new(word).unwrap().as_ptr());
             gtk_editable_set_position(field, 4);

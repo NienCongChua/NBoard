@@ -2,7 +2,7 @@
 //! text field can own a grab. Return unhandled events through the same
 //! seat's virtual keyboard, never to another display or through uinput.
 use super::*;
-use crate::browser::{Browser, Reply};
+use crate::browser::{Answer, Reader, Reply};
 use nboard::compose::{Composer, Step};
 use nboard::patience::Patience;
 use std::collections::VecDeque;
@@ -113,6 +113,10 @@ struct Field {
     /// A key like Left went out and nothing was reported since.
     stale: bool,
     disabled: bool,
+    /// The accessibility service said that it is for a password, and which
+    /// question about this field was the latest.
+    secret: bool,
+    looked: Option<u64>,
     serial: u32,
     waiting: Option<Instant>,
     probe: Option<u64>,
@@ -380,6 +384,24 @@ impl Field {
                         .is_some_and(|left| left.chars().count() == self.length)
             })
     }
+    /// What the accessibility service said. An answer to an earlier question
+    /// must never reach a new field.
+    fn learn(&mut self, answer: Answer) {
+        // That it is a password still counts when it comes late.
+        if answer.secret && self.looked == Some(answer.serial) {
+            self.secret = true;
+            self.editor.reset();
+        }
+        if self.probe != Some(answer.serial) {
+            return;
+        }
+        self.probe = None;
+        self.waiting = None;
+        self.last_key = Some(Instant::now());
+        if let Some(text) = answer.prefix {
+            self.editor.refresh_prefix(&text);
+        }
+    }
     fn done(&mut self) -> bool {
         self.serial = self.serial.wrapping_add(1);
         let mut change = std::mem::take(&mut self.pending);
@@ -402,6 +424,8 @@ impl Field {
             self.skip_refresh = false;
             self.waiting = None;
             self.probe = None;
+            self.secret = false;
+            self.looked = None;
             self.editor.focus();
             self.aside.clear();
             self.blind = None;
@@ -820,7 +844,7 @@ struct Client {
     /// does. Hyprland ignores the serial, and Smithay leaves the decision to
     /// the application, which should take the text.
     strict: Option<bool>,
-    browser: Option<Browser>,
+    reader: Option<Reader>,
     seat_name: Option<u32>,
     seat: Obj,
     display: Obj,
@@ -901,7 +925,7 @@ impl Client {
             extras: 0,
             // Without reported text there is no way to find out later.
             strict: strict(|name| std::env::var(name).unwrap_or_default()),
-            browser: None,
+            reader: None,
             seat_name: None,
             seat: null_mut(),
             display: null_mut(),
@@ -1235,7 +1259,10 @@ impl Client {
         if self.queue.is_empty() && self.flight.is_none() || !self.pulse.is_null() {
             return None;
         }
-        let ask = self.field.ask.filter(|_| self.flight.is_none());
+        // Only a field that reports its text is asked. For another one, a time
+        // left from the field before would keep this loop spinning.
+        let asks = self.flight.is_none() && self.field.surrounding;
+        let ask = self.field.ask.filter(|_| asks);
         Some(ask.map_or(waiting, |t| t.min(waiting)))
     }
     unsafe fn release(&mut self) {
@@ -1473,6 +1500,23 @@ impl Client {
         }
     }
 
+    fn chromium(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.chromium)
+    }
+    /// Ask the accessibility service about a field that says nothing itself.
+    fn look(&mut self) -> Option<u64> {
+        let f = &mut self.field;
+        let mute = f.pace.chatty && !f.terminal && !f.direct;
+        // What is on its way there would be missing in the answer.
+        if mute && f.pace.busy(Instant::now()).is_some() {
+            return None;
+        }
+        self.reader
+            .as_mut()
+            .filter(|r| mute || r.chromium)?
+            .request(mute)
+    }
+
     unsafe fn dispatch_key(&mut self, time: u32, code: u32, down: u32) {
         let vk = self.virtual_kb;
         if vk.is_null() {
@@ -1530,6 +1574,10 @@ impl Client {
                 }
                 return;
             }
+            if self.field.secret {
+                self.forward(time, code, down);
+                return;
+            }
             if self.field.disabled && !(0xffe1..=0xffee).contains(&sym) {
                 self.field.aside.key(Key::from_sym(sym, flags));
             }
@@ -1563,7 +1611,7 @@ impl Client {
                 if !self.field.surrounding
                     && !self.field.terminal
                     && !self.field.direct
-                    && self.browser.is_none()
+                    && !self.chromium()
                     && matches!(key, Key::Char(_))
                     && self.field.ask_text()
                 {
@@ -1579,7 +1627,7 @@ impl Client {
                 // A new browser activation can precede the corresponding ATK
                 // caret by several frames. Query after those updates, not while
                 // an older prefix could cause us to delete the wrong letters.
-                if initial_delete && self.browser.is_some() && !self.field.surrounding {
+                if initial_delete && self.chromium() && !self.field.surrounding {
                     if let Some(at) = self.field.activated.take() {
                         let until = at + Duration::from_millis(75);
                         if Instant::now() < until {
@@ -1600,12 +1648,18 @@ impl Client {
                     && !self.field.selecting
                     && matches!(key, Key::Char(_) | Key::Backspace)
                 {
-                    if let Some(id) = self.browser.as_mut().and_then(Browser::request) {
+                    if let Some(id) = self.look() {
                         self.queue.push_front(Event::Key(time, code, down));
                         self.field.probe = Some(id);
-                        // During browser startup an activation can fall between
-                        // Space and Backspace before the renderer is responsive.
-                        let ms = if initial_delete { 45 } else { 30 };
+                        let first = self.field.looked.replace(id).is_none();
+                        // The answer usually takes a few milliseconds. The first
+                        // one can come late while a browser starts, and what
+                        // could be a password is worth a longer wait.
+                        let ms = match (first, self.field.pace.chatty) {
+                            (true, true) => 300,
+                            (true, false) => 150,
+                            _ => 60,
+                        };
                         self.field.waiting = Some(Instant::now() + Duration::from_millis(ms));
                         return;
                     }
@@ -1870,8 +1924,8 @@ unsafe extern "C" fn method(
             if !listening {
                 c.release();
             } else if c.grab.is_null() {
-                if let Some(browser) = &mut c.browser {
-                    browser.activate();
+                if c.field.pace.chatty && c.reader.is_none() {
+                    c.reader = Reader::open(None).ok();
                 }
                 c.grab =
                     wl_proxy_marshal_constructor_versioned(im, 5, &GRAB, 1, null_mut::<c_void>());
@@ -2002,32 +2056,24 @@ pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> 
                     "Wayland input method unavailable on this seat",
                 ));
             }
-            (*c).browser = Some(Browser::open(args)?);
+            (*c).reader = Some(Reader::open(Some(args))?);
         }
         while (*c).error.is_none() {
             (*c).drain();
             let deadline = (*c).deadline();
-            let browser = (*c).browser.as_ref().map(Browser::fd);
-            if deadline.is_some() || browser.is_some() {
-                match readable(display, deadline, browser)? {
+            let reader = (*c).reader.as_ref().map(Reader::fd);
+            if deadline.is_some() || reader.is_some() {
+                match readable(display, deadline, reader)? {
                     Ready::Compositor => {}
                     Ready::Timeout => continue,
                     Ready::Browser => {
-                        let Some(browser) = (*c).browser.as_mut() else {
+                        let Some(reader) = (*c).reader.as_mut() else {
                             continue;
                         };
-                        let field = &mut (*c).field;
-                        match browser.reply(field.probe) {
+                        match reader.reply() {
                             Reply::Ignore => {}
                             Reply::Closed => break,
-                            Reply::Context(prefix) => {
-                                field.probe = None;
-                                field.waiting = None;
-                                field.last_key = Some(Instant::now());
-                                if let Some(text) = prefix {
-                                    field.editor.refresh_prefix(&text);
-                                }
-                            }
+                            Reply::Context(answer) => (*c).field.learn(answer),
                         }
                         continue;
                     }
@@ -2346,6 +2392,46 @@ mod tests {
         assert!(!field.done());
         field.pending = activation("", true);
         assert!(field.done() && !field.pace.chatty && field.surrounding);
+    }
+
+    #[test]
+    fn a_time_to_ask_the_last_field_does_not_count_for_the_next() {
+        let mut client = Client::new();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(9);
+        client.queue.push_back(Event::Key(0, 30, 1));
+        (client.field.waiting, client.field.ask) = (Some(until), Some(now));
+        client.field.surrounding = true;
+        assert_eq!(client.deadline(), Some(now));
+        client.field.surrounding = false;
+        assert_eq!(client.deadline(), Some(until));
+    }
+
+    #[test]
+    fn only_the_latest_question_about_a_field_counts() {
+        let answer = |serial, secret, prefix: Option<&str>| Answer {
+            serial,
+            secret,
+            prefix: prefix.map(str::to_owned),
+        };
+        let mut field = Field {
+            pending: activation("", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        (field.probe, field.looked) = (Some(7), Some(7));
+        field.learn(answer(6, true, Some("dầu")));
+        assert!(!field.secret && field.probe == Some(7));
+        field.learn(answer(7, false, Some("dầu")));
+        assert!(field.probe.is_none());
+        assert_eq!(field.editor.press(Key::Char('d')).text, "đầu");
+        // Late, but about this field.
+        field.learn(answer(7, true, None));
+        assert!(field.secret);
+        field.pending = activation("", true);
+        assert!(field.done() && !field.secret);
+        field.learn(answer(7, true, None));
+        assert!(!field.secret);
     }
 
     #[test]
