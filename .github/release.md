@@ -12,37 +12,43 @@ GNOME (Wayland) gõ được ngay. KDE Plasma và X11 cần đăng xuất rồi 
 
 | Gói | Dành cho |
 | --- | --- |
-| `nboard-0.3.1-x86_64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho x86-64 có glibc 2.34 trở lên (Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và mới hơn) |
-| `nboard-0.3.1-aarch64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho ARM64, cùng yêu cầu glibc |
-| `nboard-0.3.1-*-linux-musl.tar.gz` | Bộ gõ đầy đủ cho Alpine và hệ dùng musl, x86-64 và ARM64 |
-| `nboard-0.3.1-*-cli.tar.gz` | Chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, ARM64 và ARMv7 |
+| `nboard-0.3.2-x86_64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho x86-64 có glibc 2.34 trở lên (Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và mới hơn) |
+| `nboard-0.3.2-aarch64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho ARM64, cùng yêu cầu glibc |
+| `nboard-0.3.2-*-linux-musl.tar.gz` | Bộ gõ đầy đủ cho Alpine và hệ dùng musl, x86-64 và ARM64 |
+| `nboard-0.3.2-*-cli.tar.gz` | Chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, ARM64 và ARMv7 |
 | `SHA256SUMS` | Mã kiểm tra SHA-256 của các gói |
 
-## Đính chính về bản 0.3.0
+## Điểm mới
 
-Bản 0.3.0 ghi là gõ được trong Firefox bản Snap trên X11. Trên Ubuntu thật điều đó không đúng: lớp cách ly AppArmor chặn NBoard nên chữ hiện ra không có dấu. Bản này sửa lỗi đó và đã được thử trên Ubuntu 24.04 có AppArmor.
+- **Email:** gõ `vans@example.com` không còn thành `ván@example.com`.
+- **Địa danh Tây Nguyên:** gõ được Đắk Lắk, Đắk Nông, Đak Đoa.
+- **Sway, Hyprland, niri và labwc:** NBoard nhận ra ô mật khẩu và sửa được từ cũ trong Chromium và ứng dụng GTK đời cũ (như của Ubuntu 22.04). Khi máy thiếu dịch vụ trợ năng AT-SPI, NBoard có dịch vụ dự phòng.
+- **Ứng dụng GTK đời cũ tắt trợ năng:** gõ được tiếng Việt trên Hyprland và niri. Trên Sway, ứng dụng Flatpak loại này gõ được từ lần mở sau.
+- **Sửa dấu ở giữa từ:** đúng cả khi dấu nằm sau con trỏ, và với chữ có dấu rời (NFD).
+- **Phím tắt:** chỉ Ctrl+Space bật tắt bộ gõ, Ctrl+Super+Space được để lại cho màn hình nền.
+- **Bàn phím số** gõ được dấu VNI, chữ đang soạn tạm không còn gạch chân ở nơi ứng dụng cho phép.
+- **Chuyển bảng mã** nhanh hơn nhiều, và phần lõi xử lý mỗi phím nhanh khoảng gấp đôi.
 
 ## Lỗi đã sửa
 
-- **Snap trên X11:** gõ được trong Firefox, Chromium và ứng dụng Qt 6 bản Snap khi AppArmor đang bật.
-- **Ứng dụng Qt bản Flatpak và Snap:** gõ nhanh trong ứng dụng phản hồi chậm bị mất chữ hoặc sai dấu.
-- **Terminal foot trên Sway:** sai dấu khi máy bị khựng.
-- **Chromium:** chữ gõ ngay sau một phím chức năng có thể rơi vào ô khác, và chữ gõ ngay sau Enter trong ô chat có thể sai.
-- **Bật tiếng Việt sau khi đã gõ:** chuyển đúng cả khi phía trước có chữ có dấu hoặc biểu tượng cảm xúc.
-- **Cài đặt:** giữ nguyên quyền của tệp cấu hình, và không sửa tệp có dấu mốc NBoard bị hỏng.
+- **KDE Plasma:** ô mật khẩu giữ đủ phím ngay sau Tab, từ mới sau Enter không dính vào từ trước, và gõ đúng ngay sau Ctrl+A hoặc Backspace khi máy bận.
+- **VS Code:** không chạy lệnh thiếu chữ cuối khi terminal bị đứng, và vẫn sửa được chữ sai chỗ sau Ctrl+S.
+- **Tab** kết thúc từ đúng cả khi bật Caps Lock, Num Lock hoặc dùng bố cục bàn phím thứ hai.
+- **GTK trước 3.24.36 và 4.10 trên Hyprland, niri:** không còn mất chữ "đ" khi sửa dấu.
+- **Tệp cài đặt và gõ tắt** giữ quyền riêng tư sau khi lưu.
 
 ## Đã thử
 
-Tự động trên Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine, cùng Debian 13 và Alpine trên ARM64.
+Tự động trên Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora, Arch, openSUSE Tumbleweed và Alpine, cùng Debian và Alpine trên ARM64. Các bộ thử giao diện gồm X11, GNOME, KDE Plasma, Sway và niri.
 
-Trong máy ảo Ubuntu 24.04 có AppArmor (phiên X11): Firefox 162, Chromium và QOwnNotes (Qt 6.10) bản Snap, với tốc độ gõ từ 25 đến 120 ms mỗi phím.
-
-Trong máy ảo Arch có GPU ảo: đăng nhập vào niri rồi gõ trong foot, Firefox và Chromium.
+Thử thêm bằng tay: foot, Alacritty và Kitty trên Hyprland (máy ảo) và niri, ứng dụng Flatpak dùng nền GNOME 40, 41 và 42.
 
 ## Giới hạn đã biết
 
 - Mọi phép thử chạy trên màn hình ảo, chưa có GPU thật.
+- Tên trần trùng với cách gõ Telex, như `vans.com`, `vans.txt` hoặc `vans_count`, vẫn được hiểu là tiếng Việt. Trong Chromium và trên KDE Plasma, phần trước dấu chấm của email như `ddawng.nhaapj@` vẫn giữ dấu. Tắt bộ gõ bằng Ctrl+Space khi gõ chúng.
+- Trên Sway và labwc, ứng dụng GTK đời cũ tắt trợ năng cần Ctrl+Shift+Space để gõ tiếng Việt.
+- Terminal của VS Code có thể sai chữ khi máy quá tải (sáu cửa sổ VS Code cùng lúc trên bốn nhân, không GPU).
 - Trên X11, ứng dụng GTK 4 bản Snap và ứng dụng Snap dựng bằng Qt 5 đời cũ (như FeatherPad) chưa gõ được tiếng Việt.
 - Trên X11, Firefox bản Snap và Flatpak chưa sửa được dấu của từ đã gõ xong.
 - KDE Plasma khi trình quản lý cửa sổ gần như đứng hẳn: vài phím gõ ngay sau Tab có thể bị đảo thứ tự hoặc mất.
-- Firefox và Chromium trên KDE Plasma (Wayland): từ đang gõ hiện gạch chân cho tới khi gõ xong.

@@ -68,11 +68,12 @@ pub(super) unsafe fn key(d: P, sym: usize, ctrl: bool) {
     if ctrl {
         send(0xffe3, 1);
     }
-    let shifted = (65..=90).contains(&sym);
+    let letter = (65..=90).contains(&sym);
+    let shifted = letter || sym == '@' as usize;
     if shifted {
         send(0xffe1, 1);
     }
-    let code = if shifted { sym + 32 } else { sym };
+    let code = if letter { sym + 32 } else { sym };
     send(code, 1);
     send(code, 0);
     if shifted {
@@ -289,6 +290,7 @@ unsafe fn plain_test(d: P, w: usize) {
         (4, " Ddaay laf tieengs Vieetj.", " Đây là tiếng Việt."),
         (0, " Tooi yeeu tieengs Vieetj.", " Tôi yêu tiếng Việt."),
         (60, " daauf \u{8}ds.", " đấu."),
+        (15, " vans@vieetj.com", " vans@vieetj.com"),
     ] {
         for c in keys.chars() {
             key(d, if c == '\u{8}' { 0xff08 } else { c as usize }, false);

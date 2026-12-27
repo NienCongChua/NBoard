@@ -261,14 +261,17 @@ pub(crate) fn code(before: &str) -> bool {
         .find(|(_, c)| c.is_whitespace())
         .map_or(0, |(i, c)| i + c.len_utf8());
     let token = before[start..].trim_start_matches(['(', '"', '\'', '[', '{', '<', '`']);
+    if token.contains('@') {
+        return true;
+    }
     if !token.is_ascii() || token.is_empty() {
         return false;
     }
-    if token.starts_with(['/', '~', '$', '\\', '@'])
+    if token.starts_with(['/', '~', '$', '\\'])
         || token.starts_with("--")
         || token.starts_with("./")
         || token.starts_with("../")
-        || token.contains(['@', '_', '\\', '='])
+        || token.contains(['_', '\\', '='])
         || token.contains("://")
         || token.contains("::")
         || token

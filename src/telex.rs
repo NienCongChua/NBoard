@@ -209,10 +209,20 @@ impl Syllable {
             _ => false,
         }
     }
+    /// Đắk Lắk, Đak Đoa, Pắk: names from the Central Highlands. Others in k
+    /// are English, such as "hawk".
+    fn place(&self) -> bool {
+        self.at(self.end) == 'k'
+            && (self.start, self.end) == (1, 2)
+            && matches!(
+                (self.at(0), self.at(1)),
+                ('đ', 'a' | 'ă') | ('l' | 'p', 'ă')
+            )
+    }
     fn coda_ok(&self) -> bool {
         match self.len - self.end {
             0 => true,
-            1 => matches!(self.at(self.end), 'c' | 'm' | 'n' | 'p' | 't'),
+            1 => matches!(self.at(self.end), 'c' | 'm' | 'n' | 'p' | 't') || self.place(),
             2 => matches!(
                 (self.at(self.end), self.at(self.end + 1)),
                 ('c', 'h') | ('n', 'g' | 'h')
@@ -615,7 +625,7 @@ pub(crate) fn native(word: &str) -> bool {
     let Some(s) = Syllable::parse(word) else {
         return false;
     };
-    if s.start == s.len {
+    if s.start == s.len || s.len == s.end + 1 && s.place() {
         return true;
     }
     let onset: String = (0..s.start).map(|i| s.at(i)).collect();

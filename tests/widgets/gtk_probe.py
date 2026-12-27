@@ -59,6 +59,7 @@ macro = "BEGIN" + "x" * 592 + "END"
 print("GTK", Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version(), mode)
 if mode == "telex":
     probe("typed", "", "tieengs vieetj", "tiếng việt")
+    probe("address", "", "ddawng.nhaapj@vieetj.vn vans", "ddawng.nhaapj@vieetj.vn ván")
     probe("password", "", "tieengs vieetj", "tieengs vieetj", hidden=True)
     for form in ("NFC", "NFD"):
         for word, key, want in [

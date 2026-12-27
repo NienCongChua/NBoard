@@ -145,6 +145,9 @@ pub struct Session {
     marking: bool,
     // The last word, when its marks were guessed.
     guessed: Option<String>,
+    /// The words and signs before this one, up to a space, as shown and as
+    /// typed: "đăng." and "ddawng.". They may turn out to be an address.
+    token: Option<(String, String)>,
     // Every key of the current word, only while all of them are known.
     typed: String,
     // The word the Telex rules made, while `left` shows the English keys.
@@ -336,6 +339,7 @@ impl Session {
     pub fn clear(&mut self) {
         self.undo = None;
         self.guessed = None;
+        self.token = None;
         self.marking = false;
         self.left.clear();
         self.earlier.clear();
@@ -541,6 +545,64 @@ impl Session {
             return edit;
         }
         self.finish_spelling()
+    }
+    /// Like `finish_word`, when `c` follows. A word in front of "@" is the
+    /// name in an address: "vans@" and not "ván@".
+    fn finish_before(&mut self, c: char) -> Edit {
+        self.address(c).unwrap_or_else(|| self.finish_word())
+    }
+    fn address(&mut self, c: char) -> Option<Edit> {
+        if c != '@' || !self.rules().code {
+            return None;
+        }
+        let rules = self.rules();
+        let word = self.word();
+        let macros = |key: &str| rules.macros && rules.table.contains_key(&key.to_lowercase());
+        if macros(&self.typed) || macros(word) {
+            return None;
+        }
+        let mut from = self.left.len() - word.len();
+        // What the user made of an English word stays: "coffee".
+        let mut keys = keys_of(word, &self.typed)?.to_owned();
+        if let Some((shown, typed)) = &self.token {
+            let start = token_start(&self.left[..from]);
+            if self.replacement.is_none() && self.left[start..from] == **shown {
+                from = start;
+                keys.insert_str(0, typed);
+            }
+        }
+        let old = self.left.split_off(from);
+        self.left.push_str(&keys);
+        self.token = None;
+        self.undo = None;
+        self.guessed = None;
+        self.forget_spelling();
+        Some(Edit::replace(&old, &keys, true))
+    }
+    // The word that just ended goes on after `c`, as in "nguyen.van".
+    fn join(&mut self, c: char, typed: &str) {
+        let before = self.token.take();
+        if !(".-+_".contains(c) || c.is_ascii_digit()) {
+            return;
+        }
+        let token = &self.left[token_start(&self.left)..];
+        // Clients only know so much of the text, and nobody has longer names.
+        if token.chars().count() > 20 {
+            return;
+        }
+        let word = tail(token);
+        let head = &token[..token.len() - word.len()];
+        let mut keys = match before {
+            Some((shown, typed)) if shown == head => typed,
+            _ if head.is_ascii() => head.to_owned(),
+            _ => return,
+        };
+        let Some(typed) = keys_of(word, typed) else {
+            return;
+        };
+        keys.push_str(typed);
+        keys.push(c);
+        self.token = Some((format!("{token}{c}"), keys));
     }
     fn substitute(&mut self, start: usize, text: &str, undo: bool) -> Edit {
         let old = self.left.split_off(start);
@@ -1234,13 +1296,15 @@ impl Session {
         match key {
             Key::Char(c) if self.composes(c) => edit = self.type_letter(c),
             Key::Char(c) => {
-                edit = self.finish_word();
+                let typed = self.typed.clone();
+                edit = self.finish_before(c);
                 if c != ' ' {
                     self.undo = None;
                     self.guessed = None;
                 } else if let Some((_, shown)) = &mut self.undo {
                     shown.push(c);
                 }
+                self.join(c, &typed);
                 self.left.push(c);
             }
             Key::Break => {
@@ -1358,6 +1422,21 @@ impl Session {
         }
         edit
     }
+}
+
+/// The keys to give back for a word: its own letters if it has no marks, or
+/// none if they are not known.
+fn keys_of<'a>(word: &'a str, typed: &'a str) -> Option<&'a str> {
+    if word.is_ascii() {
+        return Some(word);
+    }
+    (!typed.is_empty() && typed.is_ascii()).then_some(typed)
+}
+fn token_start(left: &str) -> usize {
+    let ends = |c: char| c.is_whitespace() || "()[]{}<>\"'`,;:".contains(c);
+    left.rfind(ends).map_or(0, |i| {
+        i + left[i..].chars().next().map_or(0, char::len_utf8)
+    })
 }
 
 /// "Ko" expands to "Không" and "KO" to "KHÔNG".

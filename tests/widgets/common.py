@@ -26,7 +26,10 @@ def send(k):
         assert T.XTestFakeKeyEvent(d, mod, 1, 0)
         k = 32
     else:
-        mod = None
+        # A second letter on its key.
+        mod = X.XKeysymToKeycode(d, 0xffe1) if k == "@" else None
+        if mod:
+            assert T.XTestFakeKeyEvent(d, mod, 1, 0)
     code = X.XKeysymToKeycode(d, ord(k) if isinstance(k, str) else k)
     assert code, k
     for v in (1, 0):
