@@ -382,8 +382,14 @@ impl Field {
     }
     fn done(&mut self) -> bool {
         self.serial = self.serial.wrapping_add(1);
-        let change = std::mem::take(&mut self.pending);
+        let mut change = std::mem::take(&mut self.pending);
         if let Some(active) = change.activation {
+            // GTK 3.24.34 and 4.6.2, and 3.24.33 on Ubuntu 22.04, keep the
+            // kind of a field and nearly always its text to themselves.
+            let told = change.text.as_ref().is_some_and(|(s, ..)| !s.is_empty());
+            // A click announces the same field once more.
+            let same = self.pace.chatty && self.active;
+            let mute = active && (same || change.allowed.is_none() && !told);
             self.active = active;
             // An application that does not say has an ordinary field.
             self.allowed = active;
@@ -400,11 +406,16 @@ impl Field {
             self.aside.clear();
             self.blind = None;
             self.seen = None;
-            self.pace = Pace::default();
+            self.pace = Pace {
+                chatty: mute,
+                replies: mute,
+                ..Pace::default()
+            };
             self.prompted = false;
             self.typed = None;
             self.patience = Patience::default();
-            self.probed = 0;
+            // Nothing would come of asking a mute field.
+            self.probed = if mute { 2 } else { 0 };
             self.ignored = None;
             self.strikes = 0;
             self.composer = None;
@@ -423,6 +434,9 @@ impl Field {
             self.allowed = allowed;
             self.terminal = change.terminal;
             self.pace.frames = change.terminal;
+        }
+        if self.pace.chatty {
+            change.text = None;
         }
         self.pace.reply(Instant::now());
         let halfway =
@@ -600,6 +614,8 @@ const TERMINAL: u32 = 13;
 const STRIKES: u8 = 3;
 /// A terminal has drawn a picture after that, if the computer is not slow.
 const FRAME: Duration = Duration::from_millis(25);
+/// GTK that answers one key several times is done with it after that.
+const QUIET: Duration = Duration::from_millis(12);
 const REPLY_LIMIT: Duration = Duration::from_millis(600);
 /// After this long the caret may have moved without a report.
 const PAUSE: Duration = Duration::from_millis(120);
@@ -643,6 +659,11 @@ struct Pace {
     /// The last reply to a text. It may cover the keys sent meanwhile.
     shared: Option<Instant>,
     replies: bool,
+    /// It answers one key several times, so counting tells nothing.
+    chatty: bool,
+    /// The first key since its last answer, and how long one took lately.
+    first: Option<Instant>,
+    slowest: Duration,
     /// A terminal answers once per frame, and foot drops text that crosses
     /// its answer on the way. So wait for more than one frame.
     frames: bool,
@@ -671,12 +692,20 @@ impl Pace {
     fn send(&mut self) {
         self.owed += 1;
         self.arrived = false;
-        self.sent = Some(Instant::now());
+        let now = Instant::now();
+        self.sent = Some(now);
+        self.first.get_or_insert(now);
     }
     fn reply(&mut self, now: Instant) {
         if let Some(sent) = self.sent.filter(|_| self.owed > 0) {
             let lag = now.saturating_duration_since(sent);
             self.lag = lag.max(self.lag * 3 / 4).min(FRAME * 10);
+        }
+        if self.chatty {
+            let lag = self.first.take().map_or(Duration::ZERO, |t| now - t);
+            self.slowest = lag.max(self.slowest * 7 / 8).min(REPLY_LIMIT / 2);
+            self.heard = Some(now);
+            return;
         }
         if self.texts > 0 {
             self.texts -= 1;
@@ -689,6 +718,14 @@ impl Pace {
     }
     /// Until when text has to wait, unless there is a reply before.
     fn until(&self) -> Option<Instant> {
+        if self.chatty {
+            let sent = self.sent?;
+            let silent = if self.replies { REPLY_LIMIT } else { BUSY };
+            let heard = self.heard.filter(|t| *t > sent);
+            // That may have been for an earlier key, if it is slow.
+            let quiet = QUIET + self.slowest * 3 / 2;
+            return Some(heard.map_or(sent + silent, |t| t + quiet));
+        }
         // A frame from before a compositor stall can cross the last
         // forwarded key. Even when the reply counter reaches zero, wait
         // for the terminal to catch up before sending a replacement.
@@ -2274,6 +2311,41 @@ mod tests {
         assert!(report("90 đ"));
         assert!(!report("90 đô"));
         assert_eq!(field.editor.press(Key::Char('j')).text, "ộ");
+    }
+
+    #[test]
+    fn a_field_of_unknown_kind_answers_each_key_several_times() {
+        let mut field = Field {
+            pending: Update {
+                activation: Some(true),
+                ..Update::default()
+            },
+            ..Field::default()
+        };
+        assert!(field.done());
+        assert!(field.pace.chatty && !field.ask_text());
+        let ms = Duration::from_millis;
+        let sent = Instant::now() + ms(1);
+        let pace = &mut field.pace;
+        pace.send();
+        (pace.sent, pace.first) = (Some(sent), Some(sent));
+        assert_eq!(pace.until(), Some(sent + REPLY_LIMIT));
+        // Each answer starts the wait anew, longer where the first was late.
+        pace.reply(sent + ms(2));
+        assert_eq!(pace.until(), Some(sent + ms(2) + QUIET + ms(3)));
+        pace.reply(sent + ms(8));
+        assert!(pace.until() > Some(sent + ms(8) + QUIET));
+        pace.first = Some(sent);
+        pace.reply(sent + ms(40));
+        assert_eq!(pace.until(), Some(sent + ms(100) + QUIET));
+        // It stays that way when a click announces the field again.
+        field.pending = activation("", true);
+        assert!(field.done() && field.pace.chatty && !field.surrounding);
+        // Others say what kind of field it is.
+        field.pending.activation = Some(false);
+        assert!(!field.done());
+        field.pending = activation("", true);
+        assert!(field.done() && !field.pace.chatty && field.surrounding);
     }
 
     #[test]

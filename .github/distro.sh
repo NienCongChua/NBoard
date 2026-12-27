@@ -112,6 +112,7 @@ if command -v chromium >/dev/null; then
     suites="$suites NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_SWAY=1"
 else
     echo "== Sway without Chromium"
+    ! grep -q '"22.04"' /etc/os-release || export NBOARD_TEST_MUTE_GTK=1
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
 fi
 for only in $suites; do

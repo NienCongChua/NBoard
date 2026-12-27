@@ -382,6 +382,8 @@ Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được
 
 NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như một số terminal, NBoard soạn tạm và ứng dụng có thể gạch chân từ đang gõ. Ô mật khẩu giữ nguyên phím.
 
+Trên các trình quản lý cửa sổ này, vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho biết chữ trong ô, cũng không cho biết đó có phải ô mật khẩu hay không. NBoard vẫn gõ được từ mới, nhưng không sửa dấu được từ cũ sau khi bấm chuột vào giữa từ, và **ô mật khẩu cũng bị bỏ dấu**. Hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu trong các ứng dụng đó.
+
 </details>
 
 <details>
