@@ -382,8 +382,6 @@ Qt 5 và Qt 6 trước bản 6.7 (như trên Ubuntu 24.04) không dùng được
 
 NBoard sửa chữ trong ô nhập khi ứng dụng báo chữ quanh con trỏ. Trong ứng dụng không báo, như một số terminal, NBoard soạn tạm và ứng dụng có thể gạch chân từ đang gõ. Ô mật khẩu giữ nguyên phím.
 
-Trên các trình quản lý cửa sổ này, vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho biết chữ trong ô, cũng không cho biết đó có phải ô mật khẩu hay không. NBoard vẫn gõ được từ mới, nhưng không sửa dấu được từ cũ sau khi bấm chuột vào giữa từ, và **ô mật khẩu cũng bị bỏ dấu**. Hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu trong các ứng dụng đó.
-
 </details>
 
 <details>
@@ -409,7 +407,11 @@ Hyprland, niri và river chỉ được cấu hình khi tài khoản đã có t�
 
 Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ hai tự dừng, và cần tắt Fcitx hoặc IBus nếu chúng khởi động trước.
 
-Ứng dụng GTK dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
+Ứng dụng GTK thường dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
+
+**Lưu ý về ô mật khẩu trên Sway.** Một số bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không báo nội dung và loại ô nhập qua Wayland. Khi đó NBoard vẫn gõ được từ mới nhưng không sửa được từ cũ bằng chuột và **có thể bỏ dấu cả trong ô mật khẩu**. Hãy tắt NBoard bằng Ctrl+Space trước khi nhập mật khẩu nếu ứng dụng đang dùng cách này.
+
+Với ứng dụng GTK 3 trên Ubuntu 22.04, thoát hẳn ứng dụng rồi mở bằng `~/.local/bin/nboard run TÊN_CHƯƠNG_TRÌNH` để dùng trực tiếp mô-đun GTK của NBoard. Ví dụ, nếu đã cài gedit, chạy `~/.local/bin/nboard run gedit --standalone`. Cách này cho phép NBoard nhận diện ô mật khẩu và sửa từ sau khi bấm chuột. Lệnh chỉ có tác dụng với tiến trình mới.
 
 </details>
 

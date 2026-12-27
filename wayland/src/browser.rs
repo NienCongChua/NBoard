@@ -33,8 +33,10 @@ impl Browser {
         .into_iter()
         .find(|file| file.is_file())
         .ok_or_else(|| io::Error::other("Missing NBoard GTK module"))?;
+        // Chromium can discard GTK_MODULES before initializing GTK. Use the
+        // GTK 3 list for this companion and leave the shared list untouched.
         let mut modules = vec![module];
-        if let Some(other) = std::env::var_os("GTK_MODULES") {
+        if let Some(other) = std::env::var_os("GTK3_MODULES") {
             modules.extend(std::env::split_paths(&other));
         }
         let (socket, peer) = UnixDatagram::pair()?;
@@ -53,7 +55,7 @@ impl Browser {
         ])
         .args(args)
         .env(
-            "GTK_MODULES",
+            "GTK3_MODULES",
             std::env::join_paths(modules).map_err(io::Error::other)?,
         )
         .env("NBOARD_CHROMIUM_FD", fd.to_string())

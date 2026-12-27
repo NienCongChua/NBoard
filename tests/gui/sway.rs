@@ -121,6 +121,14 @@ pub unsafe fn run(home: &Path) {
         }
         return;
     }
+    // Match the GTK 3 input module selected by `nboard run PROGRAM`.
+    if env::var_os("NBOARD_TEST_SWAY_GTK_MODULE").is_some() {
+        env::set_var("GTK_IM_MODULE", "nboard");
+        env::set_var(
+            "GTK_IM_MODULE_FILE",
+            home.join("data/nboard-rust/immodules.cache"),
+        );
+    }
     gtk_test(window, place);
     if latency::wanted() {
         return;
