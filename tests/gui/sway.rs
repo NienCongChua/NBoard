@@ -240,15 +240,8 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     check(field, "Masssachusetts", "Massachusetts", 1);
     end();
     // GTK of Ubuntu 22.04 tells neither the text of a field, needed to correct
-    // a word that was not just typed, nor whether it is for a password.
-    // The accessibility service does.
-    let silent = env::var_os("NBOARD_TEST_ATSPI").is_none();
-    if silent && env::var_os("NBOARD_TEST_MUTE_GTK").is_some() {
-        println!("PASS GTK that does not describe its fields: only new words");
-        gtk_widget_destroy(win);
-        XCloseDisplay(d);
-        return;
-    }
+    // a word that was not just typed, nor whether it is for a password. NBoard
+    // finds out all the same, whatever the application was told (NO_AT_BRIDGE).
     let original = CString::new("🙂 dầu cuối").unwrap();
     gtk_entry_set_text(field, original.as_ptr());
     gtk_editable_set_position(field, -1);
@@ -267,11 +260,13 @@ pub(super) unsafe fn gtk_test(window: usize, compositor: &str) {
     settle();
     check(field, "d", "🙂 đầu cuối", 0);
     check(field, "s", "🙂 đấu cuối", 0);
-    // Without a report only the letters before the caret can change.
-    let whole = env::var_os("NBOARD_TEST_MUTE_GTK").is_none();
-    if whole && matches!(compositor, "Sway" | "KWin") {
-        for word in ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"] {
-            gtk_entry_set_text(field, CString::new(word).unwrap().as_ptr());
+    // Without a report from the field the keys Backspace and Delete correct
+    // it. What they do to marks of their own depends on the application.
+    let words = ["🙂 tiếng cuối", "🙂 tie\u{302}\u{301}ng cuối"];
+    let marks = env::var_os("NBOARD_TEST_MUTE_GTK").is_none();
+    if matches!(compositor, "Sway" | "KWin") {
+        for word in &words[..1 + usize::from(marks)] {
+            gtk_entry_set_text(field, CString::new(*word).unwrap().as_ptr());
             gtk_editable_set_position(field, 4);
             settle();
             check(field, "f", "🙂 tiềng cuối", 0);

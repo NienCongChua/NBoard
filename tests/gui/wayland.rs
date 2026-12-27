@@ -350,6 +350,13 @@ pub(super) unsafe fn browser(home: &Path, window: usize, display: &str, version:
         sleep(250);
         check("d", 0, "xin đầu cuối");
         check("s", 0, "xin đấu cuối");
+        // Between "cu" and "ối": the letter to change is after the caret.
+        // The click itself may land inside a word, so start at the end.
+        for sym in [0xff57, 0xff51, 0xff51] {
+            key(d, sym, false);
+        }
+        sleep(150);
+        check("f", 0, "xin đấu cuồi");
         println!("PASS Chromium native Wayland mouse correction in prefilled input");
     }
     key(d, 0xff09, false);

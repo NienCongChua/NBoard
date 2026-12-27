@@ -118,6 +118,8 @@ else
         export NBOARD_TEST_MUTE_GTK=1
         echo "== Sway with the accessibility service, including passwords"
         NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
+        echo "== Sway without the accessibility service, including passwords"
+        NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
     fi
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
 fi
@@ -132,6 +134,8 @@ fi
 if command -v chromium >/dev/null; then
     echo "== Sway with the Chromium started by NBoard"
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
+    echo "== The same without the accessibility service"
+    NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_BROWSER=1 NBOARD_TEST_NO_ATSPI=1 cargo test --offline --locked --features gui-tests --test gui
     echo "== Chromium startup and automatic focus change"
     NBOARD_TEST_CHROMIUM=1 NBOARD_TEST_STARTUP=1 cargo test --offline --locked --features gui-tests --test gui
 fi

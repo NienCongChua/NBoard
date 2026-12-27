@@ -38,6 +38,19 @@ impl Session {
         self.press(key)
     }
 
+    /// The same for a client that is sent Delete as well. The second result
+    /// is how many characters to delete after the caret. Delete erases marks
+    /// together with their letter, so there must be none.
+    pub fn press_delete_client(&mut self, key: Key) -> (Edit, usize) {
+        let marks = |ch: &&char| part(**ch) && !combining(**ch);
+        let plain = self.right.iter().rev().find(|ch| !marks(ch));
+        let word = self.left.rsplit(|ch| !part(ch)).next().unwrap_or("");
+        if word.contains(combining) || plain.is_some_and(|ch| combining(*ch)) {
+            return (self.press_backspace_client(key), 0);
+        }
+        self.press_range(key)
+    }
+
     /// Like press, for an authoritative surrounding-text snapshot. The
     /// second result is how many scalar values to delete AFTER the caret,
     /// in the same operation as Edit::remove. Insert at the start of that

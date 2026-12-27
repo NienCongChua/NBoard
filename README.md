@@ -409,9 +409,13 @@ Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ 
 
 Ứng dụng GTK thường dùng `GTK_IM_MODULE=wayland`. Lệnh `nboard-wayland --v2 --chromium` khởi động cả bộ gõ và một tiến trình Chromium có hỗ trợ sửa từ bằng chuột.
 
-**Dịch vụ trợ năng AT-SPI.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ AT-SPI của hệ thống để sửa được từ cũ sau khi bấm chuột và để giữ nguyên phím trong ô mật khẩu. Dịch vụ này nằm trong gói `at-spi2-core` và thường có sẵn trên máy để bàn. `nboard doctor` cho biết nếu thiếu.
+**Ô nhập không tự mô tả.** Trên các trình quản lý cửa sổ này, Chromium và vài bản GTK (3.24.33 của Ubuntu 22.04, 3.24.34 và 4.6.2) không cho bộ gõ biết chữ trong ô. Các bản GTK đó cũng không nói ô nào là ô mật khẩu. NBoard hỏi dịch vụ trợ năng AT-SPI để sửa được từ cũ, cả khi con trỏ ở giữa từ, và để giữ nguyên phím trong ô mật khẩu.
 
-Nếu thiếu dịch vụ, hoặc ứng dụng tắt trợ năng (`NO_AT_BRIDGE=1`), NBoard vẫn gõ được từ mới, nhưng phím dấu gõ vào từ cũ được ghi nguyên dạng và **ô mật khẩu của các bản GTK trên có thể bị bỏ dấu**. Khi đó hãy bấm Ctrl+Space để tắt NBoard trước khi nhập mật khẩu, hoặc với ứng dụng GTK 3, mở bằng `~/.local/bin/nboard run TÊN_CHƯƠNG_TRÌNH`. Với GTK 4.6.2, ô chỉ ẩn chữ mà không khai là ô mật khẩu thì không cách nào nhận ra được, nên cũng cần Ctrl+Space.
+- Máy không có gói `at-spi2-core`: NBoard tự làm một dịch vụ nhỏ cho ứng dụng kết nối tới. Chỉ ứng dụng của cùng tài khoản kết nối được, và NBoard không nhận chỗ của dịch vụ có sẵn. Ứng dụng mở trước NBoard, hoặc còn mở khi NBoard khởi động lại, phải mở lại mới được nhận ra.
+- Máy có GTK 3.24.33 hoặc 3.24.34: NBoard mời ứng dụng GTK 3 nạp mô-đun của mình qua tên `org.gtk.Settings` trên D-Bus. Mô-đun này nối ứng dụng vào dịch vụ trợ năng **kể cả khi có `NO_AT_BRIDGE=1`**, vì nếu không thì không có cách nào biết đâu là ô mật khẩu.
+- GTK 4.6.2, ô trống chỉ ẩn chữ mà không khai là ô mật khẩu: chữ đầu tiên được gửi nguyên dạng, và NBoard xem ô có hiện nó ra không rồi mới bỏ dấu. Việc này mất chưa đến một phần mười giây.
+
+Ứng dụng chạy trong hộp cát không nạp được mô-đun trên. Nếu nó vừa dùng một bản GTK này vừa tắt trợ năng, hãy bấm Ctrl+Space trước khi nhập mật khẩu.
 
 </details>
 

@@ -42,11 +42,6 @@ fn connected(sockets: &str, path: &str) -> bool {
     })
 }
 
-/// Whether the accessibility service can be started from one of these.
-fn describes(dirs: &str) -> bool {
-    env::split_paths(dirs).any(|dir| dir.join("dbus-1/services/org.a11y.Bus.service").is_file())
-}
-
 impl Layout {
     /// The sockets at which NBoard waits for GNOME.
     fn gnome_sockets(&self) -> Vec<String> {
@@ -167,16 +162,6 @@ pub fn examine() -> Vec<Finding> {
             "Để thử trong ứng dụng dùng Telex, đặt con trỏ ngay sau từ dầu rồi bấm d. Nếu sửa được từ cũ, kết quả là đầu."
         }.into();
     }
-    let dirs = set("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    if wayland && !is("GNOME") && !is("KDE") && runs("nboard-wayland") && !describes(&dirs) {
-        // Typing works, so this is a hint as well.
-        all.push(Finding {
-            advice: "Cài gói at-spi2-core rồi đăng nhập lại. Khi chưa có nó, hãy bấm Ctrl+Space \
-                     trước khi nhập mật khẩu trong ứng dụng GTK của Ubuntu 22.04"
-                .into(),
-            ..good("Gõ được từ mới, nhưng máy thiếu dịch vụ trợ năng để sửa từ cũ trong Chromium")
-        });
-    }
     for other in ["fcitx5", "fcitx"] {
         if runs(other) {
             all.push(bad(
@@ -200,18 +185,6 @@ pub fn examine() -> Vec<Finding> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_accessibility_service_is_looked_for_in_every_directory() {
-        let dir = std::env::temp_dir().join(format!("nboard-a11y-{}", std::process::id()));
-        let services = dir.join("dbus-1/services");
-        std::fs::create_dir_all(&services).unwrap();
-        let dirs = format!("/nowhere:{}", dir.display());
-        assert!(!super::describes(&dirs));
-        std::fs::write(services.join("org.a11y.Bus.service"), "").unwrap();
-        assert!(super::describes(&dirs));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn a_socket_without_a_client_is_not_connected() {
         let line = |state| format!("0000: 00000003 00000000 00000000 0001 {state} 18 /run/a/bus\n");

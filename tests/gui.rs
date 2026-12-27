@@ -440,6 +440,14 @@ fn plain_session() -> &'static str {
     }
 }
 
+const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/>
+<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
+"#;
+
 fn main() {
     if env::var_os("NBOARD_TEST_CODE_LOAD").is_some() {
         code::load();
@@ -552,9 +560,17 @@ fn main() {
         "NBOARD_TEST_GNOME",
     ];
     if compositors.iter().any(|v| env::var_os(v).is_some()) {
+        let mut bus = None;
+        if env::var_os("NBOARD_TEST_NO_ATSPI").is_some() {
+            // Nothing can be started, as on a computer without at-spi2-core.
+            let path = home.join("bus.conf");
+            fs::write(&path, BUS).unwrap();
+            bus = Some(format!("--config-file={}", path.display()));
+        }
         assert!(spawn("xvfb-run".as_ref())
-            .args(["-a", "-s", "-screen 0 1280x1024x24"])
-            .args(["dbus-run-session", "--", "timeout", "240"])
+            .args(["-a", "-s", "-screen 0 1280x1024x24", "dbus-run-session"])
+            .args(bus)
+            .args(["--", "timeout", "240"])
             .arg(env::current_exe().unwrap())
             .arg("--wayland")
             .status()

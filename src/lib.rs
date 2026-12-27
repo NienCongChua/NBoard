@@ -198,6 +198,11 @@ pub fn correction_prefix(input: &str) -> &str {
         .unwrap_or("");
     &input[trimmed.len() - word.len()..]
 }
+/// The rest of that word, behind the caret.
+pub fn correction_suffix(input: &str) -> &str {
+    let end = input.find(|c| !correction::part(c));
+    &input[..end.unwrap_or(input.len())]
+}
 
 impl Session {
     /// A session with its own settings instead of those of the process.
@@ -445,6 +450,12 @@ impl Session {
     /// instead of guessing what lies beyond it.
     pub fn sync_partial(&mut self, left: &str, selection: bool) {
         self.import(left, "", selection, true);
+        self.start_known = false;
+        self.end_known = false;
+    }
+    /// Like `sync_partial`, for the word around the caret.
+    pub fn sync_word(&mut self, left: &str, right: &str) {
+        self.import(left, right, false, true);
         self.start_known = false;
         self.end_known = false;
     }

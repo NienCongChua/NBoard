@@ -1,13 +1,14 @@
-//! The word before the caret, and whether a field is for a password, from
+//! The word around the caret, and whether a field is for a password, from
 //! the accessibility service. It is asked about fields that do not say so
 //! themselves: Chromium on wlroots, and some versions of GTK. Nothing is
 //! registered there, so it never sends anything about other programs.
-use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
+use super::gio::{Bus, Gio, Object, Value};
+use super::service::{self, Programs};
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::process::Command;
-use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
 pub struct Reader {
@@ -22,7 +23,10 @@ pub struct Reader {
 pub struct Answer {
     pub serial: u64,
     pub secret: bool,
-    pub prefix: Option<String>,
+    /// Whether the field hides its text shows only once there is some.
+    pub unsure: bool,
+    /// The word before the caret, and its rest behind it.
+    pub word: Option<(String, String)>,
 }
 
 pub enum Reply {
@@ -36,7 +40,10 @@ pub enum Reply {
 const ANY: u8 = 1;
 const FOUND: u8 = 1;
 const SECRET: u8 = 2;
+const UNSURE: u8 = 4;
 const GONE: u8 = 0;
+/// Up to 32 characters on either side of the caret.
+const LONGEST: usize = 9 + 128 + 1 + 128;
 
 impl Reader {
     pub fn open(args: Option<Vec<OsString>>) -> io::Result<Self> {
@@ -97,7 +104,7 @@ impl Reader {
     }
 
     pub fn reply(&mut self) -> Reply {
-        let mut msg = [0u8; 138];
+        let mut msg = [0u8; LONGEST + 1];
         match self.socket.recv(&mut msg) {
             Ok(0) => Reply::Closed,
             Ok(1) if msg[0] == GONE => {
@@ -115,17 +122,23 @@ impl Reader {
 }
 
 fn context(msg: &[u8]) -> Option<Answer> {
-    if !(9..=137).contains(&msg.len()) {
+    if !(9..=LONGEST).contains(&msg.len()) {
         return None;
     }
-    let prefix = std::str::from_utf8(&msg[9..])
+    let whole = |part: &str, word: &str| part == word && part.chars().count() <= 32;
+    let word = std::str::from_utf8(&msg[9..])
         .ok()
-        .filter(|s| nboard::correction_prefix(s) == *s && s.chars().count() <= 32)
+        .and_then(|text| text.split_once('\0'))
+        .filter(|(left, right)| {
+            whole(left, nboard::correction_prefix(left))
+                && whole(right, nboard::correction_suffix(right))
+        })
         .filter(|_| msg[8] & (FOUND | SECRET) == FOUND);
     Some(Answer {
         serial: u64::from_le_bytes(msg[..8].try_into().ok()?),
         secret: msg[8] & SECRET != 0,
-        prefix: prefix.map(str::to_owned),
+        unsure: msg[8] & (UNSURE | SECRET) == UNSURE,
+        word: word.map(|(left, right)| (left.to_owned(), right.to_owned())),
     })
 }
 
@@ -145,175 +158,59 @@ fn serve(peer: &UnixDatagram, pid: Option<u32>) {
             let _ = peer.send(&[GONE]);
             return;
         };
-        let (secret, prefix) = known.look(if msg[8] == ANY { None } else { pid });
-        let prefix = prefix.filter(|s| s.len() <= 128);
+        let found = known.look(if msg[8] == ANY { None } else { pid });
         let mut packet = msg[..8].to_vec();
-        packet.push((u8::from(prefix.is_some()) * FOUND) | (u8::from(secret) * SECRET));
-        packet.extend(prefix.unwrap_or_default().as_bytes());
+        match found {
+            Found::Nothing => packet.push(0),
+            Found::Secret => packet.push(SECRET),
+            Found::Word(word) => {
+                packet.push(FOUND | if word.unsure { UNSURE } else { 0 });
+                packet.extend(word.left.as_bytes());
+                packet.push(0);
+                packet.extend(word.right.as_bytes());
+            }
+        }
         let _ = peer.send(&packet);
     }
 }
 
-type P = *mut c_void;
-type Str = *const c_char;
-
-/// Of GIO, which is there wherever the service is.
-struct Gio {
-    bus_get: unsafe extern "C" fn(c_int, P, P) -> P,
-    stay: unsafe extern "C" fn(P, c_int),
-    connect: unsafe extern "C" fn(Str, c_int, P, P, P) -> P,
-    call: unsafe extern "C" fn(P, Str, Str, Str, Str, P, P, c_int, c_int, P, P) -> P,
-    parse: unsafe extern "C" fn(P, Str, P, P, P) -> P,
-    sink: unsafe extern "C" fn(P) -> P,
-    unref: unsafe extern "C" fn(P),
-    kind: unsafe extern "C" fn(P) -> Str,
-    size: unsafe extern "C" fn(P) -> usize,
-    child: unsafe extern "C" fn(P, usize) -> P,
-    string: unsafe extern "C" fn(P, *mut usize) -> Str,
-    int: unsafe extern "C" fn(P) -> i32,
-    uint: unsafe extern "C" fn(P) -> u32,
-    drop: unsafe extern "C" fn(P),
+#[derive(Default)]
+struct Word {
+    left: String,
+    right: String,
+    unsure: bool,
 }
-
-impl Gio {
-    // The types are those of the fields.
-    #[allow(clippy::missing_transmute_annotations)]
-    unsafe fn load() -> Option<&'static Self> {
-        #[link(name = "dl")]
-        extern "C" {
-            fn dlopen(file: Str, flags: c_int) -> P;
-            fn dlsym(handle: P, symbol: Str) -> P;
-        }
-        let lib = dlopen(b"libgio-2.0.so.0\0".as_ptr().cast(), 2);
-        if lib.is_null() {
-            return None;
-        }
-        macro_rules! get {
-            ($name:literal) => {{
-                let found = dlsym(lib, concat!($name, "\0").as_ptr().cast());
-                if found.is_null() {
-                    return None;
-                }
-                std::mem::transmute(found)
-            }};
-        }
-        Some(Box::leak(Box::new(Self {
-            bus_get: get!("g_bus_get_sync"),
-            stay: get!("g_dbus_connection_set_exit_on_close"),
-            connect: get!("g_dbus_connection_new_for_address_sync"),
-            call: get!("g_dbus_connection_call_sync"),
-            parse: get!("g_variant_parse"),
-            sink: get!("g_variant_ref_sink"),
-            unref: get!("g_variant_unref"),
-            kind: get!("g_variant_get_type_string"),
-            size: get!("g_variant_n_children"),
-            child: get!("g_variant_get_child_value"),
-            string: get!("g_variant_get_string"),
-            int: get!("g_variant_get_int32"),
-            uint: get!("g_variant_get_uint32"),
-            drop: get!("g_object_unref"),
-        })))
-    }
-}
-
-/// A value that a program sent. Its type is never taken for granted.
-struct Value(P, &'static Gio);
-impl Drop for Value {
-    fn drop(&mut self) {
-        unsafe { (self.1.unref)(self.0) }
-    }
-}
-impl Value {
-    fn is(&self, kind: &[u8]) -> bool {
-        unsafe { CStr::from_ptr((self.1.kind)(self.0)).to_bytes() == kind }
-    }
-    /// A part of a tuple, an array or a variant.
-    fn at(&self, i: usize) -> Option<Self> {
-        let holds = matches!(
-            unsafe { CStr::from_ptr((self.1.kind)(self.0)) }.to_bytes(),
-            [b'(' | b'a' | b'v', ..]
-        );
-        (holds && i < unsafe { (self.1.size)(self.0) })
-            .then(|| Self(unsafe { (self.1.child)(self.0, i) }, self.1))
-    }
-    fn parts(self) -> impl Iterator<Item = Self> {
-        (0..).map_while(move |i| self.at(i))
-    }
-    fn text(&self) -> Option<String> {
-        (self.is(b"s") || self.is(b"o")).then(|| {
-            let text = unsafe { CStr::from_ptr((self.1.string)(self.0, null_mut())) };
-            text.to_string_lossy().into_owned()
-        })
-    }
-    fn int(&self) -> Option<i32> {
-        self.is(b"i").then(|| unsafe { (self.1.int)(self.0) })
-    }
-    fn uint(&self) -> Option<u32> {
-        self.is(b"u").then(|| unsafe { (self.1.uint)(self.0) })
-    }
-}
-
-/// A connection to a bus. Every call has a limit, as a program may hang.
-struct Bus(P, &'static Gio);
-impl Drop for Bus {
-    fn drop(&mut self) {
-        unsafe { (self.1.drop)(self.0) }
-    }
-}
-impl Bus {
-    fn call(&self, to: &Object, method: &str, args: &str, ms: i32) -> Option<Value> {
-        let (interface, member) = method.rsplit_once('.')?;
-        let c = |s: &str| CString::new(s).ok();
-        let (name, path, interface) = (c(&to.name)?, c(&to.path)?, c(interface)?);
-        let (member, args, gio) = (c(member)?, c(args)?, self.1);
-        unsafe {
-            let none = null_mut;
-            let args = (gio.parse)(none(), args.as_ptr(), none(), none(), none());
-            if args.is_null() {
-                return None;
-            }
-            // The arguments must not outlive a call that fails early.
-            let args = Value((gio.sink)(args), gio);
-            let found = (gio.call)(
-                self.0,
-                name.as_ptr(),
-                path.as_ptr(),
-                interface.as_ptr(),
-                member.as_ptr(),
-                args.0,
-                none(),
-                0,
-                ms,
-                none(),
-                none(),
-            );
-            (!found.is_null()).then(|| Value(found, gio))
-        }
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct Object {
-    name: String,
-    path: String,
-}
-impl Object {
-    fn new(name: &str, path: &str) -> Self {
+impl Word {
+    fn new(left: &str, right: &str) -> Self {
         Self {
-            name: name.into(),
-            path: path.into(),
+            left: nboard::correction_prefix(left).to_owned(),
+            right: nboard::correction_suffix(right).to_owned(),
+            unsure: false,
         }
     }
-    fn from(value: &Value) -> Option<Self> {
-        Some(Self {
-            name: value.at(0)?.text()?,
-            path: value.at(1)?.text()?,
-        })
-    }
+}
+enum Found {
+    Nothing,
+    Secret,
+    Word(Word),
+}
+/// A field that has the focus.
+struct Focus {
+    field: Object,
+    secret: bool,
+    /// GTK 4, which can hide text without a word about it.
+    walked: bool,
+}
+
+/// Where programs describe themselves.
+enum Source {
+    Registry(Bus),
+    /// Without such a service on the computer they are connected to NBoard.
+    Here(&'static Programs),
 }
 
 struct Service {
-    bus: Bus,
+    source: Source,
     until: Instant,
 }
 
@@ -328,37 +225,43 @@ const HOLE: char = '\u{fffc}';
 
 impl Service {
     unsafe fn open() -> Option<Self> {
-        let gio = Gio::load()?;
-        let none = null_mut;
-        let session = (gio.bus_get)(2, none(), none());
-        if session.is_null() {
-            return None;
-        }
-        (gio.stay)(session, 0);
-        let session = Bus(session, gio);
-        let launcher = Object::new("org.a11y.Bus", "/org/a11y/bus");
-        let address = session
-            .call(&launcher, "org.a11y.Bus.GetAddress", "()", 3000)?
-            .at(0)?
-            .text()?;
-        let address = CString::new(address).ok()?;
-        // An authenticated client of a message bus.
-        let bus = (gio.connect)(address.as_ptr(), 1 | 8, none(), none(), none());
-        if bus.is_null() {
-            return None;
-        }
-        (gio.stay)(bus, 0);
+        let source = match service::programs() {
+            Some(programs) => Source::Here(programs),
+            None => {
+                let gio = Gio::load()?;
+                let launcher = Object::new("org.a11y.Bus", "/org/a11y/bus");
+                let method = "org.a11y.Bus.GetAddress";
+                let address = Bus::session(gio)?.call(&launcher, method, "()", 3000)?;
+                Source::Registry(Bus::open(&address.at(0)?.text()?, gio)?)
+            }
+        };
         Some(Self {
-            bus: Bus(bus, gio),
+            source,
             until: Instant::now(),
         })
     }
 
+    fn call(&self, to: &Object, method: &str, args: &str, ms: i32) -> Option<Value> {
+        match &self.source {
+            Source::Registry(bus) => bus.call(to, method, args, ms),
+            Source::Here(programs) => programs.call(to, method, args, ms),
+        }
+    }
     fn ask(&self, to: &Object, method: &str, args: &str) -> Option<Value> {
         let left = self.until.saturating_duration_since(Instant::now());
         let ms = left.as_millis().min(60) as i32;
         let method = format!("org.a11y.atspi.{method}");
-        (ms > 0).then(|| self.bus.call(to, &method, args, ms))?
+        (ms > 0).then(|| self.call(to, &method, args, ms))?
+    }
+    fn programs(&self) -> Vec<Object> {
+        match &self.source {
+            Source::Registry(_) => {
+                let root = "/org/a11y/atspi/accessible/root";
+                let root = Object::new("org.a11y.atspi.Registry", root);
+                self.children(&root).collect()
+            }
+            Source::Here(programs) => programs.roots(),
+        }
     }
     fn children(&self, of: &Object) -> impl Iterator<Item = Object> {
         let list = self.ask(of, "Accessible.GetChildren", "()");
@@ -367,10 +270,13 @@ impl Service {
             .filter_map(|child| Object::from(&child))
     }
     fn pid(&self, of: &Object) -> Option<u32> {
-        let bus = Object::new("org.freedesktop.DBus", "/org/freedesktop/DBus");
+        let Source::Registry(bus) = &self.source else {
+            return service::programs()?.pid(&of.name);
+        };
         let method = "org.freedesktop.DBus.GetConnectionUnixProcessID";
         let args = format!("('{}',)", of.name);
-        self.bus.call(&bus, method, &args, 60)?.at(0)?.uint()
+        let to = Object::new("org.freedesktop.DBus", "/org/freedesktop/DBus");
+        bus.call(&to, method, &args, 60)?.at(0)?.uint()
     }
     fn state(&self, window: &Object) -> u32 {
         let state = self.ask(window, "Accessible.GetState", "()");
@@ -383,7 +289,7 @@ impl Service {
         role.and_then(|v| v.at(0)?.uint()) == Some(PASSWORD)
     }
     /// GTK 4 cannot look for it. Its windows are small trees, so go there.
-    fn walk(&self, of: &Object, secret: bool, left: &mut u32) -> Option<(Object, bool)> {
+    fn walk(&self, of: &Object, secret: bool, left: &mut u32) -> Option<Focus> {
         for part in self.children(of) {
             *left = left.checked_sub(1)?;
             let state = self.state(&part);
@@ -393,7 +299,11 @@ impl Service {
             // The part of an entry that has the focus can be inside it.
             let secret = secret || self.secret(&part);
             if state & FOCUSED != 0 && (secret || state & EDITABLE != 0) {
-                return Some((part, secret));
+                return Some(Focus {
+                    field: part,
+                    secret,
+                    walked: true,
+                });
             }
             if let Some(found) = self.walk(&part, secret, left) {
                 return Some(found);
@@ -402,7 +312,7 @@ impl Service {
         None
     }
     /// The program looks for it, which is one call however large a page is.
-    fn focused(&self, window: &Object) -> Option<(Object, bool)> {
+    fn focused(&self, window: &Object) -> Option<Focus> {
         let states = EDITABLE | FOCUSED;
         let rule = format!(
             "(([{states}, 0], 1, @a{{ss}} {{}}, 1, @ai [], 1, @as [], 1, false), uint32 1, 1, true)"
@@ -412,17 +322,20 @@ impl Service {
         };
         let field = Object::from(&found.at(0)?.at(0)?)?;
         let secret = self.secret(&field);
-        Some((field, secret))
+        Some(Focus {
+            field,
+            secret,
+            walked: false,
+        })
     }
 
     /// Whether the field in the active window is for a password, and else
-    /// the word before its caret.
-    fn look(&mut self, pid: Option<u32>) -> (bool, Option<String>) {
+    /// the word at its caret.
+    fn look(&mut self, pid: Option<u32>) -> Found {
         self.until = Instant::now() + Duration::from_millis(400);
-        let root = Object::new("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
         let this = &*self;
-        let mut windows: Vec<(u32, Object)> = this
-            .children(&root)
+        let programs = this.programs().into_iter();
+        let mut windows: Vec<(u32, Object)> = programs
             .filter(|app| pid.is_none() || this.pid(app) == pid)
             .flat_map(|app| this.children(&app))
             .map(|window| (this.state(&window), window))
@@ -441,52 +354,66 @@ impl Service {
             .iter()
             .filter_map(|(_, window)| this.focused(window));
         let fields: Vec<_> = fields.collect();
-        if fields.iter().any(|(_, secret)| *secret) {
-            return (true, None);
+        if fields.iter().any(|f| f.secret) {
+            return Found::Secret;
         }
         // Two windows that both claim the keyboard tell nothing.
-        let [(field, _)] = fields.as_slice() else {
-            return (false, None);
+        let [focus] = fields.as_slice() else {
+            return Found::Nothing;
         };
-        (false, this.word(field.clone()))
+        this.word(focus.field.clone(), focus.walked)
+            .unwrap_or(Found::Nothing)
     }
 
-    fn word(&self, mut field: Object) -> Option<String> {
+    /// GTK 4.6 gives out the text of a field that hides it, but also what is
+    /// drawn in its place.
+    fn hides(&self, field: &Object, at: i32, real: char) -> bool {
+        let drawn = self.ask(field, "Text.GetTextAtOffset", &format!("({at}, uint32 0)"));
+        let drawn = drawn.and_then(|v| v.at(0)?.text()).unwrap_or_default();
+        let mut drawn = drawn.chars();
+        matches!((drawn.next(), drawn.next()), (Some(c), None)
+            if c != real && !c.is_alphanumeric() && !c.is_whitespace())
+    }
+
+    fn word(&self, mut field: Object, walked: bool) -> Option<Found> {
         for _ in 0..12 {
             let args = "('org.a11y.atspi.Text', 'CaretOffset')";
             let method = "org.freedesktop.DBus.Properties.Get";
-            let caret = self.bus.call(&field, method, args, 60)?;
+            let caret = self.call(&field, method, args, 60)?;
             let caret = caret.at(0)?.at(0)?.int().filter(|n| *n >= 0)?;
             let count = self.ask(&field, "Text.GetNSelections", "()")?;
-            if count.at(0)?.int()? > 0 {
-                return Some(String::new());
-            }
+            let selected = count.at(0)?.int()? > 0;
             let range = format!("({}, {caret})", (caret - 32).max(0));
             let text = self.ask(&field, "Text.GetText", &range)?.at(0)?.text()?;
-            let range = format!("({caret}, {})", caret.saturating_add(8));
+            let range = format!("({caret}, {})", caret.saturating_add(32));
             let next = self.ask(&field, "Text.GetText", &range)?.at(0)?.text()?;
-            if !text.ends_with(HOLE) && !next.starts_with(HOLE) {
-                // A tone may belong there, and only the left can be changed.
-                let rest = next.chars().take_while(|c| !c.is_whitespace());
-                let marked = rest.into_iter().any(|c| !c.is_ascii());
-                let word = nboard::correction_prefix(&text);
-                return Some(if marked { "" } else { word }.to_owned());
+            if selected || !text.ends_with(HOLE) && !next.starts_with(HOLE) {
+                let mut word = Word::new(&text, &next);
+                if walked {
+                    let before = text.chars().next_back().map(|c| (caret - 1, c));
+                    match before.or_else(|| Some((caret, next.chars().next()?))) {
+                        Some((at, c)) if self.hides(&field, at, c) => return Some(Found::Secret),
+                        Some(_) => {}
+                        None => word.unsure = true,
+                    }
+                }
+                return Some(Found::Word(if selected { Word::default() } else { word }));
             }
             // An editable host can have one such character for a paragraph.
             // The part with the caret has the actual offsets.
             let caret = |part: &Object| {
                 let args = "('org.a11y.atspi.Text', 'CaretOffset')";
-                let caret = self.bus.call(part, method, args, 60);
+                let caret = self.call(part, method, args, 60);
                 caret
                     .and_then(|v| v.at(0)?.at(0)?.int())
                     .is_some_and(|n| n >= 0)
             };
             let Some(part) = self.children(&field).take(64).find(caret) else {
-                return Some(String::new());
+                return Some(Found::Word(Word::default()));
             };
             field = part;
         }
-        Some(String::new())
+        Some(Found::Word(Word::default()))
     }
 }
 
@@ -516,23 +443,45 @@ mod tests {
             bytes.extend(text);
             context(&bytes)
         };
-        let answer = |secret, prefix: Option<&str>| {
-            Some(Answer {
-                serial: 42,
-                secret,
-                prefix: prefix.map(str::to_owned),
-            })
+        let answer = |word: Option<(&str, &str)>| Answer {
+            serial: 42,
+            word: word.map(|(left, right)| (left.to_owned(), right.to_owned())),
+            ..Answer::default()
         };
         assert_eq!(context(&42u64.to_le_bytes()), None);
+        for (text, word) in [
+            ("dầu \0", Some(("dầu ", ""))),
+            ("ti\0ếng", Some(("ti", "ếng"))),
+            ("\0", Some(("", ""))),
+            ("dầu", None),
+            ("dầu xyz\0", None),
+            ("ti\0ếng cuối", None),
+            ("ti\0ế\0", None),
+        ] {
+            assert_eq!(packet(FOUND, text.as_bytes()), Some(answer(word)), "{text}");
+        }
+        assert_eq!(packet(0, b""), Some(answer(None)));
+        assert_eq!(packet(FOUND, &[0xff, 0]), Some(answer(None)));
+        let long = "a".repeat(33);
         assert_eq!(
-            packet(FOUND, "dầu ".as_bytes()),
-            answer(false, Some("dầu "))
+            packet(FOUND, format!("{long}\0").as_bytes()),
+            Some(answer(None))
         );
-        assert_eq!(packet(0, b""), answer(false, None));
-        assert_eq!(packet(FOUND, "dầu xyz".as_bytes()), answer(false, None));
-        assert_eq!(packet(FOUND, &[0xff]), answer(false, None));
-        assert_eq!(packet(FOUND, &[b'a'; 33]), answer(false, None));
+        assert_eq!(
+            packet(FOUND, format!("\0{long}").as_bytes()),
+            Some(answer(None))
+        );
+        let longest = "\u{1ebf}".repeat(32);
+        let both = format!("{longest}\0{longest}");
+        let word = Some((&*longest, &*longest));
+        assert_eq!(packet(FOUND, both.as_bytes()), Some(answer(word)));
+        let unsure = packet(FOUND | UNSURE, b"\0").unwrap();
+        assert!(unsure.unsure && unsure.word.is_some());
         // What a password is never gets anywhere.
-        assert_eq!(packet(FOUND | SECRET, b"abc"), answer(true, None));
+        let secret = Answer {
+            secret: true,
+            ..answer(None)
+        };
+        assert_eq!(packet(FOUND | SECRET | UNSURE, b"abc\0"), Some(secret));
     }
 }
