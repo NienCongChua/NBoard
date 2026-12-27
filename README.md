@@ -68,7 +68,7 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Hủy dấu bằng cách gõ lặp phím, sửa lỗi bấm nhầm phím cạnh nhau sau Backspace.
 - Hỗ trợ GTK, Qt, Chromium, Electron, Firefox, VS Code, terminal VTE, LibreOffice, WebKitGTK và ứng dụng X11 dùng XIM.
 - Hỗ trợ Wayland trên GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river, COSMIC và Weston, không cần daemon của IBus hay Fcitx.
-- Gõ được trong ứng dụng Flatpak mà không cần `flatpak override`.
+- Gõ được trong ứng dụng Flatpak mà không cần tự chạy `flatpak override`.
 - Khi ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard có thể chuyển sang soạn tạm để tránh ghi thừa chữ. Mô-đun GTK thử lại cách ghi trực tiếp khi chuyển ô.
 - Khi bật tiếng Việt bằng Ctrl+Space, NBoard có thể đổi `tieengs` thành “tiếng”. Trên Qt, nếu vị trí con trỏ chưa được xác nhận hoặc đã đổi, NBoard chỉ bật tiếng Việt cho lần gõ tiếp theo.
 - Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
@@ -344,7 +344,7 @@ NBoard chỉ biết phần chữ đã gõ qua nó trong terminal. Bộ gõ khôn
 <summary><b>Flatpak</b></summary>
 
 
-Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
+Ứng dụng Flatpak chạy trong sandbox và không thấy các mô-đun của NBoard. Chúng hỏi bộ gõ qua cổng `org.freedesktop.portal.IBus`, và `nboard-qt --portal` trả lời cổng này. `nboard default` cài sẵn dịch vụ đó, không cần tự chạy `flatpak override`. Nếu cài Flatpak sau NBoard, chạy lại `nboard default` để ứng dụng Qt cũng nhận được.
 
 Đã thử gõ trong Flatpak thật trên X11 với GNOME Text Editor (GTK 4), Mousepad (GTK 3) và KWrite (Qt 6). Khi một bộ gõ khác đang giữ cổng này, NBoard nhường cho tới lần đăng nhập sau. GTK 3 không báo vùng chọn qua cổng này, nên khi gõ đè lên chữ đang chọn, phím dấu có thể sửa nhầm từ đó.
 
@@ -415,7 +415,10 @@ Mỗi màn hình Wayland chỉ nhận một bộ gõ. Bản NBoard chạy thứ 
 - Trên GTK 3.24.33 và 3.24.34, NBoard dùng `org.gtk.Settings` để đề nghị ứng dụng nạp mô-đun GTK. Mô-đun này kết nối ứng dụng với dịch vụ trợ năng **kể cả khi có `NO_AT_BRIDGE=1`**.
 - Với GTK 4.6.2, nếu ô trống chỉ ẩn chữ mà không khai là ô mật khẩu, NBoard gửi nguyên phím đầu tiên rồi kiểm tra xem chữ có hiện ra không.
 - Ứng dụng không có trong dịch vụ trợ năng, như Firefox: NBoard gửi nguyên chữ đầu tiên rồi hỏi chính ứng dụng xem ô có hiện nó ra không. Ô thường gõ tiếng Việt như mọi khi, ô mật khẩu trên trang web giữ nguyên phím.
-- Nếu một ứng dụng GTK không trả lời cả hai cách, như ứng dụng Flatpak dùng GTK cũ và tắt trợ năng, **NBoard giữ nguyên phím**, vì đó có thể là ô mật khẩu. Nếu chắc chắn đó là ô văn bản thường, khi bộ gõ đang bật, bấm **Ctrl+Shift+Space** để gõ tiếng Việt trong ô đó. Quyền này hết khi ứng dụng báo kích hoạt ô lần nữa. Trên Sway, Hyprland và niri, ứng dụng không dùng GTK, như phần lớn terminal, không bị kiểm tra như vậy.
+- Nếu trợ năng cũng tắt, NBoard cho con trỏ nhích đi rồi về bằng một dấu cách tạm, không ghi vào ô, để GTK cũ gửi chữ của nó ngay. Trên Hyprland và niri, cách này đủ để gõ tiếng Việt trong ô thường và giữ nguyên phím trong ô mật khẩu.
+- Sway và labwc không chuyển tiếp chữ mà GTK gửi muộn, nên ở đó **NBoard giữ nguyên phím**, vì đó có thể là ô mật khẩu. Nếu chắc chắn đó là ô văn bản thường, khi bộ gõ đang bật, bấm **Ctrl+Shift+Space** để gõ tiếng Việt trong ô đó. Quyền này hết khi ứng dụng báo kích hoạt ô lần nữa.
+- Riêng ứng dụng **Flatpak** như vậy trên Sway: NBoard ghi `GTK_IM_MODULE=ibus` vào tệp `~/.local/share/flatpak/overrides/` của ứng dụng đó. **Từ lần mở sau**, ứng dụng hỏi thẳng NBoard qua cổng IBus và gõ được tiếng Việt. NBoard không đổi lựa chọn `GTK_IM_MODULE` có sẵn, và `nboard rollback` hoàn tác phần nó đã ghi.
+- Trên Sway, Hyprland và niri, ứng dụng không dùng GTK, như phần lớn terminal, không bị kiểm tra như vậy.
 - Khi đọc được từ qua trợ năng, NBoard sửa được cả chữ có dấu rời (NFD) ở hai bên con trỏ. Cách này cần ứng dụng di chuyển con trỏ và xóa bằng Delete theo từng cụm chữ. Nếu con trỏ nằm giữa chữ cái và dấu của chính nó, NBoard giữ nguyên phím.
 
 </details>
@@ -448,6 +451,7 @@ path=/home/TEN_BAN/.local/share/nboard-rust/nboard-wayland --backspace
 - Plugin Qt 5.9 cũ không đọc địa chỉ máy chủ riêng của NBoard.
 - Giao diện được thử trên X11 với Linux Mint 22. Trong máy ảo có trình quản lý đăng nhập, các phiên sau được thử từ lúc đăng nhập tới khi gõ: Plasma và labwc (SDDM), GNOME (GDM), COSMIC (greetd) và Hyprland. Ô mật khẩu trên màn hình khóa được thử với GNOME và Plasma. Sway, river, niri, cosmic-comp và GNOME Shell của Fedora 45, Arch, openSUSE, Ubuntu 24.04 và 26.04, Debian 13 được thử trong container. Chưa có phép thử nào trên màn hình và GPU thật.
 - Biên dịch, cài đặt và gõ trong GTK 3 được thử trong Docker với Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora 45, Arch, openSUSE Tumbleweed và Alpine 3.25. Trên Alpine chưa thử Chromium, vì gói của Alpine không khởi động được trong container.
+- Hyprland thật được thử trong máy ảo với bàn phím ảo của máy: foot, Alacritty, Kitty và ô GTK 3. Bộ thử tự động chạy foot và GTK trên niri và Sway.
 - niri từ chối đồ họa phần mềm nên được thử trong máy ảo có GPU ảo (virgl): đăng nhập, rồi gõ đúng trong foot, Firefox 162 và Chromium 159. Máy ARM hoặc i686 thật chưa được thử.
 
 ## Phát triển

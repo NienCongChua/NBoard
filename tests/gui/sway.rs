@@ -70,6 +70,15 @@ pub unsafe fn run(home: &Path) {
             usize::from_str_radix(id.trim_start_matches("0x"), 16).ok()?,
         ))
     });
+    // NBoard asks these which program has the keyboard, as in a real session.
+    for entry in fs::read_dir(home.join("run")).unwrap().flatten() {
+        let name = entry.file_name();
+        for (start, var) in [("sway-ipc.", "SWAYSOCK"), ("niri.", "NIRI_SOCKET")] {
+            if name.as_encoded_bytes().starts_with(start.as_bytes()) {
+                env::set_var(var, entry.path());
+            }
+        }
+    }
     if super::slow::wanted() {
         let _im = Process(
             super::nboard_wayland(home)

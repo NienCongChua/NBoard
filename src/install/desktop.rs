@@ -359,6 +359,7 @@ impl Layout {
         self.accessibility(false)?;
         self.stop_helper("nboard-wayland", "--accessibility");
         self.unset_portal()?;
+        nboard::sandbox::restore(&self.base)?;
         self.unset_kwin()
     }
     pub(super) fn desktops(&self) -> Vec<&'static str> {

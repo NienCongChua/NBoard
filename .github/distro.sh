@@ -39,7 +39,7 @@ fedora)
 arch)
     pacman -Syu --noconfirm --needed rust gcc gtk3 libxtst wayland libxkbcommon ibus dbus \
         xorg-server-xvfb xorg-xauth xorg-xwininfo xclip ttf-dejavu \
-        sway labwc niri chromium firefox at-spi2-core >/dev/null
+        sway labwc niri foot chromium firefox at-spi2-core >/dev/null
     ;;
 opensuse*)
     zypper -nq install cargo gcc libgtk-3-0 libX11-6 libXtst6 libwayland-client0 \
@@ -131,6 +131,10 @@ for only in $suites; do
     echo "== gui $only"
     env "$only" cargo test --offline --locked --features gui-tests --test gui
 done
+if command -v niri >/dev/null; then
+    echo "== GTK and foot on niri"
+    NBOARD_TEST_COMPOSITOR=niri NBOARD_TEST_SWAY=1 NBOARD_TEST_SWAY_NO_BROWSER=1 cargo test --offline --locked --features gui-tests --test gui
+fi
 if command -v firefox >/dev/null; then
     echo "== Firefox in Sway, including passwords"
     NBOARD_TEST_SWAY=1 NBOARD_TEST_SLOW_FIREFOX=1 cargo test --offline --locked --features gui-tests --test gui

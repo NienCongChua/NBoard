@@ -13,10 +13,50 @@ pub fn in_terminal() -> bool {
     tree().is_some_and(|tree| focused(&tree).is_some_and(|app| TERMINALS.contains(&app)))
 }
 
-/// Whether the focused window may belong to GTK, which includes Firefox.
-pub fn uses_gtk() -> bool {
-    let maps = pid().and_then(|pid| std::fs::read(format!("/proc/{pid}/maps")).ok());
-    maps.map_or(true, |maps| has_gtk(&maps))
+/// The program of the focused window, if the compositor tells, and whether
+/// it may use GTK. Firefox does as well.
+pub fn program() -> (Option<u32>, bool) {
+    let pid = pid();
+    let maps = pid.and_then(|pid| std::fs::read(format!("/proc/{pid}/maps")).ok());
+    (pid, maps.map_or(true, |maps| has_gtk(&maps)))
+}
+
+/// The GTK of a program, as (3, 24, 33). Mistakes of old versions have to be
+/// made up for.
+pub type Version = (u32, u32, u32);
+
+pub fn gtk() -> Option<Version> {
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", pid()?)).ok()?;
+    version(&maps)
+}
+
+/// Both last numbers in the name of the library add up to the version.
+fn version(maps: &str) -> Option<Version> {
+    maps.lines().find_map(|line| {
+        let (_, name) = line.split_once("/libgtk-")?;
+        let (major, name) = name.split_once(".so.")?;
+        // " (deleted)" follows after an update.
+        let name = name.split(' ').next()?;
+        let mut parts = name.split('.').skip(1).map(str::parse::<u32>);
+        let sum = parts.next()?.ok()?.checked_add(parts.next()?.ok()?)?;
+        Some((major.parse().ok()?, sum / 100, sum % 100))
+    })
+}
+
+/// A Flatpak application that keeps everything to itself can reach NBoard in
+/// another way when it starts again.
+pub fn redirect(pid: u32) -> Option<()> {
+    let info = std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    let program = std::env::current_exe().ok()?;
+    let base = program
+        .parent()
+        .filter(|dir| dir.ends_with("nboard-rust"))?;
+    match nboard::sandbox::redirect(base, &info) {
+        Ok(true) => eprintln!("NBoard: open this Flatpak application again to type Vietnamese"),
+        Ok(false) => {}
+        Err(e) => eprintln!("NBoard: Flatpak: {e}"),
+    }
+    Some(())
 }
 
 fn has_gtk(maps: &[u8]) -> bool {
@@ -104,7 +144,7 @@ fn after_focus(tree: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_focus, focused, has_gtk, number};
+    use super::{after_focus, focused, has_gtk, number, version};
 
     #[test]
     fn the_focused_window_is_found() {
@@ -130,5 +170,11 @@ mod tests {
         let of = |file| has_gtk((line("libc.so.6") + &line(file)).as_bytes());
         assert!(of("libgtk-3.so.0.2404.29") && of("libgtk-4.so.1.600.2"));
         assert!(!of("libwayland-client.so.0"));
+        let of = |file| version(&(line("libc.so.6") + &line(file)));
+        assert_eq!(of("libgtk-3.so.0.2404.29"), Some((3, 24, 33)));
+        assert_eq!(of("libgtk-3.so.0.2411.32 (deleted)"), Some((3, 24, 43)));
+        assert_eq!(of("libgtk-4.so.1.600.9"), Some((4, 6, 9)));
+        assert_eq!(of("libgtk-4.so.1.1400.5"), Some((4, 14, 5)));
+        assert_eq!(of("libgtk-3.so.0"), None);
     }
 }

@@ -10,6 +10,8 @@ mod english;
 mod extras;
 pub mod guess;
 pub mod patience;
+#[doc(hidden)]
+pub mod sandbox;
 pub mod settings;
 mod telex;
 pub mod turn;
