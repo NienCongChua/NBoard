@@ -108,10 +108,16 @@ impl Echo {
         if self.sent.elapsed() >= ECHO_LIMIT {
             return false;
         }
+        self.missing(field) != Some(false)
+    }
+
+    // The marker is as long as the text, so the caret alone cannot tell
+    // them apart. A frozen renderer may show the marker for any time.
+    unsafe fn missing(&self, field: &Field) -> Option<bool> {
         let Some(start) = self.start(field.caret, field.selected) else {
-            return true;
+            return Some(true);
         };
-        field.read(start, field.caret, |s| s == self.suffix) != Some(true)
+        field.read(start, field.caret, |s| s != self.suffix)
     }
 }
 
@@ -244,9 +250,8 @@ pub(crate) unsafe fn code_terminal(
                 if let Some(field) = check(target).filter(|f| f.code_terminal()) {
                     if pending
                         || echo.is_some_and(|e| {
-                            let age = e.sent.elapsed();
-                            e.incomplete(age, field.caret, field.selected)
-                                || (age < MARKER_LIMIT && e.waiting(&field))
+                            e.incomplete(e.sent.elapsed(), field.caret, field.selected)
+                                || e.missing(&field) == Some(true)
                         })
                     {
                         return true;

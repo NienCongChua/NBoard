@@ -14,6 +14,7 @@ const ASK: Duration = Duration::from_millis(20);
 const ROUND: Duration = Duration::from_millis(15);
 const STABLE: Duration = Duration::from_millis(40);
 const PAUSE: Duration = Duration::from_millis(120);
+const ERASED: Duration = Duration::from_millis(300);
 
 // A client can accept commit_string while ignoring the preceding
 // delete_surrounding_text. Only repair an exact insertion at the original
@@ -139,6 +140,9 @@ pub(super) struct Queue {
     /// The text before the caret when Enter or Tab went out. A word does not
     /// go on after that, even if a slow application still shows it.
     ended: Option<String>,
+    /// Backspace went out right after a composed word. The next key belongs to
+    /// that word, so wait until this is reported before the caret.
+    erased: Option<(String, Instant)>,
 }
 
 impl Queue {
@@ -223,6 +227,7 @@ impl Queue {
         self.last = None;
         self.search = None;
         self.after = None;
+        self.erased = None;
         self.again = false;
         self.erasure = None;
         self.confirmed = None;
@@ -236,6 +241,10 @@ impl Queue {
     }
 
     pub(super) fn update(&mut self, s: &str, cursor: u32, anchor: u32) {
+        let left = s.get(..cursor as usize).unwrap_or_default();
+        if self.erased.as_ref().is_some_and(|(t, _)| left.ends_with(t)) {
+            self.erased = None;
+        }
         self.text = (s.len() <= 4000).then(|| (s.to_owned(), cursor, anchor));
         if self.text.is_none() {
             self.confirmed = None;
@@ -582,6 +591,14 @@ impl Input {
         self.blind.is_some()
             && key.is_some_and(|(sym, flags)| flags & !1 == 0 && !(0xffe1..=0xffee).contains(&sym))
     }
+    /// The next letter replaces everything. GTK would show a composed word
+    /// beside the selection, and the composer may still know the old text.
+    unsafe fn clear_selection(&mut self) {
+        if self.composer.idle() {
+            self.composer.forget();
+        }
+        self.commit("");
+    }
     unsafe fn advance(&mut self) -> Option<Instant> {
         loop {
             self.convert(Instant::now());
@@ -638,6 +655,12 @@ impl Input {
                 wl_proxy_marshal(self.context, 5, -(bytes as i32), bytes + after);
                 wl_proxy_marshal(self.context, 1, self.serial, text.as_ptr());
             }
+            if let Some((_, until)) = &q.erased {
+                if now < *until {
+                    return Some(*until);
+                }
+                q.erased = None;
+            }
             if direct {
                 // Nothing is reported here, so there is nothing to wait for
                 // except that such keys are handled after committed text.
@@ -656,14 +679,35 @@ impl Input {
                         q.moving();
                     }
                 }
-                let (mut enter, mut letter) = (false, false);
+                let (mut enter, mut letter, mut replaced) = (false, false, false);
+                // Once at most in an application that reports nothing.
+                let mut left = None;
                 if let Event::Key(_, _, code, 1) = event {
                     let key = self.layout.key(code);
+                    let key = key.filter(|(sym, _)| !(0xffe1..=0xffee).contains(sym));
                     let key = key.map(|(sym, flags)| Key::from_sym(sym, flags));
-                    enter = key == Some(Key::Break);
+                    // GTK reports the selected word as if the caret were
+                    // behind it. The next letter must not edit that word.
                     letter = matches!(key, Some(Key::Char(_)));
+                    replaced = letter && q.selecting;
+                    if key.is_some() {
+                        q.selecting = key == Some(Key::Select);
+                    }
+                    enter = key == Some(Key::Break);
+                    let fresh = self.composer.idle() && self.composed && !self.mute;
+                    if key == Some(Key::Backspace) && fresh && !self.terminal {
+                        let mut word = self.word.clone();
+                        word.pop();
+                        left = Some(word).filter(|word| !word.is_empty());
+                    }
+                }
+                if replaced && !self.disabled && !self.terminal {
+                    self.clear_selection();
                 }
                 self.deliver(event);
+                if let Some((q, left)) = self.kwin.as_mut().zip(left) {
+                    q.erased = Some((left, now + ERASED));
+                }
                 if let Some(q) = self.kwin.as_mut().filter(|_| enter || letter) {
                     let word = self.word.trim();
                     q.ended = (enter && !word.is_empty()).then(|| word.to_owned());
@@ -709,6 +753,7 @@ impl Input {
             };
             q.careful = self.mute;
             q.prompt = self.whole;
+            let replaced = q.selecting && q.careful && matches!(key, Some(Key::Char(_)));
             if key.is_some_and(|key| q.prepare(&mut self.editor, key, now)) {
                 q.events.push_front(event);
                 wl_proxy_marshal(self.context, 1, self.serial, name!(""));
@@ -716,6 +761,9 @@ impl Input {
             }
             if let (Some(Key::Backspace), Event::Key(_, _, code, 1)) = (key, event) {
                 q.held_backspace = Some(code);
+            }
+            if replaced {
+                self.clear_selection();
             }
             self.deliver(event);
         }
@@ -725,6 +773,21 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_after_backspace_waits_for_the_shorter_word() {
+        let mut q = Queue {
+            erased: Some(("dầu".into(), Instant::now() + ERASED)),
+            ..Queue::default()
+        };
+        // Reports from before the word, and from before Backspace.
+        for (text, cursor) in [("", 0), ("dầu ", 6), ("dầu cuối", 0)] {
+            q.update(text, cursor, cursor);
+            assert!(q.erased.is_some(), "{text:?}");
+        }
+        q.update("xin dầu", 9, 9);
+        assert!(q.erased.is_none());
+    }
 
     #[test]
     fn a_word_from_before_enter_is_over_even_without_an_answer() {

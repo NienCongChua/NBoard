@@ -1501,6 +1501,22 @@ impl Pending {
             g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
         }
     }
+    // Write the text right after a replacement that is still to be checked,
+    // and check both together.
+    unsafe fn append(&mut self, ctx: Ptr) {
+        let text = std::mem::take(&mut self.text);
+        let n = text.chars().count() as i32;
+        if let (Some(r), Ok(new)) = (&mut self.replaced, CString::new(text.as_bytes())) {
+            if n > 0 {
+                r.total += n;
+                self.end += n;
+                self.start = self.end;
+                self.expected += &text;
+                self.since = Instant::now();
+                g_signal_emit_by_name(ctx, cstr!("commit"), new.as_ptr());
+            }
+        }
+    }
     fn accepts_batch(&mut self, current: &Field) -> bool {
         // While Ctrl+A propagates, an older internal suffix selection may
         // be visible. Let the browser apply Ctrl+A to the whole first word
@@ -2002,6 +2018,14 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
         return false;
     }
     if (boundary || p.batch.is_some()) && p.selecting.is_none() && p.start == p.end {
+        // The editor may have put the last replacement in the wrong place,
+        // and only its answer tells. Saving must not end that check.
+        let unproven = save && s.cached.get() == p.field.obj && p.unproven();
+        if unproven {
+            p.append(ctx);
+            p.schedule(ctx, s);
+            return false;
+        }
         if !p.text.is_empty() && s.cached.get() == p.field.obj {
             if check(p.field.obj).is_some() {
                 p.write(ctx);
@@ -2037,7 +2061,7 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
                 if save && p.wait_for_editor(s) {
                     p.schedule(ctx, s);
                 }
-                break;
+                return false;
             };
             if !p.advance(ctx, &current) || !p.queued() {
                 break;
@@ -2049,7 +2073,7 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
                 if save {
                     p.schedule(ctx, s);
                 }
-                break;
+                return false;
             }
             if g_main_context_iteration(nil(), 0) == 0 {
                 let pause = if deadline.saturating_duration_since(Instant::now())
@@ -2061,6 +2085,9 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
                 };
                 std::thread::sleep(Duration::from_micros(pause));
             }
+        }
+        if save && !p.queued() && s.cached.get() == p.field.obj && p.unproven() {
+            p.schedule(ctx, s);
         }
         return false;
     }
