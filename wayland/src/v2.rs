@@ -521,9 +521,11 @@ impl Field {
             let confirmed = self.waiting.is_some() && self.editor.confirmed(&text, cursor, anchor);
             if self.waiting.is_some()
                 && !self.refreshing
-                && (halfway || !change.external || behind)
+                && (halfway || !change.external || behind || !news)
                 && !confirmed
             {
+                // GTK 3.24.33 repeats the text from before a Backspace and
+                // calls it an outside change.
                 // Replacement may echo the deletion before the insertion.
                 if self.even() {
                     self.waiting = None;
@@ -2274,6 +2276,29 @@ mod tests {
         assert!(report("90 đ"));
         assert!(!report("90 đô"));
         assert_eq!(field.editor.press(Key::Char('j')).text, "ộ");
+    }
+
+    #[test]
+    fn the_text_from_before_a_backspace_is_no_answer() {
+        let mut field = Field {
+            pending: activation("dầu ", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        assert!(field.editor.press(Key::Backspace).forward);
+        field.length = usize::MAX;
+        field.waiting = Some(Instant::now() + Duration::from_millis(100));
+        for (text, waits) in [("dầu ", true), ("dầu", false)] {
+            field.pending = Update {
+                text: Some((text.into(), text.len() as u32, text.len() as u32)),
+                external: true,
+                ..Update::default()
+            };
+            field.done();
+            assert_eq!(field.waiting.is_some(), waits);
+            assert_eq!(field.editor.left(), "dầu");
+        }
+        assert_eq!(field.editor.press(Key::Char('d')).text, "đầu");
     }
 
     #[test]
