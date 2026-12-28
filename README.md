@@ -252,6 +252,7 @@ Các lệnh sau chỉ thay đổi môi trường của ứng dụng được m�
 ~/.local/bin/nboard run firefox --no-remote -P
 ~/.local/bin/nboard qt kate -n
 ~/.local/bin/nboard xim xed --standalone
+~/.local/bin/nboard direct kitty
 ~/.local/bin/nboard editor
 ~/.local/bin/nboard convert 'Tooi yeeu tieengs Vieetj'
 ~~~

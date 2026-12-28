@@ -42,6 +42,22 @@ fn connected(sockets: &str, path: &str) -> bool {
     })
 }
 
+/// What `nboard direct` does for each program that it started.
+fn direct() -> Vec<(String, String)> {
+    let Some(dir) = env::var_os("XDG_RUNTIME_DIR") else {
+        return vec![];
+    };
+    let all = fs::read_dir(dir).into_iter().flatten().flatten();
+    all.filter_map(|file| {
+        let name = file.file_name();
+        let pid = name.to_str()?.strip_prefix("nboard-direct-")?;
+        let program = fs::read_to_string(Path::new("/proc").join(pid).join("comm")).ok()?;
+        let state = fs::read_to_string(file.path()).ok()?;
+        Some((program.trim().to_owned(), state.trim().to_owned()))
+    })
+    .collect()
+}
+
 impl Layout {
     /// The sockets at which NBoard waits for GNOME.
     fn gnome_sockets(&self) -> Vec<String> {
@@ -169,6 +185,9 @@ pub fn examine() -> Vec<Finding> {
                 format!("Tắt {other} trong danh sách ứng dụng tự khởi động"),
             ));
         }
+    }
+    for (program, state) in direct() {
+        all.push(good(format!("nboard direct {program}: {state}")));
     }
     if wayland {
         for name in ["GTK_IM_MODULE", "QT_IM_MODULE"] {

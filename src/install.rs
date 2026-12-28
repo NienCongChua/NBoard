@@ -295,6 +295,11 @@ impl Layout {
                 c.args(args);
                 c
             }
+            "direct" if enabled => {
+                let mut c = Command::new(self.base.join("nboard-xim"));
+                c.arg("--direct").args(args);
+                c
+            }
             "code" => {
                 let mut c = Command::new("code");
                 c.arg("--new-window").arg("--").args(args);

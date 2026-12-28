@@ -113,6 +113,7 @@ impl Context {
                 if id != 2 && self.attrs[id] != value {
                     self.forget();
                     d.watch_input(value as usize);
+                    d.serves(value as usize);
                 }
                 self.attrs[id] = value;
             }

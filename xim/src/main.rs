@@ -1,6 +1,7 @@
 //! Process- or session-scoped XIM endpoint for legacy X11 applications.
 //! Xlib handles X11 transport and COMPOUND_TEXT conversion only.
 mod context;
+mod direct;
 mod probe;
 mod protocol;
 use protocol::Client;
@@ -179,6 +180,7 @@ struct Display {
     connect: Id,
     more: Id,
     pid: Id,
+    serving: Id,
     backspace: u8,
     right: u8,
     chord: u8,
@@ -219,6 +221,23 @@ impl Display {
         }
     }
 
+    /// Leave a mark, so that `nboard direct` keeps its hands off this window.
+    fn serves(&self, w: Id) {
+        if w > 1 && w != self.root {
+            unsafe {
+                XChangeProperty(
+                    self.raw,
+                    w,
+                    self.serving,
+                    6,
+                    32,
+                    0,
+                    (&1usize as *const Id).cast(),
+                    1,
+                );
+            }
+        }
+    }
     fn watch(&self, w: Id) {
         if w > 1 && w != self.root && w != self.owner {
             unsafe {
@@ -273,6 +292,7 @@ impl Display {
             connect: atom("_XIM_XCONNECT"),
             more: atom("_XIM_MOREDATA"),
             pid: atom("_NET_WM_PID"),
+            serving: atom("_NBOARD_XIM"),
             backspace: XKeysymToKeycode(raw, 0xff08),
             right: XKeysymToKeycode(raw, 0xff53),
             chord: XKeysymToKeycode(raw, probe::CHORD_SYM),
@@ -677,6 +697,16 @@ fn main() -> io::Result<()> {
     let program = args
         .next()
         .ok_or_else(|| io::Error::other("nboard xim PROGRAM [ARGS]"))?;
+    if program == "--direct-worker" {
+        let pid = args.next().and_then(|s| s.to_str()?.parse().ok());
+        return direct::work(pid.ok_or_else(|| io::Error::other("Missing PID"))?);
+    }
+    if program == "--direct" {
+        let program = args
+            .next()
+            .ok_or_else(|| io::Error::other("nboard direct PROGRAM [ARGS]"))?;
+        std::process::exit(direct::run(program, args)?);
+    }
     let mut d = unsafe { Display::start()? };
     nboard::settings::watch("");
     if program == "--session" {
