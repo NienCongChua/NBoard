@@ -43,6 +43,8 @@ from pathlib import Path
 
 MARKER = "# managed-by: nboard-vscode-a11y-shim"
 
+# The usual names of the launchers. Microsoft's packages now use an application
+# ID instead (com.microsoft.VSCode.desktop), see runs_editor.
 EDITORS = {
     "code": "code.desktop",
     "code-insiders": "code-insiders.desktop",
@@ -69,8 +71,28 @@ def shim_path(editor: str) -> Path:
     return local_bin_dir() / editor
 
 
-def desktop_dest_path(editor: str) -> Path:
-    return xdg_data_home() / "applications" / EDITORS[editor]
+def runs_editor(p: Path, editor: str) -> bool:
+    """Whether this launcher is in the menu and starts that very program."""
+    try:
+        lines = p.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if "NoDisplay=true" in lines:
+        return False
+    run = next((line[5:].strip() for line in lines if line.startswith("Exec=")), "")
+    program = run[1:].split('"', 1)[0] if run.startswith('"') else run.split(" ", 1)[0]
+    return os.path.basename(program) == editor
+
+
+def desktop_dest_paths(editor: str) -> list[Path]:
+    """The launchers of this user for that editor, whatever their name."""
+    apps = xdg_data_home() / "applications"
+    usual = apps / EDITORS[editor]
+    return [usual] + [
+        p
+        for p in sorted(apps.glob("*.desktop"))
+        if p != usual and file_has_marker(p) and runs_editor(p, editor)
+    ]
 
 
 def is_shim_dir(p: Path) -> bool:
@@ -119,19 +141,16 @@ def find_real_editor(editor: str) -> str | None:
 
 def find_system_desktop_file(editor: str) -> Path | None:
     """Find the system .desktop file via XDG_DATA_DIRS, then fallback dirs."""
-    name = EDITORS[editor]
     data_dirs_env = os.environ.get("XDG_DATA_DIRS", "")
-    candidates: list[Path] = []
-    for raw_dir in data_dirs_env.split(os.pathsep):
-        if not raw_dir:
-            continue
-        candidates.append(Path(raw_dir) / "applications" / name)
-    for d in SYSTEM_APP_DIRS:
-        candidates.append(Path(d) / name)
-
-    for c in candidates:
-        if c.is_file():
-            return c
+    dirs = [Path(d) / "applications" for d in data_dirs_env.split(os.pathsep) if d]
+    dirs += [Path(d) for d in SYSTEM_APP_DIRS]
+    for d in dirs:
+        if (d / EDITORS[editor]).is_file():
+            return d / EDITORS[editor]
+    for d in dirs:
+        for p in sorted(d.glob("*.desktop")):
+            if runs_editor(p, editor):
+                return p
     return None
 
 
@@ -277,7 +296,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         print(f"could not locate system desktop file for '{editor}'", file=sys.stderr)
         return 1
 
-    desktop_dest = desktop_dest_path(editor)
+    # The same ID as the system file, so that this one takes its place.
+    desktop_dest = xdg_data_home() / "applications" / desktop_src_path.name
     if desktop_dest.exists() and not file_has_marker(desktop_dest):
         print(f"refusing to overwrite existing unmanaged file: {desktop_dest}", file=sys.stderr)
         return 1
@@ -331,7 +351,6 @@ def cmd_remove(args: argparse.Namespace) -> int:
         return 2
 
     shim_dest = shim_path(editor)
-    desktop_dest = desktop_dest_path(editor)
     removed = []
 
     if shim_dest.exists():
@@ -341,7 +360,9 @@ def cmd_remove(args: argparse.Namespace) -> int:
         else:
             print(f"skip (not managed by this tool): {shim_dest}", file=sys.stderr)
 
-    if desktop_dest.exists():
+    for desktop_dest in desktop_dest_paths(editor):
+        if not desktop_dest.exists():
+            continue
         if file_has_marker(desktop_dest):
             desktop_dest.unlink()
             removed.append(str(desktop_dest))
@@ -358,9 +379,9 @@ def cmd_remove(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     editor = args.editor
     shim_dest = shim_path(editor)
-    desktop_dest = desktop_dest_path(editor)
     print(f"shim:     {shim_dest} managed={file_has_marker(shim_dest) if shim_dest.exists() else False} exists={shim_dest.exists()}")
-    print(f"launcher: {desktop_dest} managed={file_has_marker(desktop_dest) if desktop_dest.exists() else False} exists={desktop_dest.exists()}")
+    for desktop_dest in desktop_dest_paths(editor):
+        print(f"launcher: {desktop_dest} managed={file_has_marker(desktop_dest) if desktop_dest.exists() else False} exists={desktop_dest.exists()}")
     return 0
 
 
@@ -479,6 +500,27 @@ def cmd_test(args: argparse.Namespace) -> int:
         check("rewrite_desktop_exec rejects unsafe shim path", True)
 
     with tempfile.TemporaryDirectory() as td:
+        apps = Path(td) / "system" / "applications"
+        apps.mkdir(parents=True)
+        real = Path(td) / "real-code"
+        real.write_text("")
+        old = {k: os.environ.get(k) for k in ("HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS")}
+        os.environ.update(
+            HOME=td, XDG_DATA_HOME=f"{td}/user", XDG_DATA_DIRS=str(apps.parent)
+        )
+        (apps / "other.desktop").write_text("[Desktop Entry]\nExec=/usr/bin/other %F\n")
+        (apps / "a.UrlHandler.desktop").write_text(
+            "[Desktop Entry]\nExec=/usr/share/code/code --open-url %U\nNoDisplay=true\n"
+        )
+        for name in ("com.microsoft.VSCode.desktop", "code.desktop"):
+            (apps / name).write_text(src_text)
+            made = Path(td) / "user" / "applications" / name
+            ns = argparse.Namespace(editor="code", real_bin=str(real), desktop_src=None)
+            check(f"installs next to {name}", cmd_install(ns) == 0 and file_has_marker(made))
+            check(f"removes {name}", cmd_remove(ns) == 0 and not made.exists())
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+
         substr_file = Path(td) / "substr.txt"
         substr_file.write_text(f"foo {MARKER} bar\n")
         check(
