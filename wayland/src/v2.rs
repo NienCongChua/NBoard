@@ -1360,15 +1360,16 @@ impl Client {
     /// which often announces itself a moment after the old one is gone.
     unsafe fn leave(&mut self, listening: bool) {
         let now = Instant::now();
-        if listening && self.crossing.take().is_some() {
-            self.tabbed = None;
-            return;
-        }
-        let followed = self.tabbed.take();
-        if followed.map_or(true, |t| now - t >= SLOWEST) || self.virtual_kb.is_null() {
+        let followed = self.tabbed.take().is_some_and(|t| now - t < SLOWEST);
+        if !(followed || self.crossing.is_some()) || self.virtual_kb.is_null() {
             self.crossing = None;
             self.queue.clear();
-        } else if !listening {
+        } else if listening {
+            self.crossing = None;
+        } else if self.field.active {
+            // The next field is one for a password: all of it goes there.
+            self.arrive();
+        } else if self.crossing.is_none() {
             self.crossing = Some(now + CROSSING);
         }
     }
