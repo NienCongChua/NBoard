@@ -157,7 +157,11 @@ pub const KEYS: [(&str, &str, &str); 15] = [
     ("latex", "on|off", "Đổi \\alpha, \\leq… thành ký hiệu"),
     ("chat", "on|off", "Viết tắt chat: ko, dc, vs…"),
     ("short", "on|off", "Gõ ngắn: g, h, k cuối từ là ng, nh, ch"),
-    ("typo", "on|off", "Sửa hai phím gõ ngược thứ tự: phmi"),
+    (
+        "typo",
+        "on|off",
+        "Sửa phím gõ ngược hoặc gõ lặp: phmi, ttieens",
+    ),
     ("guess", "on|off", "Đoán dấu khi gõ không dấu: toi di hoc"),
     ("rescue", "on|off", "Đổi chữ vừa gõ khi bật tiếng Việt"),
     ("vietnamese", "on|off", "Bật tiếng Việt khi mở ứng dụng"),

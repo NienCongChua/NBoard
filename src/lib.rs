@@ -805,16 +805,21 @@ impl Session {
         let same = typed == shown;
         if rules.english
             && (english::always(typed) || !same && english::in_context(typed, before))
+            && !(self.literal && english::escaped(typed, shown))
             && !english::phrase(typed, before)
         {
             return (!same).then(|| typed.clone());
         }
-        // Undoing a mark is deliberate, so only restored keys are repaired.
-        if (same || !self.literal) && !telex::valid(shown) {
-            let repaired = rules.repair.then(|| self.repaired()).flatten();
-            return repaired
-                .or_else(|| rules.short.then(|| self.shortened()).flatten())
-                .or_else(|| rules.typo.then(|| self.swapped()).flatten());
+        // Undoing a mark is deliberate, so only restored keys are repaired. But
+        // nobody undoes the o of "vowjtooi" and leaves the mark below it.
+        if (same || !self.literal || !shown.is_ascii()) && !telex::valid(shown) {
+            let slip = rules
+                .typo
+                .then(|| self.swapped().or_else(|| self.doubled()));
+            return slip
+                .flatten()
+                .or_else(|| rules.repair.then(|| self.repaired()).flatten())
+                .or_else(|| rules.short.then(|| self.shortened()).flatten());
         }
         None
     }
@@ -898,6 +903,32 @@ impl Session {
         }
         found
     }
+    // A key that was hit twice, "ttieens", if leaving out one makes only one
+    // word, and one that has a mark.
+    fn doubled(&self) -> Option<String> {
+        let keys = self.typed.as_str();
+        if !(4..=12).contains(&keys.len())
+            || english::kept(keys)
+            || !keys.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        for at in 1..keys.len() {
+            if keys.as_bytes()[at] != keys.as_bytes()[at - 1] {
+                continue;
+            }
+            let less = format!("{}{}", &keys[..at], &keys[at + 1..]);
+            let Some(word) = self.spelled(&less).filter(|w| !w.is_ascii()) else {
+                continue;
+            };
+            if found.as_ref().is_some_and(|f| *f != word) {
+                return None;
+            }
+            found = Some(word);
+        }
+        found
+    }
     // Vietnamese keys with a slip in them. Each repair wants a mark that
     // English spelling does not produce by itself.
     fn repaired(&self) -> Option<String> {
@@ -916,20 +947,12 @@ impl Session {
                 .iter()
                 .any(|pair| keys.contains(pair))
         };
-        if !close(&typed) {
-            return None;
-        }
-        // An extra key at the end: dduowjcd.
-        if let Some(word) = spell(&typed[..typed.len() - 1]) {
-            if shaped(&word) && telex::has_tone(&word) {
-                return Some(word);
-            }
-        }
         // A short ending: nhuwg, khoog.
         if let Some(at) = typed.rfind(['g', 'G']) {
             let vowel = |b: u8| b"aeiouwy".contains(&b.to_ascii_lowercase());
             let tail = &typed[at + 1..];
             if at > 1
+                && close(&typed)
                 && vowel(typed.as_bytes()[at - 1])
                 && tail
                     .bytes()
@@ -946,16 +969,36 @@ impl Session {
                 }
             }
         }
-        // A missing Space: coongty. Only one way to split it may exist.
+        if let Some(words) = self.split(close) {
+            return Some(words);
+        }
+        if !close(&typed) {
+            return None;
+        }
+        // An extra key at the end: dduowjcd.
+        let word = spell(&typed[..typed.len() - 1])?;
+        (shaped(&word) && telex::has_tone(&word)).then_some(word)
+    }
+    // A missing Space: coongty, cungfbanj. Only one way to split it may exist.
+    fn split(&self, close: impl Fn(&str) -> bool) -> Option<String> {
+        let typed = self.typed.as_str();
+        let vowel = |b: u8| b"aeiouwy".contains(&b.to_ascii_lowercase());
+        let tone = |b: u8| b"sfrxj12345".contains(&b.to_ascii_lowercase());
         let mut found = None;
         for at in 2..typed.len() - 1 {
-            if b"aeiouwy".contains(&typed.as_bytes()[at].to_ascii_lowercase()) {
+            let (before, here) = (typed.as_bytes()[at - 1], typed.as_bytes()[at]);
+            // A word begins with a vowel only where a tone key ended the last.
+            let yeu = here == b'y' && typed.as_bytes()[at + 1] == b'e';
+            if vowel(here) && !yeu && !tone(before) {
                 continue;
             }
-            let (Some(a), Some(b)) = (spell(&typed[..at]), spell(&typed[at..])) else {
+            let (left, right) = typed.split_at(at);
+            let (Some(a), Some(b)) = (self.spelled(left), self.spelled(right)) else {
                 continue;
             };
-            if shaped(&a) && close(&typed[..at]) {
+            // Both have marks, or the first is no English spelling.
+            let marked = tone(before) && telex::has_tone(&a) && !b.is_ascii();
+            if marked || telex::shaped(&a) && close(left) {
                 if found.is_some() {
                     return None;
                 }
@@ -1092,9 +1135,31 @@ impl Session {
         }
         let known = shown.is_empty() || !self.typed.is_empty();
         let mut covered = false;
+        let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
+        if rules.english
+            && self.literal
+            && self.composed.is_none()
+            && !again
+            && english::always(&self.typed)
+            && english::escaped(&self.typed, &shown)
+            && !english::known(&format!("{shown}{c}"))
+        {
+            // "carr" was "car", but "carry" keeps both.
+            covered = true;
+            self.left.truncate(start);
+            self.left.push_str(&self.typed);
+            self.raw.clone_from(&self.typed);
+        }
         if let Some(composed) = self.composed.take() {
-            let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
-            if self.literal && !again {
+            let mut meant = composed.clone();
+            meant.push(c);
+            if self.literal && !again && english::known(&meant) {
+                // "tesst" is how "test" is typed, and not the name Tess.
+                self.left.truncate(start);
+                self.left.push_str(&composed);
+                self.raw.clone_from(&composed);
+                covered = true;
+            } else if self.literal && !again {
                 // "password" cannot become Vietnamese any more, so
                 // "passwords" goes on from what is shown. Only "passs"
                 // still means the keys that write "pass".
@@ -1131,6 +1196,7 @@ impl Session {
         // way to "công" more often than it is English.
         rules.english
             && (self.literal || telex::has_tone(word) || telex::impossible(word))
+            && !(self.literal && english::escaped(&self.typed, word))
             && english::always(&self.typed)
             && !english::phrase(&self.typed, &self.before(start))
             || rules.code && english::identifier(&self.typed, word)

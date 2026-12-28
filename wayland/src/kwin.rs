@@ -105,6 +105,8 @@ pub(super) struct Queue {
     search: Option<Search>,
     /// Text that follows Backspace keys.
     after: Option<(Instant, String)>,
+    /// A letter that is composed after Backspace took it out of the field.
+    letter: Option<(Instant, char)>,
     /// Ask the application again.
     again: bool,
     /// Its reports were wrong or late before.
@@ -227,6 +229,7 @@ impl Queue {
         self.last = None;
         self.search = None;
         self.after = None;
+        self.letter = None;
         self.erased = None;
         self.again = false;
         self.erasure = None;
@@ -251,6 +254,12 @@ impl Queue {
             self.insertion = None;
             self.empty_since = None;
         }
+    }
+
+    pub(super) fn compose_later(&mut self, c: char, now: Instant) -> Duration {
+        const WAIT: Duration = Duration::from_millis(12);
+        self.letter = Some((now + WAIT, c));
+        WAIT
     }
 
     /// Take over an edit whose deletion can be observed.
@@ -616,6 +625,18 @@ impl Input {
                     self.composed = true;
                     self.reports = false;
                 }
+            }
+            if let Some(until) = self.probing(Instant::now()) {
+                return Some(until);
+            }
+            if let Some((until, c)) = self.kwin.as_mut().and_then(|q| q.letter.take()) {
+                if Instant::now() < until {
+                    if let Some(q) = &mut self.kwin {
+                        q.letter = Some((until, c));
+                    }
+                    return Some(until);
+                }
+                self.compose(Key::Char(c));
             }
             let direct = self.terminal || self.composing();
             let q = self.kwin.as_mut()?;

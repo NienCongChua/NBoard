@@ -64,6 +64,120 @@ fn code_is_left_alone() {
 }
 
 #[test]
+fn english_sentences_stay_english() {
+    let same = [
+        "I didn't see it, and he doesn't either. ",
+        "It isn't here, so I wasn't sure. ",
+        "Tom did his homework. ",
+        "How did they find us? ",
+        "Why is it too late? ",
+        "I have been here before. ",
+        "She was last in line. ",
+        "At last we are home. ",
+        "She owns two cars. ",
+    ];
+    let same: Vec<_> = same.iter().map(|s| (*s, *s)).collect();
+    all(&same, Settings::default());
+    all(
+        &[
+            // The same keys in Vietnamese.
+            ("bee owr ddaau ", "bê ở đâu "),
+            ("ho lao, bij lao ", "ho lao, bị lao "),
+            ("Tom ddi did ", "Tom đi đi "),
+            ("ddi tung toes ", "đi tung tóe "),
+            ("Krong Pawcs vaf Krông Noo ", "Krong Pắc và Krông Nô "),
+            ("Kroong Pawcs ", "Krông Pắc "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn a_second_key_takes_back_the_mark_of_an_english_word() {
+    all(
+        &[
+            ("carr xong ", "car xong "),
+            ("carrs ", "cars "),
+            ("tesst ", "test "),
+            ("losst ", "lost "),
+            // The names, and words that go on from them.
+            ("carrr ", "carr "),
+            ("carry carrots barrow ", "carry carrots barrow "),
+            (
+                "pass passwords glasses classes ",
+                "pass passwords glasses classes ",
+            ),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn a_missing_space_after_a_marked_vowel_is_repaired() {
+    all(
+        &[
+            ("vowjtooi ", "vợ tôi "),
+            ("lamfmootj vieecj ", "làm một việc "),
+            ("tooiyeeu ", "tôi yêu "),
+            ("bijooms ", "bị ốm "),
+            // English, names and code of the same shape.
+            (
+                "harvest carpet airport hotspot ",
+                "harvest carpet airport hotspot ",
+            ),
+            ("Parsetree Hanoi Marseille ", "Parsetree Hanoi Marseille "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
+fn a_key_hit_twice_is_repaired_when_asked_for() {
+    let typo = Settings {
+        typo: true,
+        ..Settings::default()
+    };
+    all(
+        &[
+            ("ttieens thanhhf hooiij ", "tiến thành hội "),
+            (
+                "hello butter tennis running ",
+                "hello butter tennis running ",
+            ),
+        ],
+        typo,
+    );
+}
+
+#[test]
+fn signs_of_code_keep_the_word_before_them() {
+    let same = [
+        "max(price) ",
+        "max_retries = 3 ",
+        "MAX_BUFFER_SIZE ",
+        "vans_count ",
+        "vans.com ",
+        "vans.txt ",
+        "```rust\n",
+        "wss://example.com ",
+        "ps aux ",
+        "ORDER BY id DESC ",
+    ];
+    let same: Vec<_> = same.iter().map(|s| (*s, *s)).collect();
+    all(&same, Settings::default());
+    all(
+        &[
+            // A sentence that goes on without a space is no file or site.
+            ("vans.tooi ", "ván.tôi "),
+            ("ddi hocj.Com ", "đi học.Com "),
+            ("vaf (max) ", "và (mã) "),
+            ("mucj tieeu(mowis) ", "mục tiêu(mới) "),
+        ],
+        Settings::default(),
+    );
+}
+
+#[test]
 fn addresses_keep_the_name_as_typed() {
     let same = |keys: &str, settings: &Settings| {
         let mut table = Vec::new();

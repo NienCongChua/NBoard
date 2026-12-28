@@ -145,10 +145,14 @@ struct State {
     missed: Cell<Option<std::time::Instant>>,
     breaking: Cell<bool>,
     deferred: RefCell<String>,
+    // Tab went out and the next field does not have the focus yet.
+    crossing: Cell<Option<accessible::Crossing>>,
     web_edit: Cell<Option<std::time::Instant>>,
     webkit: webkit::Commands,
     select_all_until: Cell<Option<std::time::Instant>>,
     completion: Cell<Option<(i32, i32)>>,
+    // CLICKS at the last letter, if no other key came since.
+    lettered: Cell<Option<usize>>,
     pending: RefCell<Option<accessible::Pending>>,
     suspended: Cell<Option<Box<accessible::Suspended>>>,
     startup: startup::Startup,
@@ -188,12 +192,14 @@ impl Default for State {
             missed: Cell::new(None),
             breaking: Cell::new(false),
             deferred: RefCell::default(),
+            crossing: Cell::new(None),
             ignored: RefCell::default(),
             strikes: Cell::new(0),
             web_edit: Cell::new(None),
             webkit: webkit::Commands::default(),
             select_all_until: Cell::new(None),
             completion: Cell::new(None),
+            lettered: Cell::new(None),
             pending: RefCell::new(None),
             suspended: Cell::default(),
             startup: startup::Startup::new(),
@@ -265,6 +271,7 @@ unsafe extern "C" fn client(ctx: Ptr, window: Ptr) {
         s.startup.close();
         s.suspended.set(None);
         s.completion.set(None);
+        s.lettered.set(None);
         s.input.borrow_mut().clear();
         s.webkit.client(ctx, s.widget.get(), w);
         State::track(&s.widget, w);
@@ -275,6 +282,7 @@ unsafe extern "C" fn enter(ctx: Ptr) {
         return;
     }
     if state(ctx).widget.get().is_null() {
+        accessible::crossed(state(ctx), true);
         state(ctx).startup.enter();
         accessible::activate();
         accessible::resume_batch(ctx, state(ctx));
@@ -289,6 +297,7 @@ unsafe extern "C" fn reset(ctx: Ptr) {
         return;
     }
     state(ctx).completion.set(None);
+    state(ctx).lettered.set(None);
     accessible::reset_batch(state(ctx));
     state(ctx).startup.reset();
 }
@@ -310,9 +319,12 @@ unsafe extern "C" fn leave(ctx: Ptr) {
     state(ctx).function_key.set(None);
     state(ctx).missed.set(None);
     state(ctx).breaking.set(false);
-    state(ctx).deferred.borrow_mut().clear();
+    if !accessible::crossed(state(ctx), false) {
+        state(ctx).deferred.borrow_mut().clear();
+    }
     state(ctx).select_all_until.set(None);
     state(ctx).completion.set(None);
+    state(ctx).lettered.set(None);
     state(ctx).moz_typed.take();
     state(ctx).input.borrow_mut().clear();
 }
@@ -341,7 +353,38 @@ unsafe fn hidden_entry(w: Ptr) -> bool {
 }
 
 unsafe fn sensitive(ctx: Ptr, w: Ptr) -> bool {
-    (MAJOR.load(Relaxed) >= 3 && private_input(input_properties(ctx))) || hidden_entry(w)
+    (MAJOR.load(Relaxed) >= 3 && private_input(input_properties(ctx)))
+        || hidden_entry(w)
+        || is_widget(w, cstr!("VteTerminal")) && asks_secret(w)
+}
+
+// `sudo`, `ssh` and `read -s` read whole lines and show nothing of them. A
+// shell that edits its own line turns off both.
+fn hides_line(local: u32) -> bool {
+    const ICANON: u32 = 0o2;
+    const ECHO: u32 = 0o10;
+    local & (ICANON | ECHO) == ICANON
+}
+
+// The master side of a terminal tells the settings of the program in it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+unsafe fn asks_secret(w: Ptr) -> bool {
+    extern "C" {
+        fn tcgetattr(fd: i32, to: *mut u32) -> i32;
+    }
+    let pty = symbol!("vte_terminal_get_pty", unsafe extern "C" fn(Ptr) -> Ptr);
+    let fd = symbol!("vte_pty_get_fd", unsafe extern "C" fn(Ptr) -> i32);
+    let (Some(pty), Some(fd)) = (pty, fd) else {
+        return false;
+    };
+    let pty = pty(w);
+    // Larger than any `struct termios`: input, output, control, local, ...
+    let mut settings = [0u32; 64];
+    !pty.is_null() && tcgetattr(fd(pty), settings.as_mut_ptr()) == 0 && hides_line(settings[3])
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn asks_secret(_: Ptr) -> bool {
+    false
 }
 
 unsafe fn selected(w: Ptr) -> bool {
@@ -462,6 +505,7 @@ unsafe fn process(
         s.pending.take();
         s.select_all_until.set(None);
         s.completion.set(None);
+        s.lettered.set(None);
         let typed = std::mem::take(&mut *s.input.borrow_mut());
         if !was {
             rescue(ctx, event, s, typed);
@@ -478,6 +522,7 @@ unsafe fn process(
         s.pending.take();
         s.select_all_until.set(None);
         s.completion.set(None);
+        s.lettered.set(None);
         if enabled || webkit4 || sensitive(ctx, s.widget.get()) {
             s.input.borrow_mut().clear();
         } else if (0xffe1..=0xffee).contains(&sym) {
@@ -504,6 +549,8 @@ unsafe fn process(
     }
     // Only the next printable key may continue a confirmed URL prefix.
     let completion = s.completion.take().filter(|_| matches!(k, Key::Char(_)));
+    let clicks = matches!(k, Key::Char(_)).then(|| CLICKS.load(Relaxed));
+    let typing = s.lettered.replace(clicks) == clicks && clicks.is_some();
     // Ctrl+A is forwarded to Chromium. Its ATK snapshot can still describe
     // the old, unselected word when the first replacement key arrives.
     let mut replacing_all = false;
@@ -630,11 +677,14 @@ unsafe fn process(
         return s.preedit.filter(ctx, s, sym, flags);
     }
     let known = !continuing && !local && edits && sync(ctx, s);
-    let field = if !known && s.widget.get().is_null() && edits {
+    let mut field = if !known && s.widget.get().is_null() && edits {
         accessible::focused(s)
     } else {
         None
     };
+    if let Some(f) = field.as_mut().filter(|_| typing) {
+        f.offer(s.input.borrow().prefix());
+    }
     if let Some(f) = &field {
         if (replacing_all && !f.selected)
             || (matches!(k, Key::Char(_))
@@ -953,6 +1003,10 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         s.busy.set(false);
         return 1;
     }
+    if accessible::cross(ctx, s, sym, flags) {
+        s.busy.set(false);
+        return 1;
+    }
     // Resolving an outstanding selection on Tab/Return or editor save can
     // dispatch GLib callbacks. Pin the context until the filter unwinds.
     extern "C" {
@@ -960,8 +1014,10 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         fn g_object_unref(obj: Ptr);
     }
     let save = editor_save(sym, flags);
-    let pin = (nboard::turn::is_tab((sym, flags)) || matches!(sym, 0xff0d | 0xff8d) || save)
-        && s.widget.get().is_null();
+    let tab = nboard::turn::is_tab((sym, flags));
+    let pin = (tab || matches!(sym, 0xff0d | 0xff8d) || save) && s.widget.get().is_null();
+    // The letters behind it belong to the next field.
+    let crosses = pin && tab && startup::Startup::chromium() && ENABLED.load(Relaxed);
     if pin {
         g_object_ref(ctx);
     }
@@ -978,14 +1034,16 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         accessible::drain_chars(ctx, s);
     }
     s.breaking
-        .set(pin && (matches!(sym, 0xff0d | 0xff8d) || save));
+        .set(pin && (crosses || matches!(sym, 0xff0d | 0xff8d) || save));
     let mut native = false;
     let mut consumed = process(ctx, event, s, sym, flags, &mut native);
     s.breaking.set(false);
     if matches!(sym, 0xff0d | 0xff8d) && !consumed && s.widget.get().is_null() {
         s.after_enter.set(Some(std::time::Instant::now()));
     }
-    if !s.deferred.borrow().is_empty() && pin {
+    if crosses && !consumed {
+        accessible::set_out(ctx, s);
+    } else if !s.deferred.borrow().is_empty() && pin {
         accessible::resume_after_boundary(ctx);
     }
     if !consumed {
@@ -1304,6 +1362,14 @@ unsafe fn web_delete(w: Ptr, event: Ptr, n: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{completed, restore_spaces};
+
+    #[test]
+    fn only_hidden_lines_are_secret() {
+        let (icanon, echo) = (0o2, 0o10);
+        assert!(hides_line(icanon));
+        // A program that echoes, and a shell that edits the line itself.
+        assert!(!hides_line(icanon | echo) && !hides_line(0) && !hides_line(echo));
+    }
 
     #[test]
     fn only_a_completion_changes_behind_the_caret() {
