@@ -1264,8 +1264,9 @@ impl Pending {
 
     /// The page may have completed the word that was just written.
     unsafe fn notice(&self, current: &mut Field) {
+        // It may stand in for an earlier suggestion. That one starts before
+        // `end`, so the two cannot be mistaken for each other.
         let ours = self.selecting.is_none()
-            && self.selection.is_none()
             && self.batch.is_none()
             && current.target == self.field.target
             && current.selected
