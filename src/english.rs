@@ -167,19 +167,6 @@ pub(crate) fn known(typed: &str) -> bool {
     always(typed) || LIKELY.has(&word) || AFTER.has(&word)
 }
 
-/// "carr" is a name, but also how one writes "car" where "car" gives "cả":
-/// the second key that takes the mark back leaves an English word.
-pub(crate) fn escaped(typed: &str, shown: &str) -> bool {
-    let mut keys = typed.bytes().rev();
-    let last = keys.next();
-    last.is_some_and(|b| b"sfrxj".contains(&b.to_ascii_lowercase()))
-        && last == keys.next()
-        && typed.len() == shown.len() + 1
-        && typed.starts_with(shown)
-        && !always(shown)
-        && known(shown)
-}
-
 /// What the text between two dots says about the text in front of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {

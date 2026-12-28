@@ -810,7 +810,6 @@ impl Session {
         let same = typed == shown;
         if rules.english
             && (english::always(typed) || !same && english::in_context(typed, before))
-            && !(self.literal && english::escaped(typed, shown))
             && !english::phrase(typed, before)
         {
             return (!same).then(|| typed.clone());
@@ -1150,20 +1149,6 @@ impl Session {
         let known = shown.is_empty() || !self.typed.is_empty();
         let mut covered = false;
         let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
-        if rules.english
-            && self.literal
-            && self.composed.is_none()
-            && !again
-            && english::always(&self.typed)
-            && english::escaped(&self.typed, &shown)
-            && !english::known(&format!("{shown}{c}"))
-        {
-            // "carr" was "car", but "carry" keeps both.
-            covered = true;
-            self.left.truncate(start);
-            self.left.push_str(&self.typed);
-            self.raw.clone_from(&self.typed);
-        }
         if let Some(composed) = self.composed.take() {
             let mut meant = composed.clone();
             meant.push(c);
@@ -1210,7 +1195,6 @@ impl Session {
         // way to "công" more often than it is English.
         rules.english
             && (self.literal || telex::has_tone(word) || telex::impossible(word))
-            && !(self.literal && english::escaped(&self.typed, word))
             && english::always(&self.typed)
             && !english::phrase(&self.typed, &self.before(start))
             || rules.code && english::identifier(&self.typed, word)
