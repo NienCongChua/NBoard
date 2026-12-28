@@ -3447,4 +3447,39 @@ mod tests {
         assert_eq!(field.serial, 1);
         assert!(field.waiting.is_none());
     }
+
+    #[test]
+    fn the_same_field_can_be_announced_again() {
+        let mut field = Field {
+            pending: activation("la", true),
+            ..Field::default()
+        };
+        assert!(field.done() && !field.again);
+        // niri does so for Firefox. No field was left.
+        field.pending = activation("la", true);
+        assert!(field.done() && field.again);
+        field.pending = Update {
+            left: true,
+            ..activation("", true)
+        };
+        assert!(field.done() && !field.again);
+    }
+
+    #[test]
+    fn a_question_without_an_answer_means_an_empty_field() {
+        for (keeps_quiet, left) in [(true, ""), (false, "tin")] {
+            let mut field = Field {
+                pending: activation("tin", true),
+                surrounding: true,
+                keeps_quiet,
+                ..Field::default()
+            };
+            assert!(field.done());
+            field.surrounding = true;
+            field.refreshing = true;
+            field.waiting = Some(Instant::now() + Duration::from_millis(100));
+            assert!(field.done());
+            assert_eq!(field.editor.left(), left);
+        }
+    }
 }

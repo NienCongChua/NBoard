@@ -628,4 +628,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_page_empties_a_field_between_two_letters() {
+        assert!(super::emptied("l", "đây l"));
+        assert!(super::emptied("là", "đây là"));
+        // All of it is there, or it is another text.
+        for left in ["", "đây l", "đ", "m"] {
+            assert!(!super::emptied(left, "đây l"), "{left}");
+        }
+    }
 }
