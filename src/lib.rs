@@ -823,8 +823,13 @@ impl Session {
                 .or_else(|| rules.short.then(|| self.shortened()).flatten())
                 .or_else(|| rules.typo.then(slip).flatten())
                 // A key far behind took back half of a mark: "Paẻte" for
-                // "Parsetree". No word is written like that.
-                .or_else(|| (self.literal && !same && !shown.is_ascii()).then(|| typed.clone()));
+                // "Parsetree". In "đw" for "ddww" the user did that.
+                .or_else(|| {
+                    let mut most = shown.chars();
+                    most.next_back();
+                    let odd = !shown.is_ascii() && !telex::valid(most.as_str());
+                    (self.literal && !same && odd).then(|| typed.clone())
+                });
         }
         None
     }
