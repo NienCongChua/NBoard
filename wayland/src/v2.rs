@@ -119,6 +119,9 @@ struct Field {
     moved: Option<Instant>,
     /// A key like Left went out and nothing was reported since.
     stale: bool,
+    /// That was not Return, and no letter was typed since: the word before
+    /// the caret is another one.
+    strayed: bool,
     disabled: bool,
     /// This compositor says nothing about a text that is empty.
     keeps_quiet: bool,
@@ -208,6 +211,8 @@ struct Field {
     /// The text was another one, and letters seem to be missing in it. Or the
     /// page took them away: then it stays as it is.
     missing: bool,
+    /// When the text was last another one than before.
+    moving: Option<Instant>,
     /// The text as it is if the application inserts and does not delete.
     ignored: Option<(String, u32, u32)>,
     /// How many edits in a row were never confirmed, and how the words are
@@ -630,6 +635,7 @@ impl Field {
             self.composer = None;
             self.late = false;
             self.stale = false;
+            self.strayed = false;
             self.steady = false;
             self.direct = false;
             self.repeat = None;
@@ -696,8 +702,12 @@ impl Field {
                 let soon = Instant::now() + Duration::from_millis(100);
                 self.waiting = self.waiting.map(|t| t.min(soon));
             }
+            if news {
+                self.moving = Some(Instant::now());
+            }
             self.seen.clone_from(&change.text);
             self.stale = false;
+            self.strayed = false;
         }
         if !listen || self.disabled || self.secret {
             self.editor.reset();
@@ -775,15 +785,19 @@ impl Field {
                 return listen;
             }
             let typed = self.flying.as_deref().filter(|_| cursor == anchor);
-            if self.waiting.is_some() && typed.is_some_and(|typed| emptied(left, typed)) {
+            // An old text can end like that by chance.
+            let emptied = news && typed.is_some_and(|typed| emptied(left, typed));
+            if self.waiting.is_some() && emptied {
                 // Whoever caused that, the last letter is there.
                 self.typed = None;
                 self.waiting = None;
                 self.editor.reset();
             }
             if self.missing && !news && self.asked >= 2 {
-                let quiet = self.patience.limit(ASK_MOST, EXTRA * 4 / 5);
-                if self.typed.is_some_and(|t| t.elapsed() >= quiet) {
+                // A slow page may only be behind, and shows one after another.
+                let quiet = self.patience.limit(ASK_MOST, SLOWEST / 2) * 2;
+                let last = self.typed.max(self.moving);
+                if self.typed.is_some() && last.is_some_and(|t| t.elapsed() >= quiet) {
                     self.typed = None;
                     self.waiting = None;
                     self.editor.reset();
@@ -2237,7 +2251,10 @@ impl Client {
                     wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
                 }
-                if self.field.stale && self.field.surrounding && matches!(key, Key::Char(_)) {
+                if self.field.surrounding
+                    && matches!(key, Key::Char(_))
+                    && std::mem::take(&mut self.field.strayed)
+                {
                     // It does not tell where the caret went.
                     self.field.editor.reset();
                 }
@@ -2250,6 +2267,7 @@ impl Client {
                 self.field.selecting = key == Key::Select;
                 let moves = !matches!(key, Key::Char(_) | Key::Backspace);
                 self.field.stale |= moves;
+                self.field.strayed |= moves && key != Key::Break;
                 let left = self.field.editor.left();
                 self.field.ended = (key == Key::Break).then(|| left.to_owned());
                 self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
@@ -3480,6 +3498,38 @@ mod tests {
             field.waiting = Some(Instant::now() + Duration::from_millis(100));
             assert!(field.done());
             assert_eq!(field.editor.left(), left);
+        }
+    }
+
+    #[test]
+    fn a_slow_page_is_not_one_that_emptied_its_field() {
+        let mut field = Field {
+            pending: activation("a", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        field.surrounding = true;
+        field.editor.reset();
+        field.flying = Some(String::new());
+        for c in "xin cha".chars() {
+            field.editor.press(Key::Char(c));
+            field.flying.as_mut().unwrap().push(c);
+        }
+        field.typed = Some(Instant::now());
+        field.waiting = Some(Instant::now() + SLOWEST);
+        field.length = usize::MAX;
+        // The text from before Return, which ends like the new one.
+        field.pending.text = Some(("a".into(), 1, 1));
+        field.done();
+        assert!(field.waiting.is_some());
+        assert_eq!(field.editor.left(), "xin cha");
+        // The page shows one letter after another, and is asked meanwhile.
+        for (text, asked) in [("", 0), ("xin", 1), ("xin", 3)] {
+            field.asked = asked;
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert!(field.waiting.is_some(), "{text}");
         }
     }
 }
