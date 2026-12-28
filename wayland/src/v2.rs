@@ -117,6 +117,8 @@ struct Field {
     /// Until when text waits after a key like Left. Firefox reports the new
     /// place some time before it deletes there.
     moved: Option<Instant>,
+    /// The end of what was written while composing, with the Returns in it.
+    wrote: String,
     /// A key like Left went out and nothing was reported since.
     stale: bool,
     /// That was not Return, and no letter was typed since: the word before
@@ -387,6 +389,23 @@ impl Field {
         self.probed += u8::from(ask);
         ask
     }
+    /// Whether the key after the last word took effect, or the page did
+    /// something else with it. A report from before then ends earlier.
+    fn gone_on(&self, text: &Option<(String, u32, u32)>) -> bool {
+        text.clone().map(plain).is_some_and(|(text, at, _)| {
+            let left = text.get(..at as usize).unwrap_or_default();
+            // Firefox may tell no more than the line.
+            let shows = |end: &str| left.ends_with(end) || !left.is_empty() && end.ends_with(left);
+            let mut ends = self.wrote.char_indices().skip(1).map(|(i, _)| i);
+            shows(&self.wrote) || !ends.any(|i| shows(&self.wrote[..i]))
+        })
+    }
+    fn write(&mut self, text: &str) {
+        self.wrote.push_str(text);
+        if let Some((i, _)) = self.wrote.char_indices().rev().nth(47) {
+            self.wrote.drain(..i);
+        }
+    }
     /// No report confirmed the last key in time.
     fn missed(&mut self) {
         if self.length != usize::MAX {
@@ -632,7 +651,10 @@ impl Field {
             self.probed = if mute { 2 } else { 0 };
             self.ignored = None;
             self.strikes = 0;
-            self.composer = None;
+            if self.composer.take().is_some() {
+                self.wrote.clear();
+                self.moved = None;
+            }
             self.late = false;
             self.stale = false;
             self.strayed = false;
@@ -704,6 +726,9 @@ impl Field {
             }
             if news {
                 self.moving = Some(Instant::now());
+            }
+            if news && self.composer.is_some() && self.gone_on(&change.text) {
+                self.moved = None;
             }
             self.seen.clone_from(&change.text);
             self.stale = false;
@@ -1615,7 +1640,9 @@ impl Client {
     fn next_step(&mut self) -> Option<Instant> {
         if self.flight.is_none() && self.field.waiting.is_none() {
             if let Some(until) = self.held_back() {
-                return Some(until);
+                let asks = self.field.composer.is_some() && self.pulse.is_null();
+                let ask = self.field.ask.filter(|_| asks);
+                return Some(ask.map_or(until, |t| t.min(until)));
             }
         }
         if self.flight.as_ref().is_some_and(|f| f.held) {
@@ -1899,7 +1926,13 @@ impl Client {
                 }
                 self.field.waiting = None;
             }
-            if self.held_back().is_some() || self.early() || self.finding_out() {
+            if self.held_back().is_some() {
+                if self.field.composer.is_some() {
+                    self.inquire();
+                }
+                return;
+            }
+            if self.early() || self.finding_out() {
                 return;
             }
             match self.queue.pop_front() {
@@ -2140,6 +2173,22 @@ impl Client {
                 if let Some(composer) = &mut self.field.composer {
                     let idle = composer.idle();
                     let step = composer.key(key);
+                    self.field.write(&step.commit);
+                    if !step.consumed {
+                        // Firefox drops Return if the next word begins before
+                        // the page has seen that key.
+                        let usual = self.field.patience.usual().unwrap_or_default();
+                        let now = Instant::now();
+                        let limit = if key == Key::Break {
+                            self.field.write("\n");
+                            (usual * 4).clamp(EXTRA, SLOWEST / 2)
+                        } else {
+                            EXTRA / 2
+                        };
+                        self.field.moved = Some(now + limit);
+                        self.field.asked = 0;
+                        self.field.ask = Some(now + SLOW);
+                    }
                     if step.consumed {
                         self.eaten.insert(code);
                     } else if idle {
@@ -3531,5 +3580,44 @@ mod tests {
             field.done();
             assert!(field.waiting.is_some(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_word_waits_until_return_took_effect() {
+        let mut field = Field {
+            pending: activation("xin", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        field.composer = Some(Composer::default());
+        field.write("chào ");
+        field.write("\n");
+        // From before the space, before Return, and with both.
+        for (text, done) in [
+            ("xin chào", false),
+            ("xin chào ", false),
+            ("xin chào \n", true),
+        ] {
+            field.moved = Some(Instant::now() + SLOWEST);
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert_eq!(field.moved.is_none(), done, "{text:?}");
+        }
+        // Firefox only tells the line the caret is in.
+        field.write("em \n");
+        for (text, done) in [("em ", false), ("em \n", true)] {
+            field.moved = Some(Instant::now() + SLOWEST);
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert_eq!(field.moved.is_none(), done, "{text:?}");
+        }
+        // A chat sends the text and empties its field.
+        field.write("em \n");
+        field.moved = Some(Instant::now() + SLOWEST);
+        field.pending.text = Some((String::new(), 0, 0));
+        field.done();
+        assert!(field.moved.is_none());
     }
 }
