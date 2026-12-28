@@ -532,6 +532,9 @@ impl Session {
             let changed = text != self.typed;
             return self.substitute(start, &text, changed);
         }
+        if let Some(edit) = self.dotted(&rules, &shown) {
+            return edit;
+        }
         if let Some((from, text)) = self.guess(&rules, guessed.as_deref(), &shown, start) {
             let edit = self.substitute(from, &text, true);
             if let Some((keys, _)) = &mut self.undo {
@@ -552,19 +555,53 @@ impl Session {
         self.address(c).unwrap_or_else(|| self.finish_word())
     }
     fn address(&mut self, c: char) -> Option<Edit> {
-        if c != '@' || !self.rules().code {
-            return None;
-        }
+        // A sign that only code and English put right behind a word:
+        // "vans_count", "max(price)", "didn't".
+        let word = match c {
+            '@' => false,
+            '_' | '(' | '[' | '=' => english::known(&self.typed),
+            '\'' | '’' => english::negated(&self.typed),
+            _ => return None,
+        };
         let rules = self.rules();
-        let word = self.word();
-        let macros = |key: &str| rules.macros && rules.table.contains_key(&key.to_lowercase());
-        if macros(&self.typed) || macros(word) {
+        if !(rules.code || rules.english && c != '@') || c != '@' && !word {
             return None;
         }
-        let mut from = self.left.len() - word.len();
+        let shown = self.word();
+        let macros = |key: &str| rules.macros && rules.table.contains_key(&key.to_lowercase());
+        if macros(&self.typed) || macros(shown) {
+            return None;
+        }
         // What the user made of an English word stays: "coffee".
+        if c != '@' && (shown.is_ascii() || self.composed.is_some()) {
+            return None;
+        }
+        self.as_typed(c == '@')
+    }
+    // The name of a file or site, "vans.com": its last part has just ended.
+    // Vietnamese goes on without a space there as well, "đi.Tôi", so only
+    // known endings count, and most of them only after an English word.
+    fn dotted(&mut self, rules: &Settings, shown: &str) -> Option<Edit> {
+        let (text, keys) = self.token.as_ref()?;
+        let keys = keys.strip_suffix('.')?;
+        if !rules.code || text.is_ascii() || self.typed != shown {
+            return None;
+        }
+        let known = keys
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .all(english::known);
+        match english::ending(shown)? {
+            english::Ending::Suffix if !known => None,
+            _ => self.as_typed(true),
+        }
+    }
+    // Give back the keys of this word, and of those before it in the token.
+    fn as_typed(&mut self, token: bool) -> Option<Edit> {
+        let word = self.word();
+        let mut from = self.left.len() - word.len();
         let mut keys = keys_of(word, &self.typed)?.to_owned();
-        if let Some((shown, typed)) = &self.token {
+        if let Some((shown, typed)) = self.token.as_ref().filter(|_| token) {
             let start = token_start(&self.left[..from]);
             if self.replacement.is_none() && self.left[start..from] == **shown {
                 from = start;

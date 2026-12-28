@@ -1249,10 +1249,18 @@ unsafe fn moz_delete(ctx: Ptr, s: &State, w: Ptr, event: Ptr, n: i32) -> bool {
 }
 
 // Text behind the caret stays the same while letters are typed before it. A
-// completion is used up letter by letter, or was not there before.
+// completion is used up letter by letter, or was not there before. A letter
+// typed over a selection also leaves less text behind it, but the end of the
+// same text: "xanh mới" becomes " mới".
 fn completed(typed: &(String, String, usize), left: &str, right: &str, clicks: usize) -> bool {
     let (expected, behind, clicked) = typed;
-    !right.is_empty() && right != behind && left == expected && clicks == *clicked
+    let replaced = behind.strip_suffix(right).is_some_and(|gone| {
+        let used = expected.chars().next_back().map(char::to_lowercase);
+        let mut gone = gone.chars();
+        let first = gone.next().map(char::to_lowercase);
+        gone.next().is_some() || !first.into_iter().flatten().eq(used.into_iter().flatten())
+    });
+    !right.is_empty() && right != behind && !replaced && left == expected && clicks == *clicked
 }
 
 // WebKitGTK versions that don't implement delete-surrounding still accept
@@ -1305,6 +1313,9 @@ mod tests {
         // Letters typed inside a word or between brackets.
         assert!(!completed(&typed("đâ", "y"), "đâ", "y", 1));
         assert!(!completed(&typed("(a", ")"), "(a", ")", 1));
+        // A letter over the selected "xanh" of "áo xanh mới".
+        assert!(!completed(&typed("áo d", "xanh mới"), "áo d", " mới", 1));
+        assert!(!completed(&typed("d", "x mới"), "d", " mới", 1));
         // The caret moved meanwhile, or the report is late.
         assert!(!completed(&typed("đây", ""), "đâ", "y", 1));
         assert!(!completed(&typed("d", ""), "d", "ocs.vn/", 2));

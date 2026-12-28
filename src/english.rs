@@ -12,13 +12,13 @@ static KEPT: List<128> = List::new(include_str!("kept.txt"));
 /// English unless the user asks for the syllable: it is rare, or people type
 /// it in another order.
 static ALWAYS: List<32> = List::new(
-    " airs arms away born box busy buys charm chasm chose coast cost costs deems deer def \
-    defer dense deps dest dir dirs disc dns docs donor donors doom door dose dot dots down \
+    " airs arms aux away born box busy buys charm chasm chose coast cost costs deems deer def \
+    defer dense deps desc dest dir dirs disc dns docs donor donors doom door dose dot dots down \
     dust err es ex gas gown gun guys harm her hoax honor honors horns hose if ifs ins ios \
     ips is isp keeps loans lose mere more norm norms nose of ops or os ox photos queue \
     queues refer refs res reset rose says see seem seems sees sense soon sworn taxi teens \
     term test texts themes thorn those tips toes torn town towns trees trips troops turn \
-    ups us usr vars visa vows war was wax wi won worn wrong ",
+    ups us usr vars visa vows war was wax wi won worn wrong ws wss ",
 );
 
 /// English unless the sentence is Vietnamese so far.
@@ -32,15 +32,32 @@ static LIKELY: List<32> = List::new(
 /// English only in a sentence that is clearly English so far.
 static AFTER: List<32> = List::new(
     " asm bar bars bats bee beer bees bet bets bow bows buts cans caps car cast cats chair chaos \
-    char chats chef cow cows cups cuts did gays hair hats hits its keen last lawn lens \
-    lets lots mans mar max mix moon nest nets noon nuts own queen quest quits rats rest \
-    roots rust seen sense sets sex sits six songs sons stats tar teen theme there these \
+    char chats chef cops cow cows cups cuts did gays hair hats hits its keen last lawn lens \
+    lets liar lots mans mar max mix moon nest nets noon nuts own owns queen quest quits rats rest \
+    rex roots rust seen sense sets sex sits six songs sons stats tar teen theme there these \
     thus tons too tow vans vary ",
 );
 
 /// Names, English only with a capital.
 static NAMES: List<32> =
-    List::new(" gary laos laura lisa lois luis mari mars mary maya mira nora rex rosa thor usa ");
+    List::new(" gary laos laura lisa lois luis mari mars mary maya mira nora rosa thor usa ");
+
+/// English names that are Vietnamese syllables without marks. Nobody writes
+/// "tom" for "tôm" with this input method on.
+static PEOPLE: List<32> = List::new(" ben dan don ken leo sam tim tom ");
+
+/// What stands before "'t" and is a syllable once typed.
+static NEGATED: List<32> = List::new(" didn doesn hasn isn wasn ");
+
+/// The end of a web address. Vietnamese words are left out, such as "ai".
+static DOMAINS: List<32> = List::new(" biz com dev edu gov info io net org vn xyz ");
+
+/// The end of a file name or address that can also have a Vietnamese name in
+/// front of it, or start the next sentence.
+static SUFFIXES: List<32> = List::new(
+    " ai app cfg co conf cpp css csv db doc docx exe gif go gz html ini java jpeg jpg js json \
+    lock log md me pdf php png ppt pptx py rs sh sql svg tar toml ts txt xls xlsx xml yaml yml zip ",
+);
 
 /// Unaccented words both languages use. They say nothing about the sentence.
 static NEUTRAL: List<32> = List::new(
@@ -138,9 +155,37 @@ pub(crate) fn always(typed: &str) -> bool {
         || typed.starts_with(|c: char| c.is_ascii_uppercase()) && NAMES.has(&word)
 }
 
+/// The first half of "didn't" and the like.
+pub(crate) fn negated(typed: &str) -> bool {
+    NEGATED.has(&ascii_lower(typed))
+}
+
+/// A word that is also English, whatever the sentence says. Only for text
+/// that a sign of code has already set apart.
+pub(crate) fn known(typed: &str) -> bool {
+    let word = ascii_lower(typed);
+    always(typed) || LIKELY.has(&word) || AFTER.has(&word)
+}
+
+/// What the text between two dots says about the text in front of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Domain,
+    Suffix,
+}
+pub(crate) fn ending(word: &str) -> Option<Ending> {
+    let word = ascii_lower(word);
+    if DOMAINS.has(&word) {
+        Some(Ending::Domain)
+    } else {
+        SUFFIXES.has(&word).then_some(Ending::Suffix)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     English,
+    Name,
     Vietnamese,
     Neutral,
 }
@@ -149,6 +194,13 @@ fn kind(word: &str) -> Kind {
         return Kind::Vietnamese;
     }
     let lower = ascii_lower(word);
+    if word.contains('\'') {
+        // "don't", "I'm": no syllable has an apostrophe inside.
+        return Kind::English;
+    }
+    if word.starts_with(|c: char| c.is_ascii_uppercase()) && PEOPLE.has(&lower) {
+        return Kind::Name;
+    }
     if word == "I" || ALWAYS.has(&lower) || LIKELY.has(&lower) {
         Kind::English
     } else if NEUTRAL.has(&lower) {
@@ -168,6 +220,7 @@ pub(crate) fn phrase(typed: &str, before: &str) -> bool {
     let keys: &[&str] = match last.map(str::to_lowercase).as_deref() {
         Some("bánh") => &["test", "us"],
         Some("nói" | "bốc") => &["docs"],
+        Some("tung" | "bắn") => &["toes"],
         _ => return false,
     };
     keys.iter().any(|w| typed.eq_ignore_ascii_case(w))
@@ -184,8 +237,9 @@ static COUNT: List<32> = List::new(
 /// Words that only English grammar uses. One noun or name says little:
 /// "Firefox sẽ", "server tên gì".
 static GRAMMAR: List<32> = List::new(
-    " are and been but does for from had has have he her his i is it its my not of our she \
-    that the their they this very was we were what when where which who will with would you your ",
+    " are and because been but does for from had has have he her his how i if is it its my not of \
+    our she that the their they this very was we were what when where which who why will with \
+    would you your ",
 );
 
 /// Whether a word that also spells a syllable is English after `before`.
@@ -206,12 +260,14 @@ pub(crate) fn in_context(typed: &str, before: &str) -> bool {
         .next()
         .unwrap_or("");
     let words = sentence
-        .rsplit(|c: char| !telex::letter(c))
+        .rsplit(|c: char| !telex::letter(c) && c != '\'')
+        .map(|w| w.trim_matches('\''))
         .filter(|w| !w.is_empty());
     let last = gap.rsplit(|c: char| !telex::letter(c)).next().unwrap_or("");
     let lower = last.to_lowercase();
     match word.as_ref() {
-        "been" => return !last.is_empty() && BEEN.has(&lower),
+        "been" if !last.is_empty() && BEEN.has(&lower) => return true,
+        "last" if lower == "at" => return true,
         "bus" if ["xe", "tuyến", "trạm", "bến", "vé"].contains(&lower.as_str()) => {
             return true
         }
@@ -229,7 +285,7 @@ pub(crate) fn in_context(typed: &str, before: &str) -> bool {
             .take(4)
             .filter(|w| !capitals(w))
             .map(kind)
-            .find(|k| *k != Kind::Neutral)
+            .find(|k| !matches!(k, Kind::Neutral | Kind::Name))
             .map_or(likely, |k| k == Kind::English);
     }
     // These are common in Vietnamese: nothing before may be Vietnamese, and
@@ -237,9 +293,11 @@ pub(crate) fn in_context(typed: &str, before: &str) -> bool {
     let (mut grammar, mut english) = (false, 0);
     let mut empty = true;
     for w in words.take(12) {
-        empty = false;
-        grammar |= GRAMMAR.has(&ascii_lower(w));
-        match kind(w) {
+        grammar |= GRAMMAR.has(&ascii_lower(w)) || w.contains('\'');
+        let kind = kind(w);
+        // "Tom did" starts a sentence like "Did" does.
+        empty &= kind == Kind::Name;
+        match kind {
             Kind::Vietnamese => return false,
             Kind::English if !capitals(w) => english += 1,
             _ => {}
@@ -260,6 +318,10 @@ pub(crate) fn code(before: &str) -> bool {
         .rev()
         .find(|(_, c)| c.is_whitespace())
         .map_or(0, |(i, c)| i + c.len_utf8());
+    // The language of a block of code in Markdown.
+    if before[start..].starts_with("```") {
+        return true;
+    }
     let token = before[start..].trim_start_matches(['(', '"', '\'', '[', '{', '<', '`']);
     if token.contains('@') {
         return true;
