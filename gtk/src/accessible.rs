@@ -650,6 +650,9 @@ pub struct Pending {
     resumed: bool,
     // Since when a swallowed key has postponed this edit.
     held: Option<Instant>,
+    /// The old letters are being deleted with keys. The text comes behind.
+    /// The text goes to this position.
+    pub(super) erasing: Option<i32>,
 }
 
 // The range a commit was meant to replace, its text, and the length of the
@@ -1135,6 +1138,7 @@ impl Field {
             redo: None,
             resumed: false,
             held: None,
+            erasing: None,
         };
         if after > 0 {
             // The same acknowledgement code verifies both endpoints
@@ -1152,6 +1156,8 @@ impl Field {
             }
             p.end = to;
             p.selecting = Some(start);
+        } else if n > 0 && !p.field.selected && !p.field.unresolved && !replacing_all && p.erase(s)
+        {
         } else if n > 0 {
             p.editor_selection = EditorSelection::capture(&p.field);
             let Some(end) = p.field.select_from(start) else {
@@ -1406,6 +1412,7 @@ impl Pending {
 
     fn queued(&self) -> bool {
         self.redo.is_some()
+            || self.erasing.is_some()
             || self.selecting.is_some()
             || self.start < self.end
             || !self.text.is_empty()
@@ -1576,6 +1583,18 @@ impl Pending {
     unsafe fn advance(&mut self, ctx: Ptr, current: &Field) -> bool {
         self.focus_gap.set(None);
         self.silent = self.before == Some(current.shape());
+        if self.erasing.is_some() {
+            if state(ctx).erasing.get() == 0 {
+                self.erased(ctx);
+                return true;
+            }
+            if self.since.elapsed() < ERASE_LIMIT {
+                return true;
+            }
+            // The keys went to another window.
+            state(ctx).astray.set(state(ctx).erasing.take());
+            return false;
+        }
         if self.in_flight {
             // The text immediately before a commit and immediately after
             // its Backspace can be identical. Do not acknowledge the
@@ -1694,6 +1713,17 @@ impl Pending {
             if !stale && !self.confirmed(current) {
                 return self.after_clear(ctx, current);
             }
+            let next = self.start + current.caret - self.end;
+            if !stale && next < current.caret {
+                let old = (self.start, self.end);
+                (self.start, self.end) = (next, current.caret);
+                if !current.selected && self.erase(state(ctx)) {
+                    self.rebase = false;
+                    self.alternate_offset = 0;
+                    return true;
+                }
+                (self.start, self.end) = old;
+            }
             if self.field.has_class_native_edit_context()
                 && defer_edit_context_selection(
                     self.since.elapsed(),
@@ -1752,6 +1782,85 @@ impl Pending {
         }
         true
     }
+}
+
+const ERASE_LIMIT: Duration = Duration::from_millis(1000);
+
+impl Pending {
+    /// Delete the old letters with BackSpace keys. The editor of VS Code
+    /// ignores a selection made up to 100 ms after it last drew itself, but
+    /// takes keys and text strictly in their order.
+    unsafe fn erase(&mut self, s: &State) -> bool {
+        let n = usize::try_from(self.end - self.start).unwrap_or(0);
+        if n == 0 || !self.field.code_editor() || s.erasing.get() > 0 {
+            return false;
+        }
+        let Some(code) = x11::key_code(0xff08) else {
+            return false;
+        };
+        s.erasing.set(n as i32);
+        if !x11::press(&vec![(code, 0); n]) {
+            s.erasing.set(0);
+            return false;
+        }
+        self.erasing = Some(self.start);
+        self.selecting = None;
+        self.editor_commit = None;
+        self.since = Instant::now();
+        true
+    }
+
+    /// All of the old letters are gone.
+    unsafe fn erased(&mut self, ctx: Ptr) {
+        let Some(from) = self.erasing.take() else {
+            return;
+        };
+        self.end = from;
+        // Later keys can have changed letters before these.
+        if self.start < from && self.erase(state(ctx)) {
+            return;
+        }
+        if self.start < from || self.text.is_empty() {
+            self.expected.clear();
+            self.since = Instant::now();
+        } else {
+            self.write(ctx);
+        }
+    }
+}
+
+/// The last of our BackSpace keys has been passed on.
+pub(super) unsafe fn resume_erased(ctx: Ptr) {
+    unsafe extern "C" fn resume(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        if s.busy.get() {
+            return 1;
+        }
+        let Some(mut p) = s.pending.take() else {
+            return 0;
+        };
+        p.erased(ctx);
+        *s.pending.borrow_mut() = Some(p);
+        0
+    }
+    // Behind the key itself, but before the next one.
+    g_timeout_add_full(-100, 0, resume, g_object_ref(ctx), g_object_unref);
+}
+
+/// Whether old letters in the editor are still to be deleted with keys, or the
+/// text behind them has not gone out.
+pub(super) unsafe fn erasing(s: &State) -> bool {
+    s.erasing.get() > 0
+        || s.pending.borrow().as_ref().is_some_and(|p| {
+            p.erasing.is_some() || p.start < p.end && p.batch.is_none() && p.field.code_editor()
+        })
+}
+
+/// Other keys may not overtake such an edit.
+pub(super) unsafe fn behind_erasing(s: &State, sym: u32, flags: u32) -> bool {
+    !(0xffe1..=0xffee).contains(&sym)
+        && !matches!(Key::from_sym(sym, flags), Key::Char(_) | Key::Backspace)
+        && erasing(s)
 }
 
 impl Pending {
@@ -1947,6 +2056,7 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         redo: None,
         resumed: false,
         held: None,
+        erasing: None,
     }
     .schedule(ctx, s);
     true
@@ -2234,6 +2344,20 @@ impl Field {
                 || Self::has_class(self.obj, "native-edit-context"))
     }
 
+    /// An editor that takes keys but never tells what it holds. Without its
+    /// screen reader mode the one of VS Code is empty for everybody else, and
+    /// says so in its name.
+    pub(super) unsafe fn mute(&self) -> bool {
+        if !self.code_editor() {
+            return false;
+        }
+        let Some(name) = symbol!("atk_object_get_name", unsafe extern "C" fn(Ptr) -> Str) else {
+            return false;
+        };
+        let name = name(self.obj);
+        !name.is_null() && says_mute(&CStr::from_ptr(name).to_string_lossy())
+    }
+
     pub(super) unsafe fn has_class_native_edit_context(&self) -> bool {
         code_profile() && Self::has_class(self.obj, "native-edit-context")
     }
@@ -2514,13 +2638,20 @@ unsafe fn suggesting(obj: Ptr) -> bool {
         && Field::attribute(obj, "autocomplete", |value| value == "list")
 }
 
+// Every translation keeps the shortcut that turns the mode on. With the mode
+// on, the name is that of the file.
+fn says_mute(name: &str) -> bool {
+    name.starts_with("The editor is not accessible at this time.")
+        || name.contains(" Shift+Alt+F") && !name.contains('/')
+}
+
 fn is_code_executable(name: &str) -> bool {
     matches!(name, "code" | "code-oss" | "code-insiders" | "codium")
 }
 
 #[path = "terminal.rs"]
 mod terminal;
-pub(super) use terminal::{code_terminal, Terminal};
+pub(super) use terminal::{code_terminal, Terminal, SUGGESTION};
 
 // A combo box with aria-activedescendant exposes focus on the selected
 // suggestion while its entry still receives the keystrokes: VS Code's

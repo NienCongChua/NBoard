@@ -16,6 +16,8 @@ const SUBMIT_GUARD: Duration = Duration::from_millis(45);
 const NATIVE_GUARD: Duration = Duration::from_millis(260);
 // How long Return may wait for the text before it.
 const SUBMIT_LIMIT: Duration = Duration::from_millis(1200);
+/// The list of suggestions comes up this long after a word, at most.
+pub(crate) const SUGGESTION: Duration = Duration::from_millis(150);
 const ERASE: char = '\x7f';
 
 // When a key such as Return beats xterm.js's deferred read, it consumes
@@ -149,6 +151,9 @@ pub(crate) struct Terminal {
     /// Return and what was typed behind it, as key codes with modifiers.
     held: RefCell<Vec<(u16, u32)>>,
     holding: Cell<Option<Instant>>,
+    /// Not Return but a key in the editor: Tab, which may be for a suggestion,
+    /// or one behind an edit made with keys.
+    pause: Cell<Option<Duration>>,
 }
 
 impl Terminal {
@@ -172,6 +177,7 @@ impl Terminal {
 
     /// Another window or field: these keys were not meant for it.
     pub(crate) fn drop_held(&self) {
+        self.pause.set(None);
         self.holding.set(None);
         self.held.borrow_mut().clear();
     }
@@ -243,6 +249,17 @@ impl Terminal {
         self.look(ctx);
     }
 
+    /// Keep a key until the editor has done what came before it. Returns
+    /// whether the key is taken care of.
+    pub(crate) unsafe fn delay(&self, ctx: Ptr, event: Ptr, pause: Duration) -> bool {
+        let Some((code, state)) = hardware(event).filter(|_| x11::ready()) else {
+            return false;
+        };
+        self.pause.set(Some(pause));
+        self.hold(ctx, code, state);
+        true
+    }
+
     unsafe fn look(&self, ctx: Ptr) {
         unsafe extern "C" fn look(ctx: Ptr) -> i32 {
             let s = state(ctx);
@@ -261,6 +278,16 @@ impl Terminal {
         let Some(since) = self.holding.get() else {
             return false;
         };
+        if let Some(pause) = self.pause.get() {
+            let busy = erasing(s);
+            if since.elapsed() < if busy { SUBMIT_LIMIT } else { pause } {
+                return true;
+            }
+            self.pause.set(None);
+            self.holding.set(None);
+            x11::press(&self.held.take());
+            return false;
+        }
         let field = check(s.cached.get()).filter(|f| f.code_terminal());
         let here = field.is_some() && ENABLED.load(Relaxed) && !sensitive(ctx, nil());
         let mut ready = false;
@@ -311,144 +338,6 @@ unsafe fn hardware(event: Ptr) -> Option<(u16, u32)> {
     }
     let event = &*event.cast::<Event>();
     Some((event.code, event.state))
-}
-
-/// Press keys again in the window of this program that has the focus. Unlike
-/// Xlib, xcb does not end the program if that window is gone by then.
-mod x11 {
-    use super::*;
-
-    extern "C" {
-        fn dlopen(name: Str, flags: i32) -> Ptr;
-        fn free(data: Ptr);
-    }
-
-    struct Server {
-        lib: Ptr,
-        conn: Ptr,
-    }
-    #[repr(C)]
-    struct Reply {
-        kind: u8,
-        format: u8,
-        serial: u16,
-        length: u32,
-        value: u32,
-    }
-
-    macro_rules! find {
-        ($lib:expr, $name:literal, $signature:ty) => {{
-            let found = dlsym($lib, cstr!($name));
-            if found.is_null() {
-                return None;
-            }
-            std::mem::transmute::<Ptr, $signature>(found)
-        }};
-    }
-
-    impl Server {
-        unsafe fn connect() -> Option<Self> {
-            let lib = dlopen(cstr!("libxcb.so.1"), 1);
-            if lib.is_null() {
-                return None;
-            }
-            let conn =
-                find!(lib, "xcb_connect", unsafe extern "C" fn(Str, Ptr) -> Ptr)(nil(), nil());
-            let failed = find!(
-                lib,
-                "xcb_connection_has_error",
-                unsafe extern "C" fn(Ptr) -> i32
-            );
-            (failed(conn) == 0).then_some(Self { lib, conn })
-        }
-        unsafe fn focus(&self) -> Option<u32> {
-            let ask = find!(
-                self.lib,
-                "xcb_get_input_focus",
-                unsafe extern "C" fn(Ptr) -> u32
-            );
-            let answer = find!(
-                self.lib,
-                "xcb_get_input_focus_reply",
-                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
-            );
-            let reply = answer(self.conn, ask(self.conn), nil());
-            let window = reply.as_ref()?.value;
-            free(reply.cast());
-            // Neither no window nor any.
-            (window > 1).then_some(window)
-        }
-        /// The process of a window, as it says itself.
-        unsafe fn process(&self, window: u32) -> Option<u32> {
-            const NAME: &str = "_NET_WM_PID";
-            const CARDINAL: u32 = 6;
-            let ask = find!(
-                self.lib,
-                "xcb_intern_atom",
-                unsafe extern "C" fn(Ptr, u8, u16, Str) -> u32
-            );
-            let answer = find!(
-                self.lib,
-                "xcb_intern_atom_reply",
-                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
-            );
-            let asked = ask(self.conn, 1, NAME.len() as u16, NAME.as_ptr().cast());
-            let reply = answer(self.conn, asked, nil());
-            let atom = reply.as_ref()?.value;
-            free(reply.cast());
-            let ask = find!(
-                self.lib,
-                "xcb_get_property",
-                unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> u32
-            );
-            let answer = find!(
-                self.lib,
-                "xcb_get_property_reply",
-                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
-            );
-            let value = find!(
-                self.lib,
-                "xcb_get_property_value",
-                unsafe extern "C" fn(*mut Reply) -> *const u32
-            );
-            let asked = ask(self.conn, 0, window, atom, CARDINAL, 0, 1);
-            let reply = answer(self.conn, asked, nil());
-            let known = reply.as_ref()?.format == 32 && (*reply).length == 1;
-            let process = known.then(|| *value(reply));
-            free(reply.cast());
-            process
-        }
-        unsafe fn press(&self, keys: &[(u16, u32)]) -> Option<()> {
-            let window = self.focus()?;
-            if self.process(window) != Some(std::process::id()) {
-                return None;
-            }
-            let send = find!(
-                self.lib,
-                "xcb_send_event",
-                unsafe extern "C" fn(Ptr, u8, u32, u32, *const u8) -> u32
-            );
-            for (code, state) in keys {
-                // KeyPress and KeyRelease, each to who listens for it.
-                for (kind, mask) in [(2u8, 1u32), (3, 2)] {
-                    let mut event = [0u8; 32];
-                    (event[0], event[1]) = (kind, *code as u8);
-                    event[12..16].copy_from_slice(&window.to_ne_bytes());
-                    event[28..30].copy_from_slice(&(*state as u16).to_ne_bytes());
-                    event[30] = 1;
-                    send(self.conn, 0, window, mask, event.as_ptr());
-                }
-            }
-            find!(self.lib, "xcb_flush", unsafe extern "C" fn(Ptr) -> i32)(self.conn);
-            Some(())
-        }
-    }
-
-    /// Whether the keys were pressed. GTK calls this on one thread only.
-    pub(super) unsafe fn press(keys: &[(u16, u32)]) -> bool {
-        thread_local!(static SERVER: Option<Server> = unsafe { Server::connect() });
-        SERVER.with(|server| server.as_ref().and_then(|s| s.press(keys)).is_some())
-    }
 }
 
 // Whether the textarea shows the marker of this width behind `start`.

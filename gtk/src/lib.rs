@@ -145,6 +145,10 @@ struct State {
     missed: Cell<Option<std::time::Instant>>,
     breaking: Cell<bool>,
     deferred: RefCell<String>,
+    /// Our own BackSpace keys that are on their way, see `Pending::erase`.
+    /// They no longer mean anything once the focus is elsewhere.
+    erasing: Cell<i32>,
+    astray: Cell<i32>,
     // Tab went out and the next field does not have the focus yet.
     crossing: RefCell<Option<accessible::Crossing>>,
     web_edit: Cell<Option<std::time::Instant>>,
@@ -192,6 +196,8 @@ impl Default for State {
             missed: Cell::new(None),
             breaking: Cell::new(false),
             deferred: RefCell::default(),
+            erasing: Cell::new(0),
+            astray: Cell::new(0),
             crossing: RefCell::new(None),
             ignored: RefCell::default(),
             strikes: Cell::new(0),
@@ -320,6 +326,8 @@ unsafe extern "C" fn leave(ctx: Ptr) {
     state(ctx).missed.set(None);
     state(ctx).breaking.set(false);
     state(ctx).terminal.drop_held();
+    let lost = state(ctx).erasing.take();
+    state(ctx).astray.set(state(ctx).astray.get() + lost);
     if !accessible::crossed(state(ctx), false) {
         state(ctx).deferred.borrow_mut().clear();
     }
@@ -683,6 +691,11 @@ unsafe fn process(
     } else {
         None
     };
+    if field.as_ref().is_some_and(|f| f.mute()) {
+        s.input.borrow_mut().clear();
+        s.preedit.enable_editor();
+        return s.preedit.filter(ctx, s, sym, flags);
+    }
     if let Some(f) = field.as_mut().filter(|_| typing) {
         f.offer(s.input.borrow().prefix());
     }
@@ -988,8 +1001,26 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         return 0;
     };
     let s = state(ctx);
+    if sym == 0xff08 && s.astray.get() > 0 {
+        s.astray.set(s.astray.get() - 1);
+        return 1;
+    }
+    if sym == 0xff08 && s.erasing.get() > 0 {
+        s.erasing.set(s.erasing.get() - 1);
+        if s.erasing.get() == 0 {
+            accessible::resume_erased(ctx);
+        }
+        return 0;
+    }
     if s.preedit.on() {
+        if !(0xffe1..=0xffee).contains(&sym) && s.terminal.behind(event) {
+            return 1;
+        }
+        let tab = s.preedit.ends_word(sym, flags) && ENABLED.load(Relaxed);
         let consumed = s.preedit.filter(ctx, s, sym, flags) || commit_plain(ctx, s, sym, flags);
+        if tab && !consumed && s.terminal.delay(ctx, event, accessible::SUGGESTION) {
+            return 1;
+        }
         return i32::from(consumed);
     }
     if s.busy.replace(true) {
@@ -1005,6 +1036,12 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
         return 1;
     }
     if !(0xffe1..=0xffee).contains(&sym) && s.terminal.behind(event) {
+        s.busy.set(false);
+        return 1;
+    }
+    if accessible::behind_erasing(s, sym, flags)
+        && s.terminal.delay(ctx, event, std::time::Duration::ZERO)
+    {
         s.busy.set(false);
         return 1;
     }
@@ -1252,6 +1289,7 @@ mod peer;
 mod preedit;
 mod startup;
 mod webkit;
+mod x11;
 unsafe fn is_widget(w: Ptr, name: Str) -> bool {
     extern "C" {
         fn g_type_from_name(name: Str) -> Type;
