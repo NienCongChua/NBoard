@@ -118,6 +118,8 @@ struct Field {
     /// A key like Left went out and nothing was reported since.
     stale: bool,
     disabled: bool,
+    /// This compositor says nothing about a text that is empty.
+    keeps_quiet: bool,
     /// It is for a password, as the accessibility service or its hidden text
     /// told, and which question about this field was the latest.
     secret: bool,
@@ -175,6 +177,9 @@ struct Field {
     /// can report it as if the user had changed something.
     halfway: Option<(String, u32, u32)>,
     length: usize,
+    /// The whole text after the edit and the caret in it. Firefox can report
+    /// the one with a caret that does not know of the deletion yet.
+    whole: Option<(String, u32)>,
     /// When an edit went out, and the time until it is surely done: Firefox
     /// lets the page handle the deletion and the insertion like two keys.
     edited: Option<Instant>,
@@ -337,6 +342,10 @@ impl Field {
             s.get(start..end)?;
             s.replace_range(start..end, "");
             (at == anchor).then_some((s, start as u32, start as u32))
+        });
+        self.whole = self.halfway.clone().map(|(mut s, at, _)| {
+            s.insert_str(at as usize, text);
+            (s, at + text.len() as u32)
         });
         self.ignored = self.seen.clone().and_then(|(mut s, at, anchor)| {
             s.get(..at as usize)?;
@@ -652,7 +661,24 @@ impl Field {
         if let Some((text, ..)) = change.text.as_ref().filter(|(s, ..)| !s.is_empty()) {
             self.secret = masked(text);
         }
+        let asked = self.refreshing || self.waiting.is_some() && self.asked > 0;
+        if asked
+            && self.keeps_quiet
+            && self.surrounding
+            && change.activation.is_none()
+            && change.text.is_none()
+        {
+            // Chromium leaves out a text that is empty. wlroots repeats the
+            // one before then, but Smithay passes that on as it is.
+            change.text = Some(<_>::default());
+        }
         self.pace.reply(Instant::now());
+        let edited = self.waiting.is_some() && self.length != usize::MAX && self.asked >= 2;
+        if let (Some((text, at)), Some(told)) = (&self.whole, &mut change.text) {
+            if edited && told.0 == *text && told.1 == told.2 {
+                (told.1, told.2) = (*at, *at);
+            }
+        }
         let halfway =
             self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
         let listen = self.active && self.allowed;
@@ -688,6 +714,7 @@ impl Field {
             // and done. Use that new serial for the next conversion.
             if self.probe.is_none() {
                 self.waiting = None;
+                self.refreshing = false;
             }
         } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
             if self.probe.take().is_some() {
@@ -899,6 +926,8 @@ const EXTRAS: u8 = 6;
 /// How long the next field after Tab may take to announce itself. One for a
 /// password does not in some applications, and then the keys are passed on.
 const CROSSING: Duration = Duration::from_millis(80);
+/// Nobody is in the middle of a word after that.
+const CALM: Duration = Duration::from_millis(150);
 /// When to ask for the text after a key, if another one waits for it.
 const ASK_LEAST: Duration = Duration::from_millis(3);
 const ASK_MOST: Duration = Duration::from_millis(25);
@@ -1088,6 +1117,10 @@ struct Client {
     /// The old field is gone after Tab, and until then the next one may
     /// still announce itself. The keys wait for it with the grab held.
     crossing: Option<Instant>,
+    /// The keys go on as they are until then, unless more of them come. The
+    /// field has nothing for NBoard, but a grab that ends between two quick
+    /// keys can swap them.
+    ending: Option<Instant>,
     /// Whether this compositor drops outdated commits, once known. wlroots
     /// does. Hyprland ignores the serial, and Smithay leaves the decision to
     /// the application, which should take the text.
@@ -1174,6 +1207,7 @@ impl Client {
             pulsed: Instant::now(),
             tabbed: None,
             crossing: None,
+            ending: None,
             awake: None,
             extras: 0,
             // Without reported text there is no way to find out later.
@@ -1192,6 +1226,7 @@ impl Client {
             layout: Layout::default(),
             field: Field {
                 disabled: !nboard::settings::starts_vietnamese(""),
+                keeps_quiet: strict(|name| std::env::var(name).unwrap_or_default()) == Some(false),
                 ..Field::default()
             },
             queue: VecDeque::new(),
@@ -1426,21 +1461,29 @@ impl Client {
     /// would be without NBoard. A password misses none that way.
     unsafe fn arrive(&mut self) {
         self.crossing = None;
+        self.pass();
+        self.tabbed = None;
+        self.ending = Some(Instant::now() + CALM);
+    }
+    unsafe fn pass(&mut self) {
         while let Some(event) = self.queue.pop_front() {
             match event {
                 Event::Key(time, code, 0) if self.held.contains(&code) => {
                     self.forward(time, code, 0);
                 }
                 Event::Key(_, _, 0) => {}
-                Event::Key(time, code, down) => self.forward(time, code, down),
+                Event::Key(time, code, down) => {
+                    self.forward(time, code, down);
+                    if self.ending.is_some() {
+                        self.ending = Some(Instant::now() + CALM);
+                    }
+                }
                 Event::Modifiers(d, l, k, g) => {
                     self.layout.modifiers(d, l, k, g);
                     wl_proxy_marshal(self.virtual_kb, 2, d, l, k, g);
                 }
             }
         }
-        self.tabbed = None;
-        self.release();
     }
     /// Pass on that keys came up. An application repeats a key by itself if
     /// it only hears of that after the wait for something else.
@@ -1515,8 +1558,8 @@ impl Client {
     }
     /// How long the next key may have to wait.
     fn deadline(&mut self) -> Option<Instant> {
-        if self.crossing.is_some() {
-            return self.crossing;
+        if self.crossing.is_some() || self.ending.is_some() {
+            return self.crossing.or(self.ending);
         }
         let next = self.next_step();
         let held = self.field.repeat.filter(|_| self.flight.is_none());
@@ -1557,6 +1600,7 @@ impl Client {
         Some(ask.map_or(waiting, |t| t.min(waiting)))
     }
     unsafe fn release(&mut self) {
+        self.ending = None;
         self.land();
         if !self.grab.is_null() {
             self.part();
@@ -1714,6 +1758,16 @@ impl Client {
             }
             return;
         }
+        if let Some(until) = self.ending {
+            self.pass();
+            let now = Instant::now();
+            if now >= until && self.held.is_empty() {
+                self.release();
+            } else if now >= until {
+                self.ending = Some(now + CALM);
+            }
+            return;
+        }
         self.let_go();
         self.convert();
         self.hold();
@@ -1803,7 +1857,7 @@ impl Client {
                     self.field.last_key = Some(Instant::now());
                 }
                 if self.field.refreshing {
-                    self.field.skip_refresh = true;
+                    self.field.skip_refresh = self.field.surrounding;
                     self.field.refreshing = false;
                 } else if self.field.surrounding {
                     self.field.missed();
@@ -2075,6 +2129,7 @@ impl Client {
                     && self.field.ask_text()
                 {
                     self.queue.push_front(Event::Key(time, code, down));
+                    self.field.refreshing = true;
                     self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
                     // What it answers does not tell that it answers keys.
                     self.field.pace.texts += 1;
@@ -2160,6 +2215,10 @@ impl Client {
                     wl_proxy_marshal(self.method, 0, name!(""));
                     wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
+                }
+                if self.field.stale && self.field.surrounding && matches!(key, Key::Char(_)) {
+                    // It does not tell where the caret went.
+                    self.field.editor.reset();
                 }
                 // GTK 3 can announce both ends of a selection as two
                 // collapsed cursors. Preserve the intent of Ctrl+A and
@@ -2278,6 +2337,7 @@ impl Client {
                 self.field.asked = 0;
                 self.field.length = usize::MAX;
                 self.field.halfway = None;
+                self.field.whole = None;
                 if self.field.surrounding && matches!(key, Key::Char(_) | Key::Backspace) {
                     let now = Instant::now();
                     // Once it has to be asked, the time does not start anew.
@@ -2433,6 +2493,9 @@ unsafe extern "C" fn method(
             if refocused {
                 c.leave(listening);
             }
+            if listening {
+                c.ending = None;
+            }
             if refocused && listening && !c.field.terminal && super::sway::in_terminal() {
                 c.field.terminal = true;
                 c.field.pace.frames = true;
@@ -2446,7 +2509,7 @@ unsafe extern "C" fn method(
                 c.settle();
             }
             if !listening {
-                if c.crossing.is_none() {
+                if c.crossing.is_none() && c.ending.is_none() {
                     c.release();
                 }
             } else if c.grab.is_null() {
