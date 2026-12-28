@@ -37,6 +37,14 @@ fn suffix(left: &str) -> &str {
     &left[start..]
 }
 
+/// The page emptied the field between two of the letters typed, and only the
+/// later ones are left: all of them have arrived.
+#[allow(dead_code)]
+pub fn emptied(left: &str, typed: &str) -> bool {
+    let first = typed.chars().next();
+    !left.is_empty() && !left.starts_with(|c| Some(c) == first) && typed.ends_with(left)
+}
+
 impl Editor {
     pub fn reset(&mut self) {
         self.input.clear();
@@ -142,7 +150,7 @@ impl Editor {
         let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
         let done = ends.rfind(|&i| left.ends_with(&typed[..i]));
         let rest = &typed[done.unwrap_or(0)..];
-        if rest.is_empty() {
+        if rest.is_empty() || emptied(left, typed) {
             return false;
         }
         let mut whole = left.to_owned();

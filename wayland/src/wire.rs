@@ -1,7 +1,7 @@
 //! Minimal libwayland-client ABI and the v1 adapter. All proxies are
 //! owned by one connection on one thread. No global keyboard hook.
 use crate::{
-    editing::{Action, Aside, Editor},
+    editing::{emptied, Action, Aside, Editor},
     keyboard::Layout,
 };
 use nboard::compose::Composer;
