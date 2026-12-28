@@ -146,7 +146,7 @@ struct State {
     breaking: Cell<bool>,
     deferred: RefCell<String>,
     // Tab went out and the next field does not have the focus yet.
-    crossing: Cell<Option<accessible::Crossing>>,
+    crossing: RefCell<Option<accessible::Crossing>>,
     web_edit: Cell<Option<std::time::Instant>>,
     webkit: webkit::Commands,
     select_all_until: Cell<Option<std::time::Instant>>,
@@ -192,7 +192,7 @@ impl Default for State {
             missed: Cell::new(None),
             breaking: Cell::new(false),
             deferred: RefCell::default(),
-            crossing: Cell::new(None),
+            crossing: RefCell::new(None),
             ignored: RefCell::default(),
             strikes: Cell::new(0),
             web_edit: Cell::new(None),
@@ -319,6 +319,7 @@ unsafe extern "C" fn leave(ctx: Ptr) {
     state(ctx).function_key.set(None);
     state(ctx).missed.set(None);
     state(ctx).breaking.set(false);
+    state(ctx).terminal.drop_held();
     if !accessible::crossed(state(ctx), false) {
         state(ctx).deferred.borrow_mut().clear();
     }
@@ -1000,6 +1001,10 @@ unsafe extern "C" fn filter(ctx: Ptr, event: Ptr) -> i32 {
     }
     let office = office::document(s.widget.get()) && !(0xffe1..=0xffee).contains(&sym);
     if office && s.office.hold(event) {
+        s.busy.set(false);
+        return 1;
+    }
+    if !(0xffe1..=0xffee).contains(&sym) && s.terminal.behind(event) {
         s.busy.set(false);
         return 1;
     }

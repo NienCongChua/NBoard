@@ -146,6 +146,9 @@ pub(crate) struct Terminal {
     echo: Cell<Option<Echo>>,
     pending: RefCell<Option<Change>>,
     timer: Cell<Option<(Instant, u32)>>,
+    /// Return and what was typed behind it, as key codes with modifiers.
+    held: RefCell<Vec<(u16, u32)>>,
+    holding: Cell<Option<Instant>>,
 }
 
 impl Terminal {
@@ -165,6 +168,12 @@ impl Terminal {
         if let Some((_, old)) = self.timer.replace(Some((due, id))) {
             g_source_remove(old);
         }
+    }
+
+    /// Another window or field: these keys were not meant for it.
+    pub(crate) fn drop_held(&self) {
+        self.holding.set(None);
+        self.held.borrow_mut().clear();
     }
 
     pub(crate) fn cancel(&self, s: &State) {
@@ -203,52 +212,242 @@ impl Terminal {
         g_signal_emit_by_name(ctx, cstr!("preedit-end"));
     }
 
+    // Whether what came before Return has reached the shell, or will by the
+    // time Return does: xterm.js then takes all of the marker's range.
+    unsafe fn ready(&self, ctx: Ptr, s: &State, field: &Field) -> bool {
+        let waiting = self.pending.borrow().as_ref().map(|p| p.field.caret);
+        if let Some(start) = waiting {
+            if marked(field, start, s.inline.get()) {
+                self.finish(ctx, s);
+                self.echo.take();
+                return true;
+            }
+            return false;
+        }
+        let Some(echo) = self.echo.take() else {
+            return true;
+        };
+        let arrived = echo.arrived(field);
+        if !arrived {
+            self.echo.set(Some(echo));
+        }
+        arrived
+    }
+
     // Return submits what the shell has by then, so the text before it has to
-    // arrive first. The browser answers in this very loop, and letters typed
-    // meanwhile are kept for the next line. False if it does not answer: a
-    // command cut short must never run.
-    unsafe fn settled(&self, ctx: Ptr, s: &State, obj: Ptr) -> bool {
-        extern "C" {
-            fn g_main_context_iteration(context: Ptr, may_block: i32) -> i32;
+    // arrive first. The browser only hears of that between two keys: keep
+    // Return, and the keys behind it, and press them again a moment later.
+    unsafe fn hold(&self, ctx: Ptr, code: u16, state: u32) {
+        self.held.borrow_mut().push((code, state));
+        self.holding.set(Some(Instant::now()));
+        self.look(ctx);
+    }
+
+    unsafe fn look(&self, ctx: Ptr) {
+        unsafe extern "C" fn look(ctx: Ptr) -> i32 {
+            let s = state(ctx);
+            if s.busy.replace(true) {
+                return 1;
+            }
+            let again = s.terminal.release(ctx, s);
+            s.busy.set(false);
+            i32::from(again)
         }
-        let deadline = Instant::now() + SUBMIT_LIMIT;
-        loop {
-            if s.cached.get() != obj || !ENABLED.load(Relaxed) || sensitive(ctx, nil()) {
-                return false;
-            }
-            let Some(field) = check(obj).filter(|f| f.code_terminal()) else {
-                return false;
-            };
-            let waiting = self.pending.borrow().as_ref().map(|p| {
-                (
-                    p.field.caret,
-                    p.since.elapsed() >= MARKER_LIMIT,
-                    p.last.elapsed() >= RETRY,
-                )
-            });
-            match waiting {
-                Some((start, late, quiet)) => {
-                    if late || quiet && marked(&field, start, s.inline.get()) {
-                        self.finish(ctx, s);
-                    }
-                }
-                None => {
-                    let Some(echo) = self.echo.take() else {
-                        return true;
-                    };
-                    if echo.arrived(&field) {
-                        return true;
-                    }
-                    self.echo.set(Some(echo));
-                }
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            if g_main_context_iteration(nil(), 0) == 0 {
-                std::thread::sleep(Duration::from_millis(1));
+        g_timeout_add_full(0, 4, look, g_object_ref(ctx), g_object_unref);
+    }
+
+    // Returns whether Return still has to wait.
+    unsafe fn release(&self, ctx: Ptr, s: &State) -> bool {
+        let Some(since) = self.holding.get() else {
+            return false;
+        };
+        let field = check(s.cached.get()).filter(|f| f.code_terminal());
+        let here = field.is_some() && ENABLED.load(Relaxed) && !sensitive(ctx, nil());
+        let mut ready = false;
+        if let Some(field) = field.filter(|_| here) {
+            ready = self.ready(ctx, s, &field);
+            if !ready && since.elapsed() < SUBMIT_LIMIT {
+                return true;
             }
         }
+        self.holding.set(None);
+        let mut keys = self.held.take();
+        if !ready {
+            // A command cut short must never run.
+            self.finish(ctx, s);
+            keys.remove(0);
+        }
+        if here {
+            x11::press(&keys);
+        }
+        false
+    }
+
+    /// Whether this key waits behind Return.
+    pub(crate) unsafe fn behind(&self, event: Ptr) -> bool {
+        let Some((code, state)) = self.holding.get().and_then(|_| hardware(event)) else {
+            return false;
+        };
+        self.held.borrow_mut().push((code, state));
+        true
+    }
+}
+
+// The key as the X server knows it.
+unsafe fn hardware(event: Ptr) -> Option<(u16, u32)> {
+    if event.is_null() {
+        return None;
+    }
+    if MAJOR.load(Relaxed) == 4 {
+        let code = symbol!(
+            "gdk_key_event_get_keycode",
+            unsafe extern "C" fn(Ptr) -> u32
+        )?;
+        let state = symbol!(
+            "gdk_event_get_modifier_state",
+            unsafe extern "C" fn(Ptr) -> u32
+        )?;
+        return Some((u16::try_from(code(event)).ok()?, state(event)));
+    }
+    let event = &*event.cast::<Event>();
+    Some((event.code, event.state))
+}
+
+/// Press keys again in the window of this program that has the focus. Unlike
+/// Xlib, xcb does not end the program if that window is gone by then.
+mod x11 {
+    use super::*;
+
+    extern "C" {
+        fn dlopen(name: Str, flags: i32) -> Ptr;
+        fn free(data: Ptr);
+    }
+
+    struct Server {
+        lib: Ptr,
+        conn: Ptr,
+    }
+    #[repr(C)]
+    struct Reply {
+        kind: u8,
+        format: u8,
+        serial: u16,
+        length: u32,
+        value: u32,
+    }
+
+    macro_rules! find {
+        ($lib:expr, $name:literal, $signature:ty) => {{
+            let found = dlsym($lib, cstr!($name));
+            if found.is_null() {
+                return None;
+            }
+            std::mem::transmute::<Ptr, $signature>(found)
+        }};
+    }
+
+    impl Server {
+        unsafe fn connect() -> Option<Self> {
+            let lib = dlopen(cstr!("libxcb.so.1"), 1);
+            if lib.is_null() {
+                return None;
+            }
+            let conn =
+                find!(lib, "xcb_connect", unsafe extern "C" fn(Str, Ptr) -> Ptr)(nil(), nil());
+            let failed = find!(
+                lib,
+                "xcb_connection_has_error",
+                unsafe extern "C" fn(Ptr) -> i32
+            );
+            (failed(conn) == 0).then_some(Self { lib, conn })
+        }
+        unsafe fn focus(&self) -> Option<u32> {
+            let ask = find!(
+                self.lib,
+                "xcb_get_input_focus",
+                unsafe extern "C" fn(Ptr) -> u32
+            );
+            let answer = find!(
+                self.lib,
+                "xcb_get_input_focus_reply",
+                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
+            );
+            let reply = answer(self.conn, ask(self.conn), nil());
+            let window = reply.as_ref()?.value;
+            free(reply.cast());
+            // Neither no window nor any.
+            (window > 1).then_some(window)
+        }
+        /// The process of a window, as it says itself.
+        unsafe fn process(&self, window: u32) -> Option<u32> {
+            const NAME: &str = "_NET_WM_PID";
+            const CARDINAL: u32 = 6;
+            let ask = find!(
+                self.lib,
+                "xcb_intern_atom",
+                unsafe extern "C" fn(Ptr, u8, u16, Str) -> u32
+            );
+            let answer = find!(
+                self.lib,
+                "xcb_intern_atom_reply",
+                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
+            );
+            let asked = ask(self.conn, 1, NAME.len() as u16, NAME.as_ptr().cast());
+            let reply = answer(self.conn, asked, nil());
+            let atom = reply.as_ref()?.value;
+            free(reply.cast());
+            let ask = find!(
+                self.lib,
+                "xcb_get_property",
+                unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> u32
+            );
+            let answer = find!(
+                self.lib,
+                "xcb_get_property_reply",
+                unsafe extern "C" fn(Ptr, u32, Ptr) -> *mut Reply
+            );
+            let value = find!(
+                self.lib,
+                "xcb_get_property_value",
+                unsafe extern "C" fn(*mut Reply) -> *const u32
+            );
+            let asked = ask(self.conn, 0, window, atom, CARDINAL, 0, 1);
+            let reply = answer(self.conn, asked, nil());
+            let known = reply.as_ref()?.format == 32 && (*reply).length == 1;
+            let process = known.then(|| *value(reply));
+            free(reply.cast());
+            process
+        }
+        unsafe fn press(&self, keys: &[(u16, u32)]) -> Option<()> {
+            let window = self.focus()?;
+            if self.process(window) != Some(std::process::id()) {
+                return None;
+            }
+            let send = find!(
+                self.lib,
+                "xcb_send_event",
+                unsafe extern "C" fn(Ptr, u8, u32, u32, *const u8) -> u32
+            );
+            for (code, state) in keys {
+                // KeyPress and KeyRelease, each to who listens for it.
+                for (kind, mask) in [(2u8, 1u32), (3, 2)] {
+                    let mut event = [0u8; 32];
+                    (event[0], event[1]) = (kind, *code as u8);
+                    event[12..16].copy_from_slice(&window.to_ne_bytes());
+                    event[28..30].copy_from_slice(&(*state as u16).to_ne_bytes());
+                    event[30] = 1;
+                    send(self.conn, 0, window, mask, event.as_ptr());
+                }
+            }
+            find!(self.lib, "xcb_flush", unsafe extern "C" fn(Ptr) -> i32)(self.conn);
+            Some(())
+        }
+    }
+
+    /// Whether the keys were pressed. GTK calls this on one thread only.
+    pub(super) unsafe fn press(keys: &[(u16, u32)]) -> bool {
+        thread_local!(static SERVER: Option<Server> = unsafe { Server::connect() });
+        SERVER.with(|server| server.as_ref().and_then(|s| s.press(keys)).is_some())
     }
 }
 
@@ -312,8 +511,6 @@ pub(crate) unsafe fn code_terminal(
     let term = &s.terminal;
     let echo = term.echo.take();
     if !matches!(k, Key::Char(_) | Key::Backspace) {
-        // Return clears the textarea. Do not submit an unfinished command
-        // or replay the key if it coincides with a composition.
         let target = s.cached.get();
         if k == Key::Break && !target.is_null() {
             let pending = term
@@ -324,8 +521,14 @@ pub(crate) unsafe fn code_terminal(
             let sent = echo.is_some();
             if pending || sent {
                 term.echo.set(echo);
-                if check(target).is_some_and(|f| f.code_terminal()) {
-                    return !term.settled(ctx, s, target);
+                if let Some(field) = check(target).filter(|f| f.code_terminal()) {
+                    if term.ready(ctx, s, &field) {
+                        return false;
+                    }
+                    if let Some((code, state)) = hardware(event) {
+                        term.hold(ctx, code, state);
+                    }
+                    return true;
                 }
                 term.echo.take();
             }
