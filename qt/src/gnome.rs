@@ -562,6 +562,7 @@ impl Field {
     /// What the application last said counts, predicted or not.
     fn give_up(&mut self) {
         self.deadline = None;
+        self.mended = false;
         self.pending = false;
         self.early = false;
         self.settle = false;

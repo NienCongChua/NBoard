@@ -932,6 +932,15 @@ impl Session {
             let Some(word) = self.spelled(&less).filter(|w| !w.is_ascii()) else {
                 continue;
             };
+            // "letters", "apps" and "llama" are words as they are.
+            let tones = less.bytes().filter(|b| b"sfrxj".contains(b)).count();
+            let sure = less.ends_with(['f', 'j', 'x'])
+                || ["aa", "aw", "ee", "oo", "ow", "uw", "dd"]
+                    .iter()
+                    .any(|pair| less.contains(pair));
+            if tones > 1 || !sure {
+                continue;
+            }
             if found.as_ref().is_some_and(|f| *f != word) {
                 return None;
             }
@@ -1006,17 +1015,22 @@ impl Session {
             let (Some(a), Some(b)) = (self.spelled(left), self.spelled(right)) else {
                 continue;
             };
-            // Both have marks, and not only such as "server", "harvest" and
-            // "career" have. Or the first is no English spelling.
-            let rare = |c: char| "fxj12345".contains(c.to_ascii_lowercase());
+            // Both have marks, and the second one is no end of an English
+            // word, as in "after", "cartoon", "sixteen" and "confirms".
+            let keys = right.to_ascii_lowercase();
+            let last = keys.as_bytes()[keys.len() - 1];
+            let foreign = keys.starts_with("dd")
+                || ["aa", "uw", "ooi", "eeu", "uoo", "iee", "yee", "uow", "owi"]
+                    .iter()
+                    .any(|group| keys.contains(group));
+            let slides = matches!(before, b'f' | b'F' | b'j' | b'J' | b'1'..=b'5');
             let marked = tone(before)
                 && telex::has_tone(&a)
                 && !b.is_ascii()
-                && (rare(char::from(before))
-                    || !vowel(here)
-                        && (telex::has_tone(&b) && right.contains(rare)
-                            || telex::shaped(&b) && close(right)));
-            if marked || telex::shaped(&a) && close(left) {
+                && (foreign && (slides || !vowel(here))
+                    || slides && close(right) && last != b'w'
+                    || (slides || !vowel(here)) && matches!(last, b'f' | b'j' | b'1'..=b'5'));
+            if marked || (yeu || !vowel(here)) && telex::shaped(&a) && close(left) {
                 if found.is_some() {
                     return None;
                 }
