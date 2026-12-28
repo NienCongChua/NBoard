@@ -1,6 +1,6 @@
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 CODE ?= code
-.PHONY: all test widgets code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-repeat browser-suggest browser-plain typing-test wayland kwin sway sway-stall slow-firefox sway-browser gnome portal compositors latency check bench install rollback uninstall vscode vscode-remove
+.PHONY: all test widgets code-test code-load code-editor-load code-stall code-suggest firefox firefox-bar office webkit stress dictionary integration browser browser-startup browser-repeat browser-suggest browser-plain typing-test wayland kwin sway sway-stall slow-firefox sway-browser gnome portal compositors latency direct check bench install rollback uninstall vscode vscode-remove
 all:
 	$(CARGO) build --offline --locked --workspace --release
 test:
@@ -14,6 +14,9 @@ widgets: all
 integration:
 	$(CARGO) build --offline --locked --workspace
 	$(CARGO) test --offline --locked --features gui-tests --test gui
+direct:
+	$(CARGO) build --offline --locked --workspace
+	$(CARGO) test --offline --locked --features gui-tests --test direct
 webkit:
 	$(CARGO) build --offline --locked --workspace
 	$(CARGO) test --offline --locked --features webkit-tests --test webkit

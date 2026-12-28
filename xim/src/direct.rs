@@ -8,6 +8,11 @@
 //!
 //! The program tells nothing about its text. So a word waits in a window of
 //! NBoard until it ends, and NBoard never sends Backspace to correct one.
+//!
+//! Nor does it tell which field is for a password. So Vietnamese starts off,
+//! and goes off again when Tab or a click may lead to another field. Terminals
+//! are exempt, as they show when they hide what is typed. So are programs that
+//! the user started with --keep.
 use super::*;
 use nboard::{compose::Composer, is_toggle, Key};
 use std::{
@@ -24,6 +29,8 @@ const FOCUS: isize = 1 << 21;
 /// A grab without a sign of life for that long belongs to a stuck process.
 const STUCK: Duration = Duration::from_millis(1500);
 const ALIVE: Duration = Duration::from_millis(300);
+/// So long without a key, and a keyboard changes hands between two of them.
+const QUIET: Duration = Duration::from_millis(40);
 const NOTICE: Duration = Duration::from_millis(900);
 /// A program may still have to look up a letter it was sent.
 const RECENT: Duration = Duration::from_secs(5);
@@ -52,6 +59,15 @@ struct Device {
     device: i32,
     source: i32,
     code: i32,
+}
+#[repr(C)]
+struct Focus {
+    kind: i32,
+    serial: Id,
+    sent: i32,
+    display: P,
+    window: Id,
+    mode: i32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -111,6 +127,8 @@ extern "C" {
 extern "C" {
     fn XSync(d: P, discard: i32) -> i32;
     fn XGrabServer(d: P) -> i32;
+    fn XCheckMaskEvent(d: P, mask: isize, event: P) -> i32;
+    fn XCheckTypedEvent(d: P, kind: i32, event: P) -> i32;
     fn XUngrabServer(d: P) -> i32;
     fn XGetInputFocus(d: P, w: *mut Id, revert: *mut i32) -> i32;
     fn XQueryKeymap(d: P, keys: *mut u8) -> i32;
@@ -242,8 +260,8 @@ mod libraries {
             ids
         }
         pub(super) unsafe fn select(&self, d: P, root: Id) {
-            // XI_HierarchyChanged: a keyboard came or went.
-            let mut bits = [0u8, 1 << 3];
+            // XI_HierarchyChanged: a keyboard came or went. XI_RawButtonPress.
+            let mut bits = [0u8, 1 << 3 | 1 << 7];
             let mut mask = XiMask {
                 device: 0,
                 len: 2,
@@ -358,7 +376,18 @@ unsafe fn list(d: P) -> (Id, Vec<[Id; 3]>) {
     let (mut actual, mut format, mut n, mut left, mut data) = (0, 0, 0, 0, null_mut());
     let root = XDefaultRootWindow(d);
     XGetWindowProperty(
-        d, root, atom, 0, 4096, 0, 6, &mut actual, &mut format, &mut n, &mut left, &mut data,
+        d,
+        root,
+        atom,
+        0,
+        4096,
+        0,
+        6,
+        &mut actual,
+        &mut format,
+        &mut n,
+        &mut left,
+        &mut data,
     );
     let mut all = vec![];
     if !data.is_null() {
@@ -509,10 +538,17 @@ struct Worker {
     /// Where the word began.
     place: Id,
     waiting: bool,
+    /// When a key last came or went.
+    last: Instant,
     guarded: bool,
     paint: Paint,
     notice: Option<Instant>,
     status: Option<fs::File>,
+    /// Stay on when the user moves to another field.
+    keep: bool,
+    /// Another program holds the whole keyboard: a screen lock, a password
+    /// prompt, a menu.
+    taken: bool,
 }
 
 fn stat(pid: u32) -> Option<(u32, i32)> {
@@ -522,25 +558,27 @@ fn stat(pid: u32) -> Option<(u32, i32)> {
     Some((parent, rest.nth(1)?.parse().ok()?))
 }
 
+/// The terminals that a process drives: their numbers in /dev/pts.
+fn terminals(pid: u32) -> impl Iterator<Item = String> {
+    let all = fs::read_dir(format!("/proc/{pid}/fdinfo"));
+    all.into_iter().flatten().flatten().filter_map(|entry| {
+        let text = fs::read_to_string(entry.path()).ok()?;
+        let index = text.lines().find_map(|l| l.strip_prefix("tty-index:"))?;
+        Some(index.trim().to_owned())
+    })
+}
+
 /// Whether a terminal of this process hides what is typed at the moment.
 fn asks_for_secret(pid: u32) -> bool {
     extern "C" {
         fn tcgetattr(fd: i32, to: *mut u32) -> i32;
     }
-    let Ok(all) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
-        return false;
-    };
-    all.flatten().any(|entry| {
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            return false;
-        };
-        let index = text.lines().find_map(|l| l.strip_prefix("tty-index:"));
-        let Some(index) = index else { return false };
+    terminals(pid).any(|index| {
         // O_NOCTTY | O_NONBLOCK
         let tty = fs::OpenOptions::new()
             .read(true)
             .custom_flags(0o400 | 0o4000)
-            .open(format!("/dev/pts/{}", index.trim()));
+            .open(format!("/dev/pts/{index}"));
         let mut all = [0u32; 32];
         // ICANON without ECHO.
         tty.is_ok_and(|t| unsafe { tcgetattr(t.as_raw_fd(), all.as_mut_ptr()) } == 0)
@@ -566,7 +604,7 @@ fn served_by(pid: u32) -> Option<&'static str> {
 }
 
 impl Worker {
-    unsafe fn new(pid: u32) -> io::Result<Self> {
+    unsafe fn new(pid: u32, keep: bool) -> io::Result<Self> {
         let x = libraries::open()?;
         let d = XOpenDisplay(null());
         if d.is_null() {
@@ -608,10 +646,13 @@ impl Worker {
             word: Composer::default(),
             place: 0,
             waiting: false,
+            last: Instant::now(),
             guarded: false,
             paint,
             notice: None,
             status: status_file(pid),
+            keep,
+            taken: false,
         };
         worker.x.select(d, root);
         // SubstructureNotify: new windows appear below the root.
@@ -754,7 +795,7 @@ impl Worker {
         }
     }
     fn active(&self) -> bool {
-        self.target.is_some_and(|w| self.on.contains(&w))
+        !self.taken && self.target.is_some_and(|w| self.on.contains(&w))
     }
     /// Take the keyboards or give them back, once no key is down.
     unsafe fn update(&mut self) {
@@ -782,8 +823,11 @@ impl Worker {
             }
             self.tell("bật");
             alive(b"g");
-        } else if self.held.is_empty() {
+        } else if self.held.is_empty() && self.eaten.is_empty() && self.last.elapsed() >= QUIET {
             self.let_go();
+        } else {
+            // Until then every key goes on as it is.
+            self.waiting = true;
         }
     }
     unsafe fn let_go(&mut self) {
@@ -796,6 +840,21 @@ impl Worker {
         }
         self.eaten.clear();
         XSync(self.d, 0);
+        // A key that came just before that is still ours to pass on. Its
+        // release may already have gone to the program itself.
+        let mut event = [0usize; 24];
+        let p = event.as_mut_ptr().cast::<c_void>();
+        while XCheckTypedEvent(self.d, 35, p) != 0 {
+            match self.device(p) {
+                Some((2, _, code)) => {
+                    self.x.key(self.d, code, true);
+                    self.x.key(self.d, code, false);
+                }
+                Some((15, ..)) => self.leave(),
+                _ => {}
+            }
+        }
+        XFlush(self.d);
         alive(b"r");
         self.tell("tắt");
     }
@@ -808,6 +867,22 @@ impl Worker {
         } else {
             self.show("NBoard: tắt");
         }
+        self.notice = Some(Instant::now() + NOTICE);
+        self.update();
+    }
+    /// The next field may be for a password, and nothing would tell us.
+    unsafe fn leave(&mut self) {
+        let Some(w) = self.target.filter(|w| !self.keep && self.on.contains(w)) else {
+            return;
+        };
+        if self
+            .ours(w)
+            .is_some_and(|pid| terminals(pid).next().is_some())
+        {
+            return;
+        }
+        self.on.remove(&w);
+        self.show("NBoard: tắt khi sang ô khác");
         self.notice = Some(Instant::now() + NOTICE);
         self.update();
     }
@@ -869,6 +944,9 @@ impl Worker {
                 self.emit(&step.commit);
                 self.hide();
                 self.forward(code, true);
+                if matches!(sym, 0xff09 | 0xfe20) {
+                    self.leave();
+                }
                 return;
             }
         };
@@ -963,8 +1041,10 @@ impl Worker {
         }
         let shift = self.code(0xffe1);
         let modifier = |&code: &u8| {
-            let mut down = State::default();
-            down.group = state.group;
+            let down = State {
+                group: state.group,
+                ..State::default()
+            };
             matches!(self.symbol(code, &down), 0xffe1..=0xffee | 0xfe01..=0xfe13)
         };
         let down: Vec<u8> = self.held.iter().copied().filter(modifier).collect();
@@ -972,7 +1052,16 @@ impl Worker {
         XGrabServer(self.d);
         let (mut focus, mut revert) = (0, 0);
         XGetInputFocus(self.d, &mut focus, &mut revert);
-        if focus == self.place {
+        // The answer comes after all that happened before. A program may have
+        // taken the keyboard without taking the focus.
+        let mut event = [0usize; 24];
+        let p = event.as_mut_ptr().cast::<c_void>();
+        let mut moved = false;
+        while XCheckMaskEvent(self.d, FOCUS, p) != 0 {
+            self.taking(p);
+            moved = true;
+        }
+        if focus == self.place && !self.taken && !moved {
             for &code in &down {
                 self.x.key(self.d, code, false);
             }
@@ -994,6 +1083,9 @@ impl Worker {
         }
         XUngrabServer(self.d);
         XFlush(self.d);
+        if moved {
+            self.look();
+        }
     }
     unsafe fn show(&mut self, text: &str) {
         let (mut x, mut y, mut child) = (0, 0, 0);
@@ -1027,6 +1119,28 @@ impl Worker {
         }
         XFlush(self.d);
     }
+    /// See from a focus event whether another program holds the keyboard.
+    unsafe fn taking(&mut self, p: P) {
+        // NotifyGrab, or NotifyWhileGrabbed: as before.
+        let mode = (*p.cast::<Focus>()).mode;
+        self.taken = mode == 1 || mode == 3 && self.taken;
+    }
+    /// What an XInput event tells: its kind, the device and the key.
+    unsafe fn device(&self, p: P) -> Option<(i32, i32, u8)> {
+        let c = p.cast::<Cookie>();
+        if (*c).extension != self.opcode || XGetEventData(self.d, p) == 0 {
+            return None;
+        }
+        let kind = (*c).event;
+        let e = (*c).data.cast::<Device>();
+        let (id, code) = if matches!(kind, 2 | 3) {
+            ((*e).device, (*e).code as u8)
+        } else {
+            (0, 0)
+        };
+        XFreeEventData(self.d, p);
+        Some((kind, id, code))
+    }
     unsafe fn event(&mut self, p: P) {
         match *p.cast::<i32>() {
             2 => self.toggle(),
@@ -1035,8 +1149,15 @@ impl Worker {
                 XSync(self.d, 0);
                 // The same click again, now for the program.
                 XAllowEvents(self.d, 2, 0);
+                self.leave();
             }
-            9 | 10 => self.look(),
+            9 | 10 => {
+                self.taking(p);
+                if self.taken {
+                    self.drop_word();
+                }
+                self.look();
+            }
             16 | 19 | 21 => {
                 self.watch((*p.cast::<Destroy>()).window);
                 if *p.cast::<i32>() != 16 {
@@ -1053,22 +1174,16 @@ impl Worker {
                 self.pool.checked = false;
             }
             35 => {
-                let c = p.cast::<Cookie>();
-                if (*c).extension != self.opcode || XGetEventData(self.d, p) == 0 {
+                let Some((kind, id, code)) = self.device(p) else {
                     return;
-                }
-                let kind = (*c).event;
-                let e = (*c).data.cast::<Device>();
-                let (id, code) = if matches!(kind, 2 | 3) {
-                    ((*e).device, (*e).code)
-                } else {
-                    (0, 0)
                 };
-                XFreeEventData(self.d, p);
                 if kind == 11 {
                     self.keyboards();
+                } else if kind == 15 && !self.guarded {
+                    self.leave();
                 } else if self.grabbed.contains(&id) {
-                    self.key(code as u8, kind == 2);
+                    self.last = Instant::now();
+                    self.key(code, kind == 2);
                 }
             }
             _ => {}
@@ -1087,6 +1202,7 @@ impl Worker {
             for code in std::mem::take(&mut self.held) {
                 self.x.key(self.d, code, false);
             }
+            self.eaten.clear();
         }
         for id in now {
             if !self.grabbed.contains(&id) && self.x.grab(self.d, id, self.root) {
@@ -1170,9 +1286,9 @@ fn status_file(pid: u32) -> Option<fs::File> {
     Some(file)
 }
 
-pub fn work(pid: u32) -> io::Result<()> {
+pub fn work(pid: u32, keep: bool) -> io::Result<()> {
     unsafe {
-        let mut worker = Worker::new(pid)?;
+        let mut worker = Worker::new(pid, keep)?;
         nboard::settings::watch("");
         worker.run();
     }
@@ -1228,7 +1344,14 @@ fn supervise(worker: &mut Child) -> bool {
     }
 }
 
-pub fn run(program: std::ffi::OsString, args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
+pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
+    let mut program = args.next();
+    let keep = program.as_ref().is_some_and(|p| p == "--keep");
+    if keep {
+        program = args.next();
+    }
+    let program =
+        program.ok_or_else(|| io::Error::other("nboard direct [--keep] PROGRAM [ARGS]"))?;
     if let Some(other) = env::var("XMODIFIERS").ok().and_then(|v| {
         let name = v.strip_prefix("@im=")?.to_owned();
         (!name.is_empty() && name != "none" && !name.starts_with("nboard")).then_some(name)
@@ -1250,6 +1373,7 @@ pub fn run(program: std::ffi::OsString, args: impl Iterator<Item = std::ffi::OsS
     let mut worker = Command::new(env::current_exe()?)
         .arg("--direct-worker")
         .arg(app.id().to_string())
+        .args(keep.then_some("--keep"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;

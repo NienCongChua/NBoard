@@ -699,13 +699,11 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("nboard xim PROGRAM [ARGS]"))?;
     if program == "--direct-worker" {
         let pid = args.next().and_then(|s| s.to_str()?.parse().ok());
-        return direct::work(pid.ok_or_else(|| io::Error::other("Missing PID"))?);
+        let pid = pid.ok_or_else(|| io::Error::other("Missing PID"))?;
+        return direct::work(pid, args.next().is_some());
     }
     if program == "--direct" {
-        let program = args
-            .next()
-            .ok_or_else(|| io::Error::other("nboard direct PROGRAM [ARGS]"))?;
-        std::process::exit(direct::run(program, args)?);
+        std::process::exit(direct::run(args)?);
     }
     let mut d = unsafe { Display::start()? };
     nboard::settings::watch("");

@@ -257,7 +257,29 @@ Các lệnh sau chỉ thay đổi môi trường của ứng dụng được m�
 ~/.local/bin/nboard convert 'Tooi yeeu tieengs Vieetj'
 ~~~
 
+Lệnh `nboard direct` dành cho chương trình X11 không hỗ trợ bộ gõ, xem [mục bên dưới](#chương-trình-không-hỗ-trợ-bộ-gõ).
+
 Lệnh `convert` chuyển văn bản Telex sang tiếng Việt, đọc từ tham số hoặc stdin, chạy được trên máy không có giao diện đồ họa.
+
+### Chương trình không hỗ trợ bộ gõ
+
+Có chương trình chỉ nhận phím, không hỏi bộ gõ nào: kitty trên X11 khi thiếu `GLFW_IM_MODULE`, xterm đã tắt `openIm`, trò chơi, chương trình tự vẽ giao diện. Mở chương trình đó bằng:
+
+~~~sh
+~/.local/bin/nboard direct kitty
+~~~
+
+Trong cửa sổ của nó, bấm Ctrl+Space để bật tiếng Việt, bấm lần nữa để tắt. Từ đang gõ hiện trong một khung nhỏ ở đáy cửa sổ và chỉ vào chương trình khi gõ xong từ (dấu cách, dấu câu, Enter, Tab, phím mũi tên, phím tắt hoặc nhấp chuột). NBoard không gửi Backspace để sửa chữ, nên không thể xóa nhầm chữ có sẵn.
+
+Chỉ dùng lệnh này khi `nboard run`, `nboard qt` và `nboard xim` không có tác dụng. NBoard từ chối nếu chương trình đã có bộ gõ. Các giới hạn:
+
+- **Mật khẩu.** Chương trình như vậy không cho biết ô nào là ô mật khẩu. Vì thế tiếng Việt tắt sẵn, và tự tắt khi bấm Tab hoặc nhấp chuột vì có thể đang sang ô khác. NBoard không biết được khi chính chương trình chuyển sang ô mật khẩu, ví dụ sau Enter: hãy bấm Ctrl+Space để tắt trước. Trong terminal, NBoard tự nhường phím khi có lệnh đang hỏi mật khẩu, trừ khi lệnh đó chạy ở máy khác qua `ssh` hoặc trong `tmux`.
+- `nboard direct --keep CHƯƠNG_TRÌNH` giữ tiếng Việt khi đổi ô. Chỉ dùng cho chương trình không có ô mật khẩu.
+- Nếu chính chương trình đổi ô khi một từ còn dở, từ đó vào ô mới. Nếu cửa sổ khác nhận tiêu điểm, từ đang dở bị bỏ.
+- Chỉ có trên X11 và cho chương trình X11 chạy qua XWayland. Trên Wayland, trình quản lý cửa sổ không cho bộ gõ biết khi nào người dùng nhấp sang chỗ khác, nên chưa có cách an toàn để làm việc này.
+- NBoard mượn các mã phím trống trong bảng phím X11 cho chữ có dấu và trả lại khi chương trình kết thúc, kể cả khi NBoard bị dừng đột ngột.
+
+Lệnh này không đổi gì trong máy. Muốn quay lại thì mở chương trình như thường. `nboard doctor` liệt kê các chương trình đang chạy qua `nboard direct` và trạng thái của chúng.
 
 <details>
 <summary><b>Chromium và Electron</b></summary>
@@ -489,6 +511,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | --- | --- |
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
 | `make widgets` | Ô GTK 3 và Qt 5 thật trên Xvfb, sửa chữ NFC và NFD, cứu từ sau nhấp chuột, thuộc tính gạch chân, gõ tắt dài và quyền tệp. Cần Python 3 với PyGObject, GTK 3 và PyQt5. Dùng `NBOARD_TEST_QT=6 make widgets` với PyQt6. Có thể đặt `NBOARD_TEST_PYTHON` để chọn trình thông dịch |
+| `make direct` | `nboard direct` với một chương trình X11 không biết gì về bộ gõ: gõ, đổi ô, khóa màn hình, mật khẩu trong terminal, tiến trình gõ bị giết hoặc bị treo. Cần thêm libXi và libXft |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |
