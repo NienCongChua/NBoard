@@ -813,13 +813,11 @@ impl Session {
         // Undoing a mark is deliberate, so only restored keys are repaired. But
         // nobody undoes the o of "vowjtooi" and leaves the mark below it.
         if (same || !self.literal || !shown.is_ascii()) && !telex::valid(shown) {
-            let slip = rules
-                .typo
-                .then(|| self.swapped().or_else(|| self.doubled()));
-            return slip
-                .flatten()
-                .or_else(|| rules.repair.then(|| self.repaired()).flatten())
-                .or_else(|| rules.short.then(|| self.shortened()).flatten());
+            let slip = || self.swapped().or_else(|| self.doubled());
+            let repaired = rules.repair.then(|| self.repaired()).flatten();
+            return repaired
+                .or_else(|| rules.short.then(|| self.shortened()).flatten())
+                .or_else(|| rules.typo.then(slip).flatten());
         }
         None
     }
@@ -996,8 +994,16 @@ impl Session {
             let (Some(a), Some(b)) = (self.spelled(left), self.spelled(right)) else {
                 continue;
             };
-            // Both have marks, or the first is no English spelling.
-            let marked = tone(before) && telex::has_tone(&a) && !b.is_ascii();
+            // Both have marks, and not only such as "server", "harvest" and
+            // "career" have. Or the first is no English spelling.
+            let rare = |c: char| "fxj12345".contains(c.to_ascii_lowercase());
+            let marked = tone(before)
+                && telex::has_tone(&a)
+                && !b.is_ascii()
+                && (rare(char::from(before))
+                    || !vowel(here)
+                        && (telex::has_tone(&b) && right.contains(rare)
+                            || telex::shaped(&b) && close(right)));
             if marked || telex::shaped(&a) && close(left) {
                 if found.is_some() {
                     return None;
