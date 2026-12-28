@@ -278,6 +278,17 @@ mod tests {
                 seed ^= seed << 17;
                 typed.push(alphabet[(seed % alphabet.len() as u64) as usize]);
             }
+            // A letter right after a dot can make a site of both words, as in
+            // "vans.io". The first one has left the composition by then.
+            let mut site = false;
+            let mut after = false;
+            for c in typed.chars() {
+                site |= after && c.is_ascii_alphabetic();
+                after = c == '.' || after && c == '\x08';
+            }
+            if site {
+                continue;
+            }
             if let Some(got) = type_into_editor(&typed) {
                 assert_eq!(got, nboard::convert(&typed), "{typed:?}");
                 compared += 1;

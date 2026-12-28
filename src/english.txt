@@ -366,7 +366,6 @@ barium
 barns
 baron
 barons
-barr
 barrack
 barracks
 barracuda
@@ -689,7 +688,6 @@ carom
 caroms
 carp
 carps
-carr
 carranza
 carrel
 carrels

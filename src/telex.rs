@@ -197,14 +197,16 @@ impl Syllable {
                     | 'v'
                     | 'x'
             ),
-            2 => matches!(
-                (self.at(0), self.at(1)),
-                ('c' | 'g' | 'k' | 'n' | 'p' | 't', 'h')
-                    | ('g', 'i')
-                    | ('n', 'g')
-                    | ('q', 'u')
-                    | ('t', 'r')
-            ),
+            2 => {
+                matches!(
+                    (self.at(0), self.at(1)),
+                    ('c' | 'g' | 'k' | 'n' | 'p' | 't', 'h')
+                        | ('g', 'i')
+                        | ('n', 'g')
+                        | ('q', 'u')
+                        | ('t', 'r')
+                ) || self.river()
+            }
             3 => self.at(0) == 'n' && self.at(1) == 'g' && self.at(2) == 'h',
             _ => false,
         }
@@ -218,6 +220,16 @@ impl Syllable {
                 (self.at(0), self.at(1)),
                 ('đ', 'a' | 'ă') | ('l' | 'p', 'ă')
             )
+    }
+    /// Krông Pắc, Krông Nô: the word for a river there, and nothing else
+    /// starts with these two consonants.
+    fn river(&self) -> bool {
+        (self.at(0), self.at(1)) == ('k', 'r')
+            && (self.start, self.end) == (2, 3)
+            && matches!(self.at(2), 'o' | 'ô')
+            && (self.len < 4 || self.at(3) == 'n')
+            && (self.len < 5 || self.at(4) == 'g')
+            && self.len < 6
     }
     fn coda_ok(&self) -> bool {
         match self.len - self.end {
@@ -514,6 +526,9 @@ pub(crate) fn valid(word: &str) -> bool {
     }
     if !s.plausible() {
         return false;
+    }
+    if s.start == 2 && (s.at(0), s.at(1)) == ('k', 'r') {
+        return s.at(2) == 'ô' && s.len == 5 && s.tone == 0;
     }
     let closed = s.end != s.len;
     if closed && matches!(s.at(s.end), 'c' | 'p' | 't') && !matches!(s.tone, 1 | 5) {

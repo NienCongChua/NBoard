@@ -71,7 +71,7 @@ NBoard is a Vietnamese Telex and VNI input method for Linux, written in Rust wit
 - Gõ được trong ứng dụng Flatpak mà không cần tự chạy `flatpak override`.
 - Khi ứng dụng bỏ qua lệnh xóa chữ vài lần liên tiếp, NBoard có thể chuyển sang soạn tạm để tránh ghi thừa chữ. Mô-đun GTK thử lại cách ghi trực tiếp khi chuyển ô.
 - Khi bật tiếng Việt bằng Ctrl+Space, NBoard có thể đổi `tieengs` thành “tiếng”. Trên Qt, nếu vị trí con trỏ chưa được xác nhận hoặc đã đổi, NBoard chỉ bật tiếng Việt cho lần gõ tiếp theo.
-- Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa hai phím gõ ngược, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
+- Tùy chọn: gõ ngắn (`log` → “long”), viết tắt chat, sửa phím gõ ngược hoặc gõ lặp, đoán dấu khi gõ không dấu, ký hiệu LaTeX.
 - `nboard doctor` chỉ ra vì sao một máy chưa gõ được.
 - Dùng chung máy với IBus hoặc Fcitx 5, đổi bằng cài đặt Input Method của hệ thống hoặc lệnh `nboard use`.
 - Cài theo tài khoản, không cần sudo, hoàn tác được.

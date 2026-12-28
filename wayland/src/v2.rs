@@ -856,6 +856,9 @@ const BUSY: Duration = Duration::from_millis(20);
 /// What an application gets to answer after that, and how often.
 const EXTRA: Duration = Duration::from_millis(100);
 const EXTRAS: u8 = 6;
+/// How long the next field after Tab may take to announce itself. One for a
+/// password does not in some applications, and then the keys are passed on.
+const CROSSING: Duration = Duration::from_millis(80);
 /// When to ask for the text after a key, if another one waits for it.
 const ASK_LEAST: Duration = Duration::from_millis(3);
 const ASK_MOST: Duration = Duration::from_millis(25);
@@ -1042,6 +1045,9 @@ struct Client {
     extras: u8,
     /// When Tab was passed on. The keys after it belong to the next field.
     tabbed: Option<Instant>,
+    /// The old field is gone after Tab, and until then the next one may
+    /// still announce itself. The keys wait for it with the grab held.
+    crossing: Option<Instant>,
     /// Whether this compositor drops outdated commits, once known. wlroots
     /// does. Hyprland ignores the serial, and Smithay leaves the decision to
     /// the application, which should take the text.
@@ -1123,6 +1129,7 @@ impl Client {
             pulse: null_mut(),
             pulsed: Instant::now(),
             tabbed: None,
+            crossing: None,
             awake: None,
             extras: 0,
             // Without reported text there is no way to find out later.
@@ -1349,27 +1356,42 @@ impl Client {
         action.forward && action.count == 0 && action.text.is_empty()
     }
     /// Another field has the focus. The keys that still wait were meant for
-    /// the old one, unless they followed Tab: then they are passed on as they
-    /// are, as they would be without NBoard. A password misses none that way.
+    /// the old one, unless they followed Tab. Then they are for the next one,
+    /// which often announces itself a moment after the old one is gone.
     unsafe fn leave(&mut self, listening: bool) {
-        let followed = self.tabbed.take();
-        if followed.map_or(true, |t| t.elapsed() >= SLOWEST) || self.virtual_kb.is_null() {
+        let now = Instant::now();
+        let followed = self.tabbed.take().is_some_and(|t| now - t < SLOWEST);
+        if !(followed || self.crossing.is_some()) || self.virtual_kb.is_null() {
+            self.crossing = None;
             self.queue.clear();
-        } else if !listening {
-            while let Some(event) = self.queue.pop_front() {
-                match event {
-                    Event::Key(time, code, 0) if self.held.contains(&code) => {
-                        self.forward(time, code, 0);
-                    }
-                    Event::Key(_, _, 0) => {}
-                    Event::Key(time, code, down) => self.forward(time, code, down),
-                    Event::Modifiers(d, l, k, g) => {
-                        self.layout.modifiers(d, l, k, g);
-                        wl_proxy_marshal(self.virtual_kb, 2, d, l, k, g);
-                    }
+        } else if listening {
+            self.crossing = None;
+        } else if self.field.active {
+            // The next field is one for a password: all of it goes there.
+            self.arrive();
+        } else if self.crossing.is_none() {
+            self.crossing = Some(now + CROSSING);
+        }
+    }
+    /// No other field announced itself: pass the keys on as they are, as they
+    /// would be without NBoard. A password misses none that way.
+    unsafe fn arrive(&mut self) {
+        self.crossing = None;
+        while let Some(event) = self.queue.pop_front() {
+            match event {
+                Event::Key(time, code, 0) if self.held.contains(&code) => {
+                    self.forward(time, code, 0);
+                }
+                Event::Key(_, _, 0) => {}
+                Event::Key(time, code, down) => self.forward(time, code, down),
+                Event::Modifiers(d, l, k, g) => {
+                    self.layout.modifiers(d, l, k, g);
+                    wl_proxy_marshal(self.virtual_kb, 2, d, l, k, g);
                 }
             }
         }
+        self.tabbed = None;
+        self.release();
     }
     /// Pass on that keys came up. An application repeats a key by itself if
     /// it only hears of that after the wait for something else.
@@ -1444,6 +1466,9 @@ impl Client {
     }
     /// How long the next key may have to wait.
     fn deadline(&mut self) -> Option<Instant> {
+        if self.crossing.is_some() {
+            return self.crossing;
+        }
         let next = self.next_step();
         let held = self.field.repeat.filter(|_| self.flight.is_none());
         let next = match (next, held.map(|(.., at)| at)) {
@@ -1495,8 +1520,11 @@ impl Client {
         // wl_keyboard.leave/enter pair on Sway, making Chromium reactivate
         // its text input in a loop. Keep the idle output device only.
         // A pressed key must not remain down while another widget has focus.
-        if !self.held.is_empty() {
-            self.drop_keyboard();
+        // Removing the device can also take a key back that it just sent.
+        if !self.virtual_kb.is_null() {
+            for code in std::mem::take(&mut self.held) {
+                wl_proxy_marshal(self.virtual_kb, 1, 0u32, code, 0u32);
+            }
         }
         self.layout.modifiers(0, 0, 0, 0);
     }
@@ -1601,6 +1629,12 @@ impl Client {
         }
     }
     unsafe fn drain(&mut self) {
+        if let Some(until) = self.crossing {
+            if Instant::now() >= until || self.queue.len() >= 512 {
+                self.arrive();
+            }
+            return;
+        }
         self.let_go();
         self.convert();
         self.hold();
@@ -2324,7 +2358,9 @@ unsafe extern "C" fn method(
                 c.settle();
             }
             if !listening {
-                c.release();
+                if c.crossing.is_none() {
+                    c.release();
+                }
             } else if c.grab.is_null() {
                 if c.field.pace.chatty && c.reader.is_none() {
                     c.reader = Reader::open(None).ok();

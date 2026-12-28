@@ -14,6 +14,8 @@ const MARKER_LIMIT: Duration = Duration::from_millis(500);
 const ECHO_LIMIT: Duration = Duration::from_millis(800);
 const SUBMIT_GUARD: Duration = Duration::from_millis(45);
 const NATIVE_GUARD: Duration = Duration::from_millis(260);
+// How long Return may wait for the text before it.
+const SUBMIT_LIMIT: Duration = Duration::from_millis(1200);
 const ERASE: char = '\x7f';
 
 // When a key such as Return beats xterm.js's deferred read, it consumes
@@ -74,6 +76,8 @@ struct Echo {
     sent: Instant,
     end: i32,
     suffix: String,
+    /// The marker was in the textarea before this text replaced it.
+    marked: bool,
 }
 
 impl Echo {
@@ -84,7 +88,23 @@ impl Echo {
             sent: Instant::now(),
             end: start.saturating_add(i32::try_from(text.chars().count()).unwrap_or(i32::MAX)),
             suffix: text[offset..].to_owned(),
+            marked: false,
         }
+    }
+
+    // xterm.js empties its textarea once it has sent a composition to the
+    // shell. That tells as much as seeing the text there, but only if the
+    // marker was seen before: an empty textarea can also be an old report.
+    fn taken(&self, age: Duration, caret: i32, selected: bool) -> bool {
+        self.marked && age >= SUBMIT_GUARD && caret == 0 && !selected
+    }
+
+    // Whether Return can follow now.
+    unsafe fn arrived(&self, field: &Field) -> bool {
+        let age = self.sent.elapsed();
+        self.taken(age, field.caret, field.selected) && field.is_empty()
+            || !self.incomplete(age, field.caret, field.selected)
+                && self.missing(field) == Some(false)
     }
 
     fn start(&self, caret: i32, selected: bool) -> Option<i32> {
@@ -154,9 +174,11 @@ impl Terminal {
         }
     }
 
-    unsafe fn commit(&self, ctx: Ptr, start: i32, text: String) {
-        self.echo
-            .set((!text.is_empty()).then(|| Echo::new(start, &text)));
+    unsafe fn commit(&self, ctx: Ptr, start: i32, text: String, marked: bool) {
+        self.echo.set((!text.is_empty()).then(|| Echo {
+            marked,
+            ..Echo::new(start, &text)
+        }));
         if let Ok(text) = CString::new(text) {
             g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
         }
@@ -166,18 +188,77 @@ impl Terminal {
         let Some(change) = self.pending.take() else {
             return;
         };
-        s.inline.set(0);
+        let width = s.inline.replace(0);
         if s.cached.get() == change.field.obj
             && s.widget.get().is_null()
             && ENABLED.load(Relaxed)
             && !sensitive(ctx, nil())
-            && check(change.field.obj).is_some_and(|f| f.code_terminal())
         {
-            self.commit(ctx, change.field.caret, change.text);
+            if let Some(f) = check(change.field.obj).filter(|f| f.code_terminal()) {
+                let marked = marked(&f, change.field.caret, width);
+                self.commit(ctx, change.field.caret, change.text, marked);
+            }
         }
         g_signal_emit_by_name(ctx, cstr!("preedit-changed"));
         g_signal_emit_by_name(ctx, cstr!("preedit-end"));
     }
+
+    // Return submits what the shell has by then, so the text before it has to
+    // arrive first. The browser answers in this very loop, and letters typed
+    // meanwhile are kept for the next line. False if it does not answer: a
+    // command cut short must never run.
+    unsafe fn settled(&self, ctx: Ptr, s: &State, obj: Ptr) -> bool {
+        extern "C" {
+            fn g_main_context_iteration(context: Ptr, may_block: i32) -> i32;
+        }
+        let deadline = Instant::now() + SUBMIT_LIMIT;
+        loop {
+            if s.cached.get() != obj || !ENABLED.load(Relaxed) || sensitive(ctx, nil()) {
+                return false;
+            }
+            let Some(field) = check(obj).filter(|f| f.code_terminal()) else {
+                return false;
+            };
+            let waiting = self.pending.borrow().as_ref().map(|p| {
+                (
+                    p.field.caret,
+                    p.since.elapsed() >= MARKER_LIMIT,
+                    p.last.elapsed() >= RETRY,
+                )
+            });
+            match waiting {
+                Some((start, late, quiet)) => {
+                    if late || quiet && marked(&field, start, s.inline.get()) {
+                        self.finish(ctx, s);
+                    }
+                }
+                None => {
+                    let Some(echo) = self.echo.take() else {
+                        return true;
+                    };
+                    if echo.arrived(&field) {
+                        return true;
+                    }
+                    self.echo.set(Some(echo));
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if g_main_context_iteration(nil(), 0) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+// Whether the textarea shows the marker of this width behind `start`.
+unsafe fn marked(field: &Field, start: i32, width: i32) -> bool {
+    width > 0
+        && field.caret >= start.saturating_add(width)
+        && field.read(field.caret - width, field.caret, |v| {
+            v.len() == width as usize && v.bytes().all(|b| b == b' ')
+        }) == Some(true)
 }
 
 unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
@@ -208,13 +289,7 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
         && s.widget.get().is_null()
         && ENABLED.load(Relaxed)
         && !sensitive(ctx, nil())
-        && check(obj).is_some_and(|f| {
-            f.code_terminal()
-                && (f.caret < start.saturating_add(n)
-                    || f.read(f.caret - n, f.caret, |v| {
-                        v.len() == n as usize && v.bytes().all(|b| b == b' ')
-                    }) != Some(true))
-        });
+        && check(obj).is_some_and(|f| f.code_terminal() && !marked(&f, start, n));
     if wait {
         s.terminal.wake(ctx, RETRY);
     } else {
@@ -246,17 +321,13 @@ pub(crate) unsafe fn code_terminal(
                 .borrow()
                 .as_ref()
                 .is_some_and(|p| target == p.field.obj);
-            if pending || echo.is_some() {
-                if let Some(field) = check(target).filter(|f| f.code_terminal()) {
-                    if pending
-                        || echo.is_some_and(|e| {
-                            e.incomplete(e.sent.elapsed(), field.caret, field.selected)
-                                || e.missing(&field) == Some(true)
-                        })
-                    {
-                        return true;
-                    }
+            let sent = echo.is_some();
+            if pending || sent {
+                term.echo.set(echo);
+                if check(target).is_some_and(|f| f.code_terminal()) {
+                    return !term.settled(ctx, s, target);
                 }
+                term.echo.take();
             }
         }
         term.finish(ctx, s);
@@ -313,7 +384,7 @@ pub(crate) unsafe fn code_terminal(
         term.wake(ctx, delay);
         update_marker(ctx, s, width);
     } else {
-        term.commit(ctx, field.caret, text);
+        term.commit(ctx, field.caret, text, false);
     }
     true
 }
@@ -354,6 +425,17 @@ mod tests {
             assert!(!echo.incomplete(age, 16, false));
         }
         assert!(echo.incomplete(Duration::ZERO, 16, false));
+    }
+
+    #[test]
+    fn an_emptied_textarea_has_sent_its_text() {
+        let mut echo = Echo::new(0, "\x7f\x7fạn");
+        // It may as well be a report from before the text.
+        assert!(!echo.taken(ECHO_LIMIT, 0, false));
+        echo.marked = true;
+        assert!(!echo.taken(Duration::ZERO, 0, false));
+        assert!(echo.taken(SUBMIT_GUARD, 0, false));
+        assert!(!echo.taken(SUBMIT_GUARD, 2, false));
     }
 
     #[test]

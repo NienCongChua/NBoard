@@ -77,6 +77,9 @@ const EVEN: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(9
 /// so of its field, but not again to an NBoard that was started since.
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
+/// How long a text without the deletion has to stay the last word.
+const MEND: Duration = Duration::from_millis(40);
+
 /// So many edits in a row may go wrong before the words are composed.
 const STRIKES: u8 = 2;
 
@@ -141,6 +144,9 @@ struct Field {
     /// how many edits in a row went that way.
     ignored: Option<(String, u32)>,
     strikes: u8,
+    /// How to make up for that: what to delete on both sides, and the text.
+    mend: Option<(usize, usize, String)>,
+    mending: bool,
     /// Whether it reports plain keys, and edits, before it is asked.
     tells: [bool; 2],
     /// The last key was an edit.
@@ -328,6 +334,15 @@ impl Field {
     /// The time to wait for a report is over.
     unsafe fn expire(&mut self) {
         self.deadline = None;
+        if std::mem::take(&mut self.mending) {
+            if let Some((count, after, text)) = self.mend.take() {
+                // The caret stands behind the text that was written.
+                self.delete(count + text.chars().count(), after);
+                self.commit(&text);
+                self.last = Some(Instant::now());
+            }
+            return;
+        }
         if std::mem::take(&mut self.refreshing) {
             self.silent += 1;
             return;
@@ -422,6 +437,7 @@ impl Field {
         if std::mem::take(&mut self.refreshing) {
             self.silent = 0;
         }
+        self.mending = false;
         if self.edit && self.ignored.is_some() {
             if self
                 .ignored
@@ -430,6 +446,14 @@ impl Field {
             {
                 self.strikes += 1;
                 self.ignored = None;
+                if self.mend.is_some() && self.pending && cursor == anchor {
+                    // Chromium forgets a deletion when it has just been told
+                    // a new caret. Do it again, unless there is more to come.
+                    self.text = Some((text, cursor, anchor));
+                    self.mending = true;
+                    unsafe { self.until(MEND) };
+                    return false;
+                }
             } else if known {
                 self.strikes = 0;
                 self.ignored = None;
@@ -538,6 +562,8 @@ impl Field {
             old.insert_str(at as usize, text);
             (count + after > 0 && at == end).then_some((old, at + text.len() as u32))
         });
+        self.mend = (count + after > 0 && !text.is_empty() && self.strikes == 0)
+            .then(|| (count, after, text.to_owned()));
         if !self.pending || count + after == 0 && !overtakes {
             self.delete(count, after);
             self.commit(text);
@@ -777,6 +803,8 @@ impl Field {
         self.pace = Patience::default();
         self.ignored = None;
         self.strikes = 0;
+        self.mend = None;
+        self.mending = false;
         self.last = None;
         self.fresh = false;
         self.refreshing = false;
@@ -1047,6 +1075,8 @@ unsafe fn call(
                 silent: 0,
                 ignored: None,
                 strikes: 0,
+                mend: None,
+                mending: false,
                 tells: [false; 2],
                 edit: false,
                 even: false,

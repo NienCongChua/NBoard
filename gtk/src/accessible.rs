@@ -11,6 +11,8 @@ pub struct Field {
     unresolved: bool,
     pub caret: i32,
     pub selected: bool,
+    /// The rest of a word that the page added and selected, see `offer`.
+    offered: Option<(i32, i32)>,
 }
 impl Drop for Field {
     fn drop(&mut self) {
@@ -234,6 +236,7 @@ unsafe fn field(obj: Ptr, target: Ptr) -> Option<Field> {
         caret,
         selected,
         unresolved: false,
+        offered: None,
     };
     f.unresolved = f
         .read((caret - 1).max(0), caret.saturating_add(1), |t| {
@@ -417,6 +420,7 @@ impl Field {
             }) == Some(true)
     }
     pub unsafe fn sync(&self, s: &State, completion: Option<(i32, i32)>) {
+        let completion = completion.or(self.offered);
         let suggested = completion.is_some() && completion == self.completion();
         if self.unresolved
             || self
@@ -495,6 +499,9 @@ impl Field {
     // native address bar to the last character typed. HTML fields and
     // ordinary user selections must retain their usual replace semantics.
     unsafe fn completion(&self) -> Option<(i32, i32)> {
+        if self.offered.is_some() {
+            return self.offered;
+        }
         if !self.selected || self.caret <= 0 || self.obj != self.target || self.unresolved {
             return None;
         }
@@ -515,6 +522,38 @@ impl Field {
         }
         let parent = symbol!("atk_object_get_parent", unsafe extern "C" fn(Ptr) -> Ptr)?(self.obj);
         (!parent.is_null() && Self::is_view(parent, "LocationBarView")).then_some((start, end))
+    }
+    /// A page can complete a word as an address bar does: it adds the rest
+    /// behind the caret and selects it, up to the end of the field. Only call
+    /// this when nothing but typing can have made a selection. `typed` is what
+    /// was typed last and has to stand right before it.
+    pub unsafe fn offer(&mut self, typed: &str) {
+        if !self.selected
+            || typed.is_empty()
+            || self.offered.is_some()
+            || self.unresolved
+            || self.obj != self.target
+            || code_profile()
+        {
+            return;
+        }
+        let Some((start, end)) = self.range() else {
+            return;
+        };
+        let count = symbol!(
+            "atk_text_get_character_count",
+            unsafe extern "C" fn(Ptr) -> i32
+        );
+        if start <= 0 || end <= start || count.map(|count| count(self.target)) != Some(end) {
+            return;
+        }
+        // Such a selection has the caret at its end.
+        let caret = std::mem::replace(&mut self.caret, start);
+        if self.matches(typed) {
+            self.offered = Some((start, end));
+        } else {
+            self.caret = caret;
+        }
     }
     /// Brave puts its name before the class of a view it extends.
     unsafe fn is_view(obj: Ptr, class: &str) -> bool {
@@ -1221,6 +1260,19 @@ impl Pending {
                 || (!self.expected.is_empty()
                     && current.target == self.field.target
                     && current.completion().is_some()))
+    }
+
+    /// The page may have completed the word that was just written.
+    unsafe fn notice(&self, current: &mut Field) {
+        let ours = self.selecting.is_none()
+            && self.selection.is_none()
+            && self.batch.is_none()
+            && current.target == self.field.target
+            && current.selected
+            && current.range().is_some_and(|(start, _)| start == self.end);
+        if ours {
+            current.offer(&self.expected);
+        }
     }
 
     // The editor has not shown whether the last replacement went to the
@@ -2013,12 +2065,13 @@ pub unsafe fn extend(ctx: Ptr, s: &State, key: Key, save: bool) -> bool {
             {
                 break;
             }
-            let Some(current) = check(p.field.obj) else {
+            let Some(mut current) = check(p.field.obj) else {
                 if save && p.wait_for_editor(s) {
                     p.schedule(ctx, s);
                 }
                 return false;
             };
+            p.notice(&mut current);
             if !p.advance(ctx, &current) || !p.queued() {
                 break;
             }
@@ -2091,7 +2144,8 @@ unsafe extern "C" fn tick(ctx: Ptr) -> i32 {
         return 0;
     }
     p.held = None;
-    if let Some(current) = check(p.field.obj) {
+    if let Some(mut current) = check(p.field.obj) {
+        p.notice(&mut current);
         if !p.advance(ctx, &current) {
             return 0;
         }
@@ -2222,6 +2276,105 @@ impl Field {
         }
         matched
     }
+}
+
+/// Chromium moves the focus some milliseconds after Tab, and only then says
+/// so. A letter typed in between was handled in the old field, as part of a
+/// word there: a password could end up in plain sight. Such letters wait.
+#[derive(Clone, Copy)]
+pub(super) struct Crossing {
+    since: Instant,
+    /// The old field, only to compare.
+    from: Ptr,
+    /// The context lost the focus and did not get it back.
+    left: bool,
+}
+/// Longer than any page takes that is not frozen.
+const CROSSING_LIMIT: Duration = Duration::from_millis(300);
+
+impl Crossing {
+    /// Some if the focus is where it will be: whether NBoard may write there.
+    unsafe fn landed(&self, s: &State) -> Option<bool> {
+        if self.left {
+            // A password, or something that takes no text.
+            return Some(false);
+        }
+        let field = focused(s);
+        let tab =
+            |f: &Field| f.caret > 0 && f.read(f.caret - 1, f.caret, |c| c == "\t") == Some(true);
+        if field.as_ref().is_some_and(|f| f.obj != self.from || tab(f)) {
+            return Some(true);
+        }
+        (self.since.elapsed() >= CROSSING_LIMIT).then_some(false)
+    }
+}
+
+/// The context got or lost the focus. Returns whether letters are waiting.
+pub(super) fn crossed(s: &State, entered: bool) -> bool {
+    let Some(mut c) = s.crossing.get() else {
+        return false;
+    };
+    c.left = !entered;
+    s.crossing.set(Some(c));
+    true
+}
+
+/// Tab has just been passed on.
+pub(super) unsafe fn set_out(ctx: Ptr, s: &State) {
+    unsafe extern "C" fn look(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        let Some(c) = s.crossing.get() else { return 0 };
+        if s.busy.replace(true) {
+            return 1;
+        }
+        let landed = c.landed(s);
+        if let Some(known) = landed {
+            arrive(ctx, s, known);
+        }
+        s.busy.set(false);
+        i32::from(landed.is_none())
+    }
+    let waiting = s.crossing.replace(Some(Crossing {
+        since: Instant::now(),
+        from: s.cached.get(),
+        left: false,
+    }));
+    if waiting.is_none() {
+        g_timeout_add_full(0, 2, look, g_object_ref(ctx), g_object_unref);
+    }
+}
+
+/// The letters go to the field that has the focus now. As they were typed if
+/// it may be for a password.
+unsafe fn arrive(ctx: Ptr, s: &State, known: bool) {
+    s.crossing.set(None);
+    if known {
+        drain_chars(ctx, s);
+    }
+    if let Ok(text) = CString::new(s.deferred.take()) {
+        if !text.as_bytes().is_empty() {
+            g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+        }
+    }
+}
+
+/// A key while the focus is on its way. Returns whether it has to wait.
+pub(super) unsafe fn cross(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {
+    if (0xffe1..=0xffee).contains(&sym) {
+        return false;
+    }
+    let Some(c) = s.crossing.get() else {
+        return false;
+    };
+    let landed = c.landed(s);
+    if landed.is_none() {
+        if let Key::Char(c) = Key::from_sym(sym, flags) {
+            s.deferred.borrow_mut().push(c);
+            return true;
+        }
+    }
+    arrive(ctx, s, landed == Some(true));
+    false
 }
 
 pub unsafe fn drain_chars(ctx: Ptr, s: &State) {

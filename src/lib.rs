@@ -532,6 +532,9 @@ impl Session {
             let changed = text != self.typed;
             return self.substitute(start, &text, changed);
         }
+        if let Some(edit) = self.dotted(&rules, &shown) {
+            return edit;
+        }
         if let Some((from, text)) = self.guess(&rules, guessed.as_deref(), &shown, start) {
             let edit = self.substitute(from, &text, true);
             if let Some((keys, _)) = &mut self.undo {
@@ -552,19 +555,58 @@ impl Session {
         self.address(c).unwrap_or_else(|| self.finish_word())
     }
     fn address(&mut self, c: char) -> Option<Edit> {
-        if c != '@' || !self.rules().code {
-            return None;
-        }
+        // A sign that only code and English put right behind a word:
+        // "vans_count", "max(price)", "didn't".
+        let word = match c {
+            '@' => false,
+            '_' | '(' | '[' | '=' => english::known(&self.typed),
+            '\'' | '’' => english::negated(&self.typed),
+            _ => return None,
+        };
         let rules = self.rules();
-        let word = self.word();
-        let macros = |key: &str| rules.macros && rules.table.contains_key(&key.to_lowercase());
-        if macros(&self.typed) || macros(word) {
+        if !(rules.code || rules.english && c != '@') || c != '@' && !word {
             return None;
         }
-        let mut from = self.left.len() - word.len();
+        let shown = self.word();
+        let macros = |key: &str| rules.macros && rules.table.contains_key(&key.to_lowercase());
+        if macros(&self.typed) || macros(shown) {
+            return None;
+        }
         // What the user made of an English word stays: "coffee".
+        if c != '@' && (shown.is_ascii() || self.composed.is_some()) {
+            return None;
+        }
+        self.as_typed(c == '@')
+    }
+    // The name of a file or site, "vans.com": its last part has just ended.
+    // Vietnamese goes on without a space there as well, "đi.Tôi", so only
+    // known endings count, and most of them only after an English word.
+    fn dotted(&mut self, rules: &Settings, shown: &str) -> Option<Edit> {
+        let (text, keys) = self.token.as_ref()?;
+        let keys = keys.strip_suffix('.')?;
+        if !rules.code || text.is_ascii() || self.typed != shown {
+            return None;
+        }
+        let known = keys
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .all(english::known);
+        // "học.Com" starts a sentence, "vieetj.com" does not.
+        let mut letters = shown.chars();
+        let sentence = letters.next().is_some_and(char::is_uppercase)
+            && letters.next().is_some_and(char::is_lowercase);
+        match english::ending(shown)? {
+            _ if sentence && !known => None,
+            english::Ending::Suffix if !known => None,
+            _ => self.as_typed(true),
+        }
+    }
+    // Give back the keys of this word, and of those before it in the token.
+    fn as_typed(&mut self, token: bool) -> Option<Edit> {
+        let word = self.word();
+        let mut from = self.left.len() - word.len();
         let mut keys = keys_of(word, &self.typed)?.to_owned();
-        if let Some((shown, typed)) = &self.token {
+        if let Some((shown, typed)) = self.token.as_ref().filter(|_| token) {
             let start = token_start(&self.left[..from]);
             if self.replacement.is_none() && self.left[start..from] == **shown {
                 from = start;
@@ -772,12 +814,22 @@ impl Session {
         {
             return (!same).then(|| typed.clone());
         }
-        // Undoing a mark is deliberate, so only restored keys are repaired.
-        if (same || !self.literal) && !telex::valid(shown) {
+        // Undoing a mark is deliberate, so only restored keys are repaired. But
+        // nobody undoes the o of "vowjtooi" and leaves the mark below it.
+        if (same || !self.literal || !shown.is_ascii()) && !telex::valid(shown) {
+            let slip = || self.swapped().or_else(|| self.doubled());
             let repaired = rules.repair.then(|| self.repaired()).flatten();
             return repaired
                 .or_else(|| rules.short.then(|| self.shortened()).flatten())
-                .or_else(|| rules.typo.then(|| self.swapped()).flatten());
+                .or_else(|| rules.typo.then(slip).flatten())
+                // A key far behind took back half of a mark: "Paẻte" for
+                // "Parsetree". In "đw" for "ddww" the user did that.
+                .or_else(|| {
+                    let mut most = shown.chars();
+                    most.next_back();
+                    let odd = !shown.is_ascii() && !telex::valid(most.as_str());
+                    (self.literal && !same && odd).then(|| typed.clone())
+                });
         }
         None
     }
@@ -861,6 +913,32 @@ impl Session {
         }
         found
     }
+    // A key that was hit twice, "ttieens", if leaving out one makes only one
+    // word, and one that has a mark.
+    fn doubled(&self) -> Option<String> {
+        let keys = self.typed.as_str();
+        if !(4..=12).contains(&keys.len())
+            || english::kept(keys)
+            || !keys.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        for at in 1..keys.len() {
+            if keys.as_bytes()[at] != keys.as_bytes()[at - 1] {
+                continue;
+            }
+            let less = format!("{}{}", &keys[..at], &keys[at + 1..]);
+            let Some(word) = self.spelled(&less).filter(|w| !w.is_ascii()) else {
+                continue;
+            };
+            if found.as_ref().is_some_and(|f| *f != word) {
+                return None;
+            }
+            found = Some(word);
+        }
+        found
+    }
     // Vietnamese keys with a slip in them. Each repair wants a mark that
     // English spelling does not produce by itself.
     fn repaired(&self) -> Option<String> {
@@ -879,20 +957,12 @@ impl Session {
                 .iter()
                 .any(|pair| keys.contains(pair))
         };
-        if !close(&typed) {
-            return None;
-        }
-        // An extra key at the end: dduowjcd.
-        if let Some(word) = spell(&typed[..typed.len() - 1]) {
-            if shaped(&word) && telex::has_tone(&word) {
-                return Some(word);
-            }
-        }
         // A short ending: nhuwg, khoog.
         if let Some(at) = typed.rfind(['g', 'G']) {
             let vowel = |b: u8| b"aeiouwy".contains(&b.to_ascii_lowercase());
             let tail = &typed[at + 1..];
             if at > 1
+                && close(&typed)
                 && vowel(typed.as_bytes()[at - 1])
                 && tail
                     .bytes()
@@ -909,16 +979,44 @@ impl Session {
                 }
             }
         }
-        // A missing Space: coongty. Only one way to split it may exist.
+        if let Some(words) = self.split(close) {
+            return Some(words);
+        }
+        if !close(&typed) {
+            return None;
+        }
+        // An extra key at the end: dduowjcd.
+        let word = spell(&typed[..typed.len() - 1])?;
+        (shaped(&word) && telex::has_tone(&word)).then_some(word)
+    }
+    // A missing Space: coongty, cungfbanj. Only one way to split it may exist.
+    fn split(&self, close: impl Fn(&str) -> bool) -> Option<String> {
+        let typed = self.typed.as_str();
+        let vowel = |b: u8| b"aeiouwy".contains(&b.to_ascii_lowercase());
+        let tone = |b: u8| b"sfrxj12345".contains(&b.to_ascii_lowercase());
         let mut found = None;
         for at in 2..typed.len() - 1 {
-            if b"aeiouwy".contains(&typed.as_bytes()[at].to_ascii_lowercase()) {
+            let (before, here) = (typed.as_bytes()[at - 1], typed.as_bytes()[at]);
+            // A word begins with a vowel only where a tone key ended the last.
+            let yeu = here == b'y' && typed.as_bytes()[at + 1] == b'e';
+            if vowel(here) && !yeu && !tone(before) {
                 continue;
             }
-            let (Some(a), Some(b)) = (spell(&typed[..at]), spell(&typed[at..])) else {
+            let (left, right) = typed.split_at(at);
+            let (Some(a), Some(b)) = (self.spelled(left), self.spelled(right)) else {
                 continue;
             };
-            if shaped(&a) && close(&typed[..at]) {
+            // Both have marks, and not only such as "server", "harvest" and
+            // "career" have. Or the first is no English spelling.
+            let rare = |c: char| "fxj12345".contains(c.to_ascii_lowercase());
+            let marked = tone(before)
+                && telex::has_tone(&a)
+                && !b.is_ascii()
+                && (rare(char::from(before))
+                    || !vowel(here)
+                        && (telex::has_tone(&b) && right.contains(rare)
+                            || telex::shaped(&b) && close(right)));
+            if marked || telex::shaped(&a) && close(left) {
                 if found.is_some() {
                     return None;
                 }
@@ -1055,9 +1153,17 @@ impl Session {
         }
         let known = shown.is_empty() || !self.typed.is_empty();
         let mut covered = false;
+        let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
         if let Some(composed) = self.composed.take() {
-            let again = self.typed.ends_with(|l: char| l.eq_ignore_ascii_case(&c));
-            if self.literal && !again {
+            let mut meant = composed.clone();
+            meant.push(c);
+            if self.literal && !again && english::known(&meant) {
+                // "tesst" is how "test" is typed, and not the name Tess.
+                self.left.truncate(start);
+                self.left.push_str(&composed);
+                self.raw.clone_from(&composed);
+                covered = true;
+            } else if self.literal && !again {
                 // "password" cannot become Vietnamese any more, so
                 // "passwords" goes on from what is shown. Only "passs"
                 // still means the keys that write "pass".

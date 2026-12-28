@@ -46,10 +46,11 @@ fn main() -> std::io::Result<()> {
         );
     }
     // Letters of the alphabet, and "as" or "is" typed with the second key
-    // that keeps its s.
+    // that keeps its s. "carr" is how one writes "car" after "cả", and rarely
+    // the name.
     for spelled in [
         "aa", "aaa", "aw", "ee", "oo", "ow", "wa", "ass", "iss", "hiss", "buss", "iff", "pee",
-        "kiloo",
+        "kiloo", "barr", "carr",
     ] {
         words.remove(spelled);
     }

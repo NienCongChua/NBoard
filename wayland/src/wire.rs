@@ -267,6 +267,9 @@ mod sway;
 #[path = "v2.rs"]
 mod v2;
 
+/// How long the first letter in an empty field may take to be reported.
+const PROBE: Duration = Duration::from_millis(100);
+
 struct Input {
     display: Obj,
     way: Way,
@@ -298,6 +301,10 @@ struct Input {
     failed: bool,
     composer: Composer,
     composed: bool,
+    /// The first letter went straight into an empty field, to see whether the
+    /// application reports it until then.
+    probe: Option<(char, Instant)>,
+    probed: bool,
     /// The last words may still be converted by a report until then.
     late: Option<Instant>,
     /// Without any report, convert them from memory at this time.
@@ -340,6 +347,8 @@ impl Input {
             failed: false,
             composer: Composer::default(),
             composed: false,
+            probe: None,
+            probed: false,
             late: None,
             blind: None,
             disabled: !nboard::settings::starts_vietnamese(""),
@@ -475,6 +484,49 @@ impl Input {
         if !self.composed || (!word.is_empty() && here) {
             self.reports |= !text.is_empty();
         }
+    }
+    /// GTK drops a composed word when the field is left, and KWin cannot tell
+    /// in time: the word was gone after a click elsewhere. GTK does report its
+    /// text, but an empty field looks the same as one that never will.
+    unsafe fn try_letter(&mut self, key: Key) -> bool {
+        let Key::Char(c) = key else { return false };
+        // Qt keeps such a word by itself.
+        if !c.is_ascii_alphabetic()
+            || self.kwin.is_none()
+            || self.whole
+            || self.terminal
+            || self.heard
+            || self.composed
+            || self.probed
+            || !self.composer.idle()
+        {
+            return false;
+        }
+        self.probed = true;
+        self.composed = true;
+        self.word = c.to_string();
+        self.commit(&c.to_string());
+        self.probe = Some((c, Instant::now() + PROBE));
+        true
+    }
+    /// Until when the next key has to wait for the first letter. Without an
+    /// answer, compose that letter after all.
+    unsafe fn probing(&mut self, now: Instant) -> Option<Instant> {
+        let (c, until) = self.probe?;
+        if !self.reports && now < until {
+            return Some(until);
+        }
+        self.probe = None;
+        if self.reports {
+            return None;
+        }
+        for down in [1u32, 0] {
+            wl_proxy_marshal(self.context, 10, self.serial, 0u32, 14u32, down);
+        }
+        self.word.clear();
+        self.composed = false;
+        // Text would overtake the key.
+        Some(now + self.kwin.as_mut()?.compose_later(c, now))
     }
     /// An edit was not confirmed. Do not try another one in this field.
     fn distrust(&mut self) {
@@ -619,7 +671,12 @@ impl Input {
                 self.reports = self.editor.left().ends_with(part);
             }
             if self.composing() {
-                if self.composer.vim_command(key) || !self.compose(key) {
+                let command = self.composer.vim_command(key);
+                if !command && self.try_letter(key) {
+                    self.eaten.insert(code);
+                    return true;
+                }
+                if command || !self.compose(key) {
                     // A slow page may not have told anything yet. Of the
                     // applications that never do, only Konsole, a Qt program,
                     // often stays in the same field.
@@ -750,7 +807,8 @@ unsafe extern "C" fn activation(
     if event == 0 {
         im.close();
         im.aside.clear();
-        (im.late, im.blind) = (None, None);
+        (im.late, im.blind, im.probe) = (None, None, None);
+        im.probed = false;
         im.composer.forget();
         (im.reports, im.mute, im.composed) = (false, false, false);
         im.word.clear();
