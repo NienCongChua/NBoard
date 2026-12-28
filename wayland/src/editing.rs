@@ -153,14 +153,23 @@ impl Editor {
         if rest.is_empty() || emptied(left, typed) {
             return false;
         }
+        self.follow(text, cursor, rest);
+        true
+    }
+    /// These letters are on their way to the caret of this text.
+    #[allow(dead_code)]
+    pub fn follow(&mut self, text: &str, cursor: u32, rest: &str) {
+        let at = cursor as usize;
+        let (Some(left), Some(right)) = (text.get(..at), text.get(at..)) else {
+            return;
+        };
         let mut whole = left.to_owned();
         self.reset();
         for c in rest.chars() {
             whole.push(c);
             self.expected.push_back(suffix(&whole).to_owned());
         }
-        self.input.sync(&whole, &text[cursor as usize..], false);
-        true
+        self.input.sync(&whole, right, false);
     }
     /// The text known before the caret.
     #[allow(dead_code)]
