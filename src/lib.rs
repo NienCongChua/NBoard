@@ -591,7 +591,12 @@ impl Session {
             .split(|c: char| !c.is_ascii_alphabetic())
             .filter(|w| !w.is_empty())
             .all(english::known);
+        // "học.Com" starts a sentence, "vieetj.com" does not.
+        let mut letters = shown.chars();
+        let sentence = letters.next().is_some_and(char::is_uppercase)
+            && letters.next().is_some_and(char::is_lowercase);
         match english::ending(shown)? {
+            _ if sentence && !known => None,
             english::Ending::Suffix if !known => None,
             _ => self.as_typed(true),
         }
@@ -817,7 +822,10 @@ impl Session {
             let repaired = rules.repair.then(|| self.repaired()).flatten();
             return repaired
                 .or_else(|| rules.short.then(|| self.shortened()).flatten())
-                .or_else(|| rules.typo.then(slip).flatten());
+                .or_else(|| rules.typo.then(slip).flatten())
+                // A key far behind took back half of a mark: "Paẻte" for
+                // "Parsetree". No word is written like that.
+                .or_else(|| (self.literal && !same && !shown.is_ascii()).then(|| typed.clone()));
         }
         None
     }
