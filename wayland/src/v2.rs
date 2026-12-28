@@ -91,6 +91,8 @@ static VK_MANAGER: Interface = interface!(
 struct Update {
     terminal: bool,
     activation: Option<bool>,
+    /// The field before was left in the same group.
+    left: bool,
     allowed: Option<bool>,
     text: Option<(String, u32, u32)>,
     external: bool,
@@ -108,9 +110,9 @@ struct Field {
     last_key: Option<Instant>,
     refreshing: bool,
     skip_refresh: bool,
-    /// The field that had the focus was announced once more while it was
-    /// asked for its text. niri does so for Firefox, which asks for the focus
-    /// again without telling, until the next thing it says.
+    /// The field that had the focus was announced once more. niri does so for
+    /// Firefox, which asks for the focus again without telling, until the
+    /// next thing it says. Then the keys that wait are for this field.
     again: bool,
     /// Until when text waits after a key like Left. Firefox reports the new
     /// place some time before it deletes there.
@@ -582,8 +584,7 @@ impl Field {
             let told = change.text.as_ref().is_some_and(|(s, ..)| !s.is_empty());
             // A click announces the same field once more.
             let same = self.pace.chatty && self.active;
-            let asking = self.refreshing || self.probed > 0 && self.last_key.is_none();
-            self.again = active && self.active && self.waiting.is_some() && asking;
+            self.again = active && self.active && !change.left;
             let mute = active && (same || change.allowed.is_none() && !told);
             self.active = active;
             // An application that does not say has an ordinary field.
@@ -638,8 +639,8 @@ impl Field {
             self.lost = None;
             self.flying = Some(String::new());
             self.ended = None;
-            if self.again {
-                // This answers the question.
+            if self.again && change.text.is_some() {
+                // This answers any question about the text.
                 self.last_key = Some(Instant::now());
             }
         }
@@ -1100,6 +1101,8 @@ struct Flight {
     tries: u8,
     /// A key for the application, to follow the edit.
     key: Option<(u32, u32)>,
+    /// The key that became this text, if nothing else was changed.
+    source: Option<(u32, u32)>,
 }
 
 struct Client {
@@ -1254,6 +1257,7 @@ impl Client {
             asked: 0,
             tries: 0,
             key: None,
+            source: None,
         });
         self.try_launch();
     }
@@ -1323,6 +1327,18 @@ impl Client {
                 wl_proxy_destroy(f.sync);
             }
         }
+    }
+    /// The field is gone before a letter got there, like the "ư" of a "w" that
+    /// was typed right after Tab. The next field gets the key.
+    unsafe fn take_back(&mut self) {
+        let waiting = self.flight.as_ref().filter(|f| f.held);
+        let Some((time, code)) = waiting.and_then(|f| f.source) else {
+            return;
+        };
+        if !self.eaten.remove(&code) {
+            self.queue.push_front(Event::Key(time, code, 0));
+        }
+        self.queue.push_front(Event::Key(time, code, 1));
     }
     /// The edit is settled, one way or the other.
     unsafe fn settle(&mut self) {
@@ -1441,9 +1457,14 @@ impl Client {
     /// which often announces itself a moment after the old one is gone.
     unsafe fn leave(&mut self, listening: bool) {
         let now = Instant::now();
-        let followed = self.tabbed.take().is_some_and(|t| now - t < SLOWEST);
+        let tabbed = self.tabbed.take().filter(|t| now - *t < SLOWEST);
+        let followed = tabbed.is_some();
+        if listening && !self.queue.is_empty() {
+            // It can still turn out to be a field for a password: Chromium
+            // announces it as an ordinary one first.
+            self.tabbed = tabbed;
+        }
         if self.field.again && listening {
-            // The key is what made NBoard ask. It is for this field.
             self.crossing = None;
         } else if !(followed || self.crossing.is_some()) || self.virtual_kb.is_null() {
             self.crossing = None;
@@ -2403,6 +2424,10 @@ impl Client {
                         after = 0;
                     }
                     self.start(bytes, after as u32, text, None);
+                    if let Some(f) = self.flight.as_mut().filter(|f| f.held) {
+                        let alone = action.count == 0 && f.after == 0 && !action.forward;
+                        f.source = alone.then_some((time, code));
+                    }
                     if action.forward {
                         if let Some(f) = &mut self.flight {
                             f.key = Some((time, code));
@@ -2459,6 +2484,7 @@ unsafe extern "C" fn method(
         0 | 1 => {
             *next = Update {
                 activation: Some(event == 0),
+                left: event == 1 || next.left,
                 ..Update::default()
             }
         }
@@ -2478,7 +2504,11 @@ unsafe extern "C" fn method(
         }
         5 => {
             let refocused = next.activation.is_some();
-            if refocused {
+            if refocused && c.field.active && !c.field.pending.left {
+                // It is the same field.
+                c.settle();
+            } else if refocused {
+                c.take_back();
                 c.land();
             }
             if let Some(f) = &mut c.flight {
