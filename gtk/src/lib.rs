@@ -1361,7 +1361,7 @@ unsafe fn web_delete(w: Ptr, event: Ptr, n: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{completed, restore_spaces};
+    use super::{completed, hides_line, restore_spaces};
 
     #[test]
     fn only_hidden_lines_are_secret() {
