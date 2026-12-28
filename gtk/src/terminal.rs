@@ -13,6 +13,7 @@ const BATCH_LIMIT: Duration = Duration::from_millis(540);
 const MARKER_LIMIT: Duration = Duration::from_millis(500);
 const ECHO_LIMIT: Duration = Duration::from_millis(800);
 const SUBMIT_GUARD: Duration = Duration::from_millis(45);
+const READ_GUARD: Duration = Duration::from_millis(20);
 const NATIVE_GUARD: Duration = Duration::from_millis(260);
 // How long Return may wait for the text before it.
 const SUBMIT_LIMIT: Duration = Duration::from_millis(1200);
@@ -80,6 +81,8 @@ struct Echo {
     suffix: String,
     /// The marker was in the textarea before this text replaced it.
     marked: bool,
+    /// Since when it is known to have arrived.
+    seen: Cell<Option<Instant>>,
 }
 
 impl Echo {
@@ -91,6 +94,7 @@ impl Echo {
             end: start.saturating_add(i32::try_from(text.chars().count()).unwrap_or(i32::MAX)),
             suffix: text[offset..].to_owned(),
             marked: false,
+            seen: Cell::new(None),
         }
     }
 
@@ -218,26 +222,30 @@ impl Terminal {
         g_signal_emit_by_name(ctx, cstr!("preedit-end"));
     }
 
-    // Whether what came before Return has reached the shell, or will by the
-    // time Return does: xterm.js then takes all of the marker's range.
+    // Whether what came before Return has reached the shell. The textarea shows
+    // it a moment before xterm.js reads it, and after a freeze xterm.js may not
+    // even know how long the marker is. Return would cut the text short then.
     unsafe fn ready(&self, ctx: Ptr, s: &State, field: &Field) -> bool {
         let waiting = self.pending.borrow().as_ref().map(|p| p.field.caret);
         if let Some(start) = waiting {
             if marked(field, start, s.inline.get()) {
                 self.finish(ctx, s);
-                self.echo.take();
-                return true;
             }
             return false;
         }
         let Some(echo) = self.echo.take() else {
             return true;
         };
-        let arrived = echo.arrived(field);
-        if !arrived {
+        let mut read = false;
+        if echo.arrived(field) {
+            let seen = echo.seen.get().unwrap_or_else(Instant::now);
+            echo.seen.set(Some(seen));
+            read = seen.elapsed() >= READ_GUARD;
+        }
+        if !read {
             self.echo.set(Some(echo));
         }
-        arrived
+        read
     }
 
     // Return submits what the shell has by then, so the text before it has to
@@ -302,6 +310,7 @@ impl Terminal {
         if !ready {
             // A command cut short must never run.
             self.finish(ctx, s);
+            self.echo.take();
             keys.remove(0);
         }
         if here {
