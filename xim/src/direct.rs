@@ -893,16 +893,15 @@ impl Worker {
         }
         self.x.key(self.d, code, down);
     }
-    unsafe fn symbol(&self, code: u8, state: &State) -> u32 {
+    /// What the key means, and whether AltGr took part in that.
+    unsafe fn symbol(&self, code: u8, state: &State) -> (u32, bool) {
         let (mut used, mut sym) = (0, 0);
         let bits = u32::from(state.mods) | u32::from(state.group & 3) << 13;
         XkbLookupKeySym(self.d, code, bits, &mut used, &mut sym);
         let letter = matches!(sym, 65..=90 | 97..=122);
-        (if state.mods & 2 != 0 && letter && used & 2 == 0 {
-            sym ^ 32
-        } else {
-            sym
-        }) as u32
+        let turned = state.mods & 2 != 0 && letter && used & 2 == 0;
+        let sym = if turned { sym ^ 32 } else { sym };
+        (sym as u32, used & 128 != 0)
     }
     unsafe fn key(&mut self, code: u8, down: bool) {
         if !down {
@@ -916,8 +915,9 @@ impl Worker {
         }
         let mut state = State::default();
         XkbGetState(self.d, 0x100, &mut state);
-        let sym = self.symbol(code, &state);
-        if is_toggle(sym, state.mods.into()) && self.target.is_some() {
+        let (sym, third) = self.symbol(code, &state);
+        let mods = u32::from(state.mods);
+        if is_toggle(sym, mods) && self.target.is_some() {
             self.eaten.insert(code);
             self.finish();
             self.toggle();
@@ -927,14 +927,18 @@ impl Worker {
             self.forward(code, true);
             return;
         }
-        // Shift, Caps Lock and the like change only what a key means.
-        if matches!(sym, 0xffe1 | 0xffe2 | 0xffe5 | 0xffe6 | 0xff7f) {
+        // Shift, Caps Lock, AltGr and the like change only what a key means.
+        if matches!(
+            sym,
+            0xffe1 | 0xffe2 | 0xffe5 | 0xffe6 | 0xff7e | 0xff7f | 0xfe02..=0xfe05 | 0xfe11..=0xfe13
+        ) {
             self.forward(code, true);
             return;
         }
         let key = match sym {
             0xffe3..=0xffee | 0xfe01..=0xfe13 => Key::Cancel,
-            _ => Key::from_sym(sym, state.mods.into()),
+            // The sign on the third level of a key is no shortcut.
+            _ => Key::from_sym(sym, if third { mods & !128 } else { mods }),
         };
         let letter = match key {
             Key::Char(c) => Some(c),
@@ -1030,13 +1034,27 @@ impl Worker {
         if text.is_empty() {
             return;
         }
+        // The layout may have changed since the word began. Nobody else can
+        // change it now, nor move the focus between the look and the keys.
+        XGrabServer(self.d);
+        XSync(self.d, 0);
+        let mut event = [0usize; 24];
+        let p = event.as_mut_ptr().cast::<c_void>();
+        while XCheckTypedEvent(self.d, 34, p) != 0 {
+            XRefreshKeyboardMapping(p);
+            self.pool.checked = false;
+        }
+        self.pool.check(self.d, self.owner);
         let mut state = State::default();
         XkbGetState(self.d, 0x100, &mut state);
         let mut keys = vec![];
         for c in text.chars() {
             match self.find(c, state.group & 3) {
                 Some(key) => keys.push(key),
-                None => return self.tell("bật (hết mã phím trống)"),
+                None => {
+                    XUngrabServer(self.d);
+                    return self.tell("bật (hết mã phím trống)");
+                }
             }
         }
         let shift = self.code(0xffe1);
@@ -1045,17 +1063,13 @@ impl Worker {
                 group: state.group,
                 ..State::default()
             };
-            matches!(self.symbol(code, &down), 0xffe1..=0xffee | 0xfe01..=0xfe13)
+            matches!(self.symbol(code, &down).0, 0xffe1..=0xffee | 0xfe01..=0xfe13)
         };
         let down: Vec<u8> = self.held.iter().copied().filter(modifier).collect();
-        // Nobody else can move the focus between the look and the keys.
-        XGrabServer(self.d);
         let (mut focus, mut revert) = (0, 0);
         XGetInputFocus(self.d, &mut focus, &mut revert);
         // The answer comes after all that happened before. A program may have
         // taken the keyboard without taking the focus.
-        let mut event = [0usize; 24];
-        let p = event.as_mut_ptr().cast::<c_void>();
         let mut moved = false;
         while XCheckMaskEvent(self.d, FOCUS, p) != 0 {
             self.taking(p);
@@ -1191,13 +1205,19 @@ impl Worker {
     }
     /// A keyboard came or went.
     unsafe fn keyboards(&mut self) {
+        let now = self.x.keyboards(self.d);
         if self.grabbed.is_empty() {
+            // The only one is back.
+            if self.active() && !now.is_empty() {
+                self.update();
+            }
             return;
         }
-        let now = self.x.keyboards(self.d);
         let all = self.grabbed.len();
         self.grabbed.retain(|id| now.contains(id));
         if self.grabbed.len() < all {
+            // The word would wait for a key that cannot come.
+            self.finish();
             // Its keys will never come up by themselves.
             for code in std::mem::take(&mut self.held) {
                 self.x.key(self.d, code, false);

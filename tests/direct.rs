@@ -84,6 +84,7 @@ extern "C" {
 
 const SHIFT: Id = 0xffe1;
 const CTRL: Id = 0xffe3;
+const ALTGR: Id = 0xfe03;
 const TAB: Id = 0xff09;
 const BACK: Id = 0xff08;
 const RETURN: Id = 0xff0d;
@@ -228,6 +229,7 @@ fn hidden_line() -> (fs::File, fs::File) {
 struct Desk {
     d: P,
     keyboard: P,
+    id: String,
 }
 impl Desk {
     unsafe fn new() -> Self {
@@ -241,9 +243,11 @@ impl Desk {
             // IsXExtensionKeyboard
             i.using == 3 && !CStr::from_ptr(i.name).to_string_lossy().contains("XTEST")
         });
-        let keyboard = XOpenDevice(d, found.expect("no keyboard but XTEST").id);
+        let id = found.expect("no keyboard but XTEST").id;
+        let keyboard = XOpenDevice(d, id);
         assert!(!keyboard.is_null());
-        Self { d, keyboard }
+        let id = id.to_string();
+        Self { d, keyboard, id }
     }
     unsafe fn code(&self, sym: Id) -> u8 {
         let code = XKeysymToKeycode(self.d, sym);
@@ -554,6 +558,40 @@ unsafe fn child(nboard: &Path) {
         normal(p);
     }
     println!("PASS a dead or stuck process gives the keyboard back");
+
+    // Another layout takes the letters of NBoard away. The keyboard goes and
+    // comes back. AltGr is part of a word.
+    let run = |program: &str, args: &[&str]| {
+        let done = Command::new(program).args(args).status();
+        assert!(done.is_ok_and(|s| s.success()), "{program}");
+        thread::sleep(Duration::from_millis(400));
+    };
+    let mut p = Program::start(nboard, true, &[]);
+    desk.toggle();
+    desk.text("tieeng", 5);
+    run("setxkbmap", &["de"]);
+    desk.text("s vieetj ", 5);
+    p.expect("<tiếng việt |> [|]");
+    desk.text("mai", 5);
+    desk.press(ALTGR, true);
+    desk.tap('q' as Id, 5);
+    desk.press(ALTGR, false);
+    desk.text("vans ", 5);
+    p.expect("<tiếng việt mai@vans |> [|]");
+    p.stop();
+    assert!(desk.quiet(), "a key stayed down");
+    run("setxkbmap", &["us"]);
+    assert!(desk.map() == map, "the map of the keyboard changed");
+    let mut p = Program::start(nboard, true, &[]);
+    desk.toggle();
+    desk.text("tieengs", 5);
+    run("xinput", &["disable", &desk.id]);
+    p.expect("<tiếng|> [|]");
+    run("xinput", &["enable", &desk.id]);
+    desk.text(" Vieetj ", 5);
+    p.expect("<tiếng Việt |> [|]");
+    normal(p);
+    println!("PASS another layout, a keyboard that goes and comes back, AltGr");
 
     let mut p = Program::start(nboard, true, &[("TEST_SERVED", "1")]);
     desk.toggle();

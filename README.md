@@ -511,7 +511,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | --- | --- |
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
 | `make widgets` | Ô GTK 3 và Qt 5 thật trên Xvfb, sửa chữ NFC và NFD, cứu từ sau nhấp chuột, thuộc tính gạch chân, gõ tắt dài và quyền tệp. Cần Python 3 với PyGObject, GTK 3 và PyQt5. Dùng `NBOARD_TEST_QT=6 make widgets` với PyQt6. Có thể đặt `NBOARD_TEST_PYTHON` để chọn trình thông dịch |
-| `make direct` | `nboard direct` với một chương trình X11 không biết gì về bộ gõ: gõ, đổi ô, khóa màn hình, mật khẩu trong terminal, tiến trình gõ bị giết hoặc bị treo. Cần thêm libXi và libXft |
+| `make direct` | `nboard direct` với một chương trình X11 không biết gì về bộ gõ: gõ, đổi ô, khóa màn hình, mật khẩu trong terminal, tiến trình gõ bị giết hoặc bị treo, đổi bố cục bàn phím, rút rồi cắm lại bàn phím. Cần thêm libXi, libXft, setxkbmap và xinput |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |
