@@ -276,6 +276,7 @@ Chỉ dùng lệnh này khi `nboard run`, `nboard qt` và `nboard xim` không c�
 - **Mật khẩu.** Chương trình như vậy không cho biết ô nào là ô mật khẩu. Vì thế tiếng Việt tắt sẵn, và tự tắt khi bấm Tab hoặc nhấp chuột vì có thể đang sang ô khác. NBoard không biết được khi chính chương trình chuyển sang ô mật khẩu, ví dụ sau Enter: hãy bấm Ctrl+Space để tắt trước. Trong terminal, NBoard tự nhường phím khi có lệnh đang hỏi mật khẩu, trừ khi lệnh đó chạy ở máy khác qua `ssh` hoặc trong `tmux`.
 - `nboard direct --keep CHƯƠNG_TRÌNH` giữ tiếng Việt khi đổi ô. Chỉ dùng cho chương trình không có ô mật khẩu.
 - Nếu chính chương trình đổi ô khi một từ còn dở, từ đó vào ô mới. Nếu cửa sổ khác nhận tiêu điểm, từ đang dở bị bỏ.
+- Có thể mở nhiều chương trình như vậy cùng lúc. Ctrl+Space bật tắt riêng cho từng cửa sổ, cửa sổ mới luôn bắt đầu ở trạng thái tắt.
 - Chữ chỉ hiện trong chương trình khi gõ xong từ. Trong Vim, hãy bấm Ctrl+Space để tắt trước khi dùng lệnh ở chế độ thường, vì `dd` sẽ thành `đ`.
 - Chỉ có trên X11 và cho chương trình X11 chạy qua XWayland của Sway và GNOME. Ở nơi khác lệnh báo lý do rồi dừng, chương trình không được mở. KWin 5.27 ngừng gửi phím khi có chương trình giữ bàn phím. Hyprland chưa được thử. Trên Wayland, trình quản lý cửa sổ không cho bộ gõ biết khi nào người dùng nhấp sang chỗ khác, nên chưa có cách an toàn để làm việc này.
 - NBoard mượn các mã phím trống trong bảng phím X11 cho chữ có dấu và trả lại khi chương trình kết thúc, kể cả khi NBoard bị dừng đột ngột.
@@ -512,7 +513,7 @@ Kiểm thử giao diện chạy trên Xvfb với thư mục nhà tạm và khôn
 | --- | --- |
 | `make integration` | GTK và XIM, cài đặt, đổi bộ gõ, hoàn tác |
 | `make widgets` | Ô GTK 3 và Qt 5 thật trên Xvfb, sửa chữ NFC và NFD, cứu từ sau nhấp chuột, thuộc tính gạch chân, gõ tắt dài và quyền tệp. Cần Python 3 với PyGObject, GTK 3 và PyQt5. Dùng `NBOARD_TEST_QT=6 make widgets` với PyQt6. Có thể đặt `NBOARD_TEST_PYTHON` để chọn trình thông dịch |
-| `make direct` | `nboard direct` với một chương trình X11 không biết gì về bộ gõ: gõ, đổi ô, khóa màn hình, mật khẩu trong terminal, tiến trình gõ bị giết hoặc bị treo, đổi bố cục bàn phím, rút rồi cắm lại bàn phím. Cần thêm libXi, libXft, setxkbmap và xinput |
+| `make direct` | `nboard direct` với một chương trình X11 không biết gì về bộ gõ: gõ, đổi ô, khóa màn hình, mật khẩu trong terminal, tiến trình gõ bị giết hoặc bị treo, đổi bố cục bàn phím, rút rồi cắm lại bàn phím, hai chương trình cùng lúc, cửa sổ mới trùng số hiệu với cửa sổ vừa đóng. Cần thêm libXi, libXft, setxkbmap và xinput |
 | `make browser` | Chromium: ô trên trang, thanh địa chỉ, gợi ý URL |
 | `make browser-startup`, `make browser-repeat` | Chromium lúc vừa khởi động, và khi gõ lặp một từ lúc đó |
 | `make browser-plain` | Chromium trong phiên không bật trợ năng |

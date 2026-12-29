@@ -50,6 +50,9 @@ extern "C" {
         n: i32,
     ) -> i32;
     fn XSelectInput(d: P, w: Id, mask: isize) -> i32;
+    fn XCloseDisplay(d: P) -> i32;
+    fn XReparentWindow(d: P, w: Id, parent: Id, x: i32, y: i32) -> i32;
+    fn XChangeKeyboardMapping(d: P, first: i32, per: i32, syms: *const Id, n: i32) -> i32;
     fn XMapWindow(d: P, w: Id) -> i32;
     fn XListProperties(d: P, w: Id, n: *mut i32) -> *mut Id;
     fn XSetInputFocus(d: P, w: Id, revert: i32, time: Id) -> i32;
@@ -112,6 +115,10 @@ fn character(sym: Id) -> Option<char> {
 
 /// The program. It prints its two fields after each change.
 unsafe fn field() {
+    // The second window gets the number of the first one.
+    while window() {}
+}
+unsafe fn window() -> bool {
     let d = XOpenDisplay(ptr::null());
     assert!(!d.is_null());
     let w = XCreateSimpleWindow(d, XDefaultRootWindow(d), 20, 20, 400, 200, 0, 0, 0xff_ffff);
@@ -128,6 +135,12 @@ unsafe fn field() {
     let terminal = env::var_os("TEST_TERMINAL").map(|_| hidden_line());
     // Key presses, buttons, structure
     XSelectInput(d, w, 1 | 1 << 2 | 1 << 17);
+    // As a window manager does.
+    let frame = env::var("TEST_FRAME").ok();
+    let frame = frame.map(|id| id.parse::<Id>().unwrap());
+    if let Some(frame) = frame {
+        XReparentWindow(d, w, frame, 0, 0);
+    }
     XMapWindow(d, w);
     let mut fields = [("<", ">"), ("[", "]")].map(|(a, b)| (a.to_owned(), b.to_owned()));
     let mut at = 0;
@@ -150,6 +163,10 @@ unsafe fn field() {
                     BACK => drop(left.pop()),
                     RETURN => left.push('~'),
                     TAB => at = 1 - at,
+                    END if frame.is_some() => {
+                        XCloseDisplay(d);
+                        return true;
+                    }
                     END => left.push_str(&mem::take(right)),
                     _ => match character(sym) {
                         Some(c) => left.push(c),
@@ -721,6 +738,81 @@ unsafe fn child(nboard: &Path) {
     run("setxkbmap", &["us"]);
     assert!(desk.map() == map, "the map of the keyboard changed");
     println!("PASS another layout, a keyboard that goes and comes back, AltGr");
+
+    // The server gives the number of a window that is gone to the next one.
+    let root = XDefaultRootWindow(desk.d);
+    let frame = XCreateSimpleWindow(desk.d, root, 20, 20, 400, 200, 0, 0, 0);
+    XMapWindow(desk.d, frame);
+    XSync(desk.d, 0);
+    let mut p = Program::start(nboard, true, &[("TEST_FRAME", &frame.to_string())]);
+    desk.toggle();
+    desk.text("dda", 5);
+    desk.tap(' ' as Id, 5);
+    p.expect("<đa |> [|]");
+    desk.tap(END, 5);
+    p.expect("<|> [|]");
+    thread::sleep(Duration::from_millis(200));
+    desk.text("dda ", 5);
+    p.expect("<dda |> [|]");
+    normal(p);
+    // The letters of a process that is gone, and its window is another now.
+    let mut per = 0;
+    let all = XGetKeyboardMapping(desk.d, 8, 248, &mut per);
+    let all = std::slice::from_raw_parts(all, 248 * per as usize).to_vec();
+    let mut left: Vec<Id> = vec![];
+    for (i, row) in all.chunks(per as usize).enumerate() {
+        if row.iter().all(|&s| s == 0) {
+            let (code, sym) = (8 + i, 0x0100_1ea0 + 2 * i);
+            XChangeKeyboardMapping(desk.d, code as i32, 1, &sym, 1);
+            left.extend([frame, code, sym]);
+        }
+    }
+    assert!(!left.is_empty());
+    let name = XInternAtom(desk.d, b"_NBOARD_DIRECT\0".as_ptr().cast(), 0);
+    let n = left.len() as i32;
+    XChangeProperty(desk.d, root, name, 6, 32, 0, left.as_mut_ptr().cast(), n);
+    XSync(desk.d, 0);
+    let mut p = Program::start(nboard, true, &[]);
+    desk.toggle();
+    desk.text("tieengs Vieetj ", 5);
+    p.expect("<tiếng Việt |> [|]");
+    normal(p);
+    println!("PASS a window with the number of one that is gone");
+
+    // Two programs, and the user goes back and forth.
+    let focus = || {
+        let (mut w, mut revert) = (0, 0);
+        XGetInputFocus(desk.d, &mut w, &mut revert);
+        w
+    };
+    let mut one = Program::start(nboard, true, &[]);
+    let first = focus();
+    desk.toggle();
+    let mut two = Program::start(nboard, true, &[]);
+    let second = focus();
+    assert_ne!(first, second);
+    desk.toggle();
+    let mut all = String::new();
+    for (keys, text) in words {
+        all.push_str(text);
+        all.push(' ');
+        for (w, p) in [(first, &mut one), (second, &mut two)] {
+            XSetInputFocus(desk.d, w, 2, 0);
+            XSync(desk.d, 0);
+            thread::sleep(Duration::from_millis(150));
+            desk.text(keys, 5);
+            desk.text(" ", 5);
+            p.expect(&format!("<{all}|> [|]"));
+        }
+    }
+    one.stop();
+    XSetInputFocus(desk.d, second, 2, 0);
+    XSync(desk.d, 0);
+    thread::sleep(Duration::from_millis(150));
+    desk.text("tieengs ", 5);
+    two.expect(&format!("<{all}tiếng |> [|]"));
+    normal(two);
+    println!("PASS two programs at the same time");
 
     let mut p = Program::start(nboard, true, &[("TEST_SERVED", "1")]);
     desk.toggle();

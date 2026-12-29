@@ -22,16 +22,22 @@ use std::{
     os::unix::process::CommandExt,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     process::{Child, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
     time::Instant,
 };
 
 const FOCUS: isize = 1 << 21;
+/// FOCUS, and the end of a window. A window manager puts it in one of its own,
+/// and then the root window tells nothing about it.
+const WATCH: isize = FOCUS | 1 << 17;
 /// A grab without a sign of life for that long belongs to a stuck process.
 const STUCK: Duration = Duration::from_millis(1500);
 const ALIVE: Duration = Duration::from_millis(300);
 /// So long without a key, and a keyboard changes hands between two of them.
 const QUIET: Duration = Duration::from_millis(40);
+/// So long another NBoard may need to give the keyboards back. Anyone else is
+/// asked less often.
+const PATIENCE: Duration = Duration::from_millis(600);
 const NOTICE: Duration = Duration::from_millis(900);
 /// The most frequent letters first, for a map with few unused keycodes.
 const LETTERS: &str = "đảàáạôưếộấơêườâốớóểựìíòủầúậềăờợọồùãắễứữừởịỏổẻẹéèỉụđẫặằệẽẩửỡĩõỗũỳýỷỹỵẳẵẻẽỔ";
@@ -125,6 +131,7 @@ extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 extern "C" {
     fn XSync(d: P, discard: i32) -> i32;
+    fn XNextRequest(d: P) -> Id;
     fn XGrabServer(d: P) -> i32;
     fn XCheckMaskEvent(d: P, mask: isize, event: P) -> i32;
     fn XCheckTypedEvent(d: P, kind: i32, event: P) -> i32;
@@ -208,6 +215,8 @@ macro_rules! api {
         }
     };
 }
+type Fence =
+    unsafe extern "C" fn(P, i32, i32, Id, i32, i32, i32, *mut XiMask, i32, *mut [i32; 2]) -> i32;
 type Extents = unsafe extern "C" fn(P, P, *const u8, i32, *mut Extent);
 #[allow(clippy::type_complexity)]
 #[allow(non_snake_case)] // The names of the C libraries.
@@ -221,6 +230,8 @@ mod libraries {
             XISelectEvents: unsafe extern "C" fn(P, Id, *mut XiMask, i32) -> i32,
             XIGrabDevice: unsafe extern "C" fn(P, i32, Id, Id, Id, i32, i32, i32, *mut XiMask) -> i32,
             XIUngrabDevice: unsafe extern "C" fn(P, i32, Id) -> i32,
+            XIGrabKeycode: Fence,
+            XIUngrabKeycode: unsafe extern "C" fn(P, i32, i32, Id, i32, *mut [i32; 2]) -> i32,
         }
         "libXtst.so.6" {
             XTestFakeKeyEvent: unsafe extern "C" fn(P, u32, i32, Id) -> i32,
@@ -298,6 +309,22 @@ mod libraries {
         pub(super) unsafe fn ungrab(&self, d: P, id: i32) {
             (self.XIUngrabDevice)(d, id, 0);
         }
+        /// Keep every key from this window, or no longer.
+        pub(super) unsafe fn fence(&self, d: P, w: Id, on: bool) {
+            // XIAllMasterDevices, XIAnyKeycode, XIAnyModifier
+            let mut any = [i32::MIN, 0];
+            if on {
+                let mut bits = [1u8 << 2];
+                let mut mask = XiMask {
+                    device: 1,
+                    len: 1,
+                    bits: bits.as_mut_ptr(),
+                };
+                (self.XIGrabKeycode)(d, 1, 0, w, 1, 1, 0, &mut mask, 1, &mut any);
+            } else {
+                (self.XIUngrabKeycode)(d, 1, 0, w, 1, &mut any);
+            }
+        }
         pub(super) unsafe fn version(&self, d: P) -> bool {
             let (mut major, mut minor) = (2, 0);
             (self.XIQueryVersion)(d, &mut major, &mut minor) == 0 && major >= 2
@@ -338,9 +365,21 @@ struct Paint {
     color: Color,
 }
 
-static FAILED: AtomicBool = AtomicBool::new(false);
-unsafe extern "C" fn failed(_: P, _: P) -> i32 {
-    FAILED.store(true, Ordering::Relaxed);
+#[repr(C)]
+struct Refusal {
+    kind: i32,
+    display: P,
+    resource: Id,
+    serial: Id,
+}
+/// The requests that failed while `fence` looks at that.
+static REFUSED: Mutex<Option<Vec<Id>>> = Mutex::new(None);
+unsafe extern "C" fn failed(_: P, e: P) -> i32 {
+    if let Ok(mut all) = REFUSED.lock() {
+        if let Some(all) = all.as_mut() {
+            all.push((*e.cast::<Refusal>()).serial);
+        }
+    }
     0
 }
 
@@ -402,18 +441,22 @@ unsafe fn symbols(d: P) -> (u8, usize, Vec<Id>) {
     (least as u8, per as usize, all)
 }
 const LIST: &str = "_NBOARD_DIRECT";
-unsafe fn list(d: P) -> (Id, Vec<[Id; 3]>) {
+unsafe fn note(d: P) -> Id {
     let name = CString::new(LIST).unwrap();
-    let atom = XInternAtom(d, name.as_ptr(), 0);
+    XInternAtom(d, name.as_ptr(), 0)
+}
+/// The list. It can be taken away in the same step: XWayland ignores
+/// XGrabServer.
+unsafe fn list(d: P, take: bool) -> Vec<[Id; 3]> {
     let (mut actual, mut format, mut n, mut left, mut data) = (0, 0, 0, 0, null_mut());
     let root = XDefaultRootWindow(d);
     XGetWindowProperty(
         d,
         root,
-        atom,
+        note(d),
         0,
         65536,
-        0,
+        take.into(),
         6,
         &mut actual,
         &mut format,
@@ -429,34 +472,52 @@ unsafe fn list(d: P) -> (Id, Vec<[Id; 3]>) {
         }
         XFree(data.cast());
     }
-    (atom, all)
+    all
 }
-unsafe fn save(d: P, atom: Id, all: &[[Id; 3]]) {
-    let root = XDefaultRootWindow(d);
+/// Add to the list. Another NBoard may do the same at this moment.
+unsafe fn add(d: P, w: Id, all: &[[Id; 3]]) {
+    if all.is_empty() {
+        return;
+    }
     let n = all.len() as i32 * 3;
-    XChangeProperty(d, root, atom, 6, 32, 0, all.as_ptr().cast(), n);
+    // PropModeAppend
+    XChangeProperty(d, w, note(d), 6, 32, 2, all.as_ptr().cast(), n);
 }
-unsafe fn exists(d: P, w: Id) -> bool {
-    let (mut root, mut x, mut y) = (0, 0, 0);
-    let (mut a, mut b, mut c, mut e) = (0, 0, 0, 0);
-    XGetGeometry(
-        d, w, &mut root, &mut x, &mut y, &mut a, &mut b, &mut c, &mut e,
-    ) != 0
+/// Whether this is still the window of an NBoard, and not another one that
+/// got the same number after that was gone.
+unsafe fn lives(d: P, w: Id) -> bool {
+    let (mut kind, mut format, mut n, mut left, mut data) = (0, 0, 0, 0, null_mut());
+    XGetWindowProperty(
+        d,
+        w,
+        note(d),
+        0,
+        0,
+        0,
+        0,
+        &mut kind,
+        &mut format,
+        &mut n,
+        &mut left,
+        &mut data,
+    );
+    if !data.is_null() {
+        XFree(data.cast());
+    }
+    kind == 6
 }
 /// Take back the letters of a process whose window is gone.
 unsafe fn tidy(d: P) {
     XGrabServer(d);
-    let (atom, all) = list(d);
+    let all = list(d, true);
     let (least, per, now) = symbols(d);
-    let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| exists(d, e[0]));
+    let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| lives(d, e[0]));
+    add(d, XDefaultRootWindow(d), &stay);
     for [_, code, sym] in &gone {
         let at = code.wrapping_sub(least.into()) * per;
         if now.get(at) == Some(sym) {
             XChangeKeyboardMapping(d, *code as i32, 1, &0, 1);
         }
-    }
-    if !gone.is_empty() {
-        save(d, atom, &stay);
     }
     XUngrabServer(d);
     XSync(d, 0);
@@ -480,6 +541,7 @@ impl Pool {
             changed: false,
         };
         pool.collect(least, per, &all);
+        pool.join(d, owner, least, per, &all);
         for c in LETTERS.chars() {
             if pool.spare.is_empty() {
                 break;
@@ -526,9 +588,7 @@ impl Pool {
         self.changed = true;
         if self.written.insert((code, syms[0])) {
             // First the note, so that nothing is ever left without one.
-            let (atom, mut all) = list(d);
-            all.push([owner, code.into(), syms[0]]);
-            save(d, atom, &all);
+            add(d, XDefaultRootWindow(d), &[[owner, code.into(), syms[0]]]);
         }
         XChangeKeyboardMapping(d, code.into(), 2, syms.as_ptr(), 1);
         XSync(d, 0);
@@ -554,6 +614,28 @@ impl Pool {
             // Otherwise the new layout needs this key itself.
         }
         self.collect(least, per, &all);
+        self.join(d, owner, least, per, &all);
+    }
+    /// Use the keycodes of the other programs with NBoard as well. Only one
+    /// has the focus, and each looks again before it types.
+    unsafe fn join(&mut self, d: P, owner: Id, least: u8, per: usize, all: &[Id]) {
+        for [_, code, sym] in list(d, false) {
+            let now = all.get(code.wrapping_sub(least.into()).wrapping_mul(per));
+            let code = code as u8;
+            if now != Some(&sym) || self.given.iter().any(|g| g.0 == code) {
+                continue;
+            }
+            let known = |c: &char| keysym(*c) == sym && self.given.iter().all(|g| g.1 != *c);
+            let letter = LETTERS.chars().map(|c| pair(c).0).find(known);
+            if let Some(c) = letter {
+                if self.written.insert((code, sym)) {
+                    add(d, XDefaultRootWindow(d), &[[owner, code.into(), sym]]);
+                }
+                self.given.push((code, c, None));
+            } else if !self.spare.contains(&code) {
+                self.spare.push(code);
+            }
+        }
     }
 }
 
@@ -585,6 +667,8 @@ struct Worker {
     /// Where the word began.
     place: Id,
     waiting: bool,
+    /// Since when another program does not let go of the keyboards.
+    refused: Option<Instant>,
     /// When a key last came or went.
     last: Instant,
     guarded: bool,
@@ -593,6 +677,8 @@ struct Worker {
     status: Option<fs::File>,
     /// Stay on when the user moves to another field.
     keep: bool,
+    /// The server is XWayland, which ignores XGrabServer.
+    nested: bool,
     /// Another program holds the whole keyboard: a screen lock, a password
     /// prompt, a menu.
     taken: bool,
@@ -669,6 +755,7 @@ impl Worker {
         let mut look: Look = std::mem::zeroed();
         look.redirect = 1;
         XChangeWindowAttributes(d, owner, 1 << 9, &look);
+        add(d, owner, &[[owner, 0, 0]]);
         let paint = x.paint(d, owner);
         let paint = paint.ok_or_else(|| io::Error::other("Không vẽ được từ đang gõ"))?;
         let atom = |s: &str| XInternAtom(d, CString::new(s).unwrap().as_ptr(), 0);
@@ -682,7 +769,6 @@ impl Worker {
             pid_atom: atom("_NET_WM_PID"),
             served: atom("_NBOARD_XIM"),
             session: stat(pid).map(|s| s.1),
-            x,
             d,
             root,
             owner,
@@ -699,13 +785,16 @@ impl Worker {
             typed: String::new(),
             place: 0,
             waiting: false,
+            refused: None,
             last: Instant::now(),
             guarded: false,
             paint,
             notice: None,
             status: status_file(pid),
             keep,
+            nested: wayland(d, &x),
             taken: false,
+            x,
         };
         worker.x.select(d, root);
         // SubstructureNotify: new windows appear below the root.
@@ -768,7 +857,7 @@ impl Worker {
     }
     unsafe fn watch(&self, w: Id) {
         if w != self.owner && self.ours(w).is_some() {
-            XSelectInput(self.d, w, FOCUS);
+            XSelectInput(self.d, w, WATCH);
         }
     }
     unsafe fn tell(&mut self, text: &str) {
@@ -807,7 +896,7 @@ impl Worker {
             at = parent;
         }
         if let Some((w, pid)) = target {
-            XSelectInput(self.d, w, FOCUS);
+            XSelectInput(self.d, w, WATCH);
             let served = served_by(pid).or_else(|| {
                 let input = self.cardinal(w, self.served);
                 (input == Some(1)).then_some("XIM của NBoard")
@@ -853,6 +942,9 @@ impl Worker {
     /// Take the keyboards or give them back, once no key is down.
     unsafe fn update(&mut self) {
         self.waiting = false;
+        if !self.active() {
+            self.refused = None;
+        }
         if self.active() == !self.grabbed.is_empty() {
             return;
         }
@@ -864,16 +956,25 @@ impl Worker {
                 return;
             }
             let all = self.x.keyboards(self.d);
-            for id in all {
+            for &id in &all {
                 if self.x.grab(self.d, id, self.root) {
                     self.grabbed.push(id);
                 }
             }
-            if self.grabbed.is_empty() {
-                // Another program holds them.
-                self.on.clear();
+            if self.grabbed.len() < all.len() || all.is_empty() {
+                // The NBoard of the last window gives them back soon, but no
+                // key may come from two of them.
+                for id in std::mem::take(&mut self.grabbed) {
+                    self.x.ungrab(self.d, id);
+                }
+                if self.refused.is_none() {
+                    self.refused = Some(Instant::now());
+                    self.tell("bật, chờ chương trình khác trả bàn phím");
+                }
+                self.waiting = true;
                 return;
             }
+            self.refused = None;
             self.guard(true);
             self.pool.changed = false;
             self.tell("bật");
@@ -1106,6 +1207,7 @@ impl Worker {
         }
         // The layout may have changed since the word began. Nobody else can
         // change it now, nor move the focus between the look and the keys.
+        // XWayland ignores this, see `others`.
         XGrabServer(self.d);
         XSync(self.d, 0);
         let mut event = [0usize; 24];
@@ -1141,6 +1243,8 @@ impl Worker {
             matches!(self.symbol(code, &down).0, 0xffe1..=0xffee | 0xfe01..=0xfe13)
         };
         let down: Vec<u8> = self.held.iter().copied().filter(modifier).collect();
+        let others = self.others();
+        let strict = self.fence(&others);
         let (mut focus, mut revert) = (0, 0);
         XGetInputFocus(self.d, &mut focus, &mut revert);
         // The answer comes after all that happened before. A program may have
@@ -1149,6 +1253,9 @@ impl Worker {
         while XCheckMaskEvent(self.d, FOCUS, p) != 0 {
             self.taking(p);
             moved = true;
+        }
+        while XCheckTypedEvent(self.d, 17, p) != 0 {
+            moved |= self.gone(p);
         }
         if focus == self.place && !self.taken && !moved {
             for &code in &down {
@@ -1170,11 +1277,67 @@ impl Worker {
                 self.x.key(self.d, code, true);
             }
         }
+        for w in others {
+            if strict.contains(&w) {
+                self.x.fence(self.d, w, false);
+            } else {
+                XUngrabKey(self.d, 0, 1 << 15, w);
+            }
+        }
         XUngrabServer(self.d);
         XFlush(self.d);
         if moved {
             self.look();
         }
+    }
+    /// The windows that must not get the word if the focus goes there after
+    /// all. While it is typed, their keys come to NBoard, which ignores them.
+    unsafe fn others(&self) -> Vec<Id> {
+        let mut all = vec![];
+        let mut at = self.place;
+        for _ in 0..8 {
+            if !self.nested || at <= 1 || at == self.root {
+                break;
+            }
+            let (mut root, mut parent, mut list, mut n) = (0, 0, null_mut(), 0);
+            if XQueryTree(self.d, at, &mut root, &mut parent, &mut list, &mut n) == 0 {
+                break;
+            }
+            if !list.is_null() {
+                XFree(list.cast());
+            }
+            let near = self.children(parent).into_iter();
+            all.extend(near.filter(|&w| w != at && w != self.owner));
+            at = parent;
+        }
+        all
+    }
+    /// Keep all keys from these windows. Where someone has a shortcut, only
+    /// XInput can do that, but it waits for an answer about each window.
+    unsafe fn fence(&self, all: &[Id]) -> HashSet<Id> {
+        if all.is_empty() {
+            return HashSet::new();
+        }
+        let set = |to| {
+            let mut now = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *now, to)
+        };
+        set(Some(vec![]));
+        let mut asked = vec![];
+        for &w in all.iter().filter(|w| !self.known.contains(w)) {
+            asked.push((XNextRequest(self.d), w));
+            // AnyKey, AnyModifier
+            XGrabKey(self.d, 0, 1 << 15, w, 0, 1, 1);
+        }
+        XSync(self.d, 0);
+        let refused = set(None).unwrap_or_default();
+        let refused = asked.iter().filter(|a| refused.contains(&a.0));
+        let own = all.iter().filter(|w| self.known.contains(w));
+        let strict: HashSet<Id> = refused.map(|a| a.1).chain(own.copied()).collect();
+        for &w in &strict {
+            self.x.fence(self.d, w, true);
+        }
+        strict
     }
     unsafe fn show(&mut self, text: &str) {
         let (mut x, mut y, mut child) = (0, 0, 0);
@@ -1213,6 +1376,19 @@ impl Worker {
         let mode = (*p.cast::<Focus>()).mode;
         self.taken = mode == 1 || mode == 3 && self.taken;
     }
+    /// A window is gone. The server may give its number to the next one, which
+    /// has to start like any other. Tells whether the word was for this one.
+    unsafe fn gone(&mut self, p: P) -> bool {
+        let w = (*p.cast::<Destroy>()).window;
+        self.on.remove(&w);
+        self.known.remove(&w);
+        let last = self.target == Some(w) || self.place == w;
+        if last {
+            self.target = None;
+            self.drop_word();
+        }
+        last
+    }
     /// What an XInput event tells: its kind, the device and the key.
     unsafe fn device(&self, p: P) -> Option<(i32, i32, u8)> {
         let c = p.cast::<Cookie>();
@@ -1231,7 +1407,8 @@ impl Worker {
     }
     unsafe fn event(&mut self, p: P) {
         match *p.cast::<i32>() {
-            2 => self.toggle(),
+            // Else a part of a word that `fence` kept from another window.
+            2 if self.target == Some((*p.cast::<Destroy>()).event) => self.toggle(),
             4 => {
                 self.finish();
                 XSync(self.d, 0);
@@ -1253,9 +1430,8 @@ impl Worker {
                 }
             }
             17 => {
-                let w = (*p.cast::<Destroy>()).window;
-                self.on.remove(&w);
-                self.known.remove(&w);
+                self.gone(p);
+                self.update();
             }
             34 => {
                 XRefreshKeyboardMapping(p);
@@ -1340,7 +1516,10 @@ impl Worker {
             });
             let left = self.notice.map(|t| t - Instant::now());
             let least = [
-                self.waiting.then_some(Duration::from_millis(8)),
+                self.waiting.then(|| {
+                    let long = self.refused.is_some_and(|t| t.elapsed() > PATIENCE);
+                    Duration::from_millis(if long { 100 } else { 8 })
+                }),
                 (!self.grabbed.is_empty()).then_some(ALIVE),
                 left,
             ];
@@ -1484,13 +1663,16 @@ unsafe fn text(d: P, w: Id, name: &str, kind: &str) -> Vec<u8> {
     XFree(data.cast());
     all
 }
+unsafe fn wayland(d: P, x: &libraries::Api) -> bool {
+    let (mut a, mut b, mut c) = (0, 0, 0);
+    let extension = CString::new("XWAYLAND").unwrap();
+    XQueryExtension(d, extension.as_ptr(), &mut a, &mut b, &mut c) != 0 || x.nested(d)
+}
 /// On XWayland the keyboard belongs to the compositor. KWin sends no more keys
 /// once a program takes it, and a portal may get the keys of XTEST instead of
 /// the program. Only where both are known to work is it safe to take it.
 unsafe fn unsuited(d: P, x: &libraries::Api) -> Option<String> {
-    let (mut a, mut b, mut c) = (0, 0, 0);
-    let extension = CString::new("XWAYLAND").unwrap();
-    if XQueryExtension(d, extension.as_ptr(), &mut a, &mut b, &mut c) == 0 && !x.nested(d) {
+    if !wayland(d, x) {
         return None;
     }
     let root = XDefaultRootWindow(d);
