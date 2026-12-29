@@ -672,6 +672,11 @@ impl Worker {
         let paint = x.paint(d, owner);
         let paint = paint.ok_or_else(|| io::Error::other("Không vẽ được từ đang gõ"))?;
         let atom = |s: &str| XInternAtom(d, CString::new(s).unwrap().as_ptr(), 0);
+        // Else Sway gives it the focus and takes it back again whenever it
+        // comes and goes, and a word that ends in between would be dropped.
+        let kind = atom("_NET_WM_WINDOW_TYPE_TOOLTIP");
+        let data = (&kind as *const Id).cast();
+        XChangeProperty(d, owner, atom("_NET_WM_WINDOW_TYPE"), 4, 32, 0, data, 1);
         let mut worker = Self {
             pool: Pool::new(d, owner),
             pid_atom: atom("_NET_WM_PID"),

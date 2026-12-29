@@ -6,7 +6,9 @@ use std::ffi::{c_char, c_void, CStr};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -49,6 +51,7 @@ extern "C" {
     ) -> i32;
     fn XSelectInput(d: P, w: Id, mask: isize) -> i32;
     fn XMapWindow(d: P, w: Id) -> i32;
+    fn XListProperties(d: P, w: Id, n: *mut i32) -> *mut Id;
     fn XSetInputFocus(d: P, w: Id, revert: i32, time: Id) -> i32;
     fn XGetInputFocus(d: P, w: *mut Id, revert: *mut i32) -> i32;
     fn XNextEvent(d: P, event: P) -> i32;
@@ -168,6 +171,41 @@ unsafe fn field() {
         let [(a, b), (c, e)] = &fields;
         println!("{a}|{b} {c}|{e}");
         let _ = &terminal;
+    }
+}
+/// What wlroots does with the windows that no window manager handles.
+fn lend_focus(end: &AtomicBool) {
+    unsafe {
+        let d = XOpenDisplay(ptr::null());
+        assert!(!d.is_null());
+        let root = XDefaultRootWindow(d);
+        // SubstructureNotify
+        XSelectInput(d, root, 1 << 19);
+        let kind = XInternAtom(d, b"_NET_WM_WINDOW_TYPE\0".as_ptr().cast(), 0);
+        while !end.load(Ordering::Relaxed) {
+            if XPending(d) == 0 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut event = [0usize; 24];
+            let p = event.as_mut_ptr().cast::<c_void>();
+            XNextEvent(d, p);
+            // UnmapNotify and MapNotify: serial, send_event, display, event, window
+            if !matches!(*p.cast::<i32>(), 18 | 19) {
+                continue;
+            }
+            let w = event[5] as Id;
+            let mut n = 0;
+            let all = XListProperties(d, w, &mut n);
+            let typed = !all.is_null() && (0..n as usize).any(|i| *all.add(i) == kind);
+            if !typed {
+                let (mut focus, mut revert) = (0, 0);
+                XGetInputFocus(d, &mut focus, &mut revert);
+                XSetInputFocus(d, 0, 0, 0);
+                XSetInputFocus(d, focus, revert, 0);
+                XSync(d, 0);
+            }
+        }
     }
 }
 #[repr(C)]
@@ -461,6 +499,29 @@ unsafe fn child(nboard: &Path) {
         normal(p);
     }
     println!("PASS words, keys that end them, clicks and shortcuts");
+
+    // Sway gives the focus to a window without a type for a moment, although
+    // it asked to be left alone.
+    let mut p = Program::start(nboard, true, &[]);
+    let end = Arc::new(AtomicBool::new(false));
+    let like_sway = thread::spawn({
+        let end = end.clone();
+        move || lend_focus(&end)
+    });
+    thread::sleep(Duration::from_millis(100));
+    desk.toggle();
+    for ms in [0, 2, 15] {
+        for _ in 0..5 {
+            desk.text("tieengs Vieetj\t", ms);
+        }
+    }
+    let typed = "tiếng Việt";
+    let first = typed.repeat(8);
+    p.expect(&format!("<{first}|> [{}|]", typed.repeat(7)));
+    end.store(true, Ordering::Relaxed);
+    like_sway.join().unwrap();
+    normal(p);
+    println!("PASS the window with the word does not disturb the focus");
 
     // Without --keep, the next field may be for a password.
     for click in [false, true] {
