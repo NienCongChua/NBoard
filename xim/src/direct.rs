@@ -19,6 +19,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Write},
+    os::unix::process::CommandExt,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     process::{Child, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -259,6 +260,21 @@ mod libraries {
             let ids = ours.map(|i| i.id).collect();
             (self.XIFreeDeviceInfo)(list);
             ids
+        }
+        /// The keyboard is only the picture of one that a compositor has.
+        pub(super) unsafe fn nested(&self, d: P) -> bool {
+            let mut n = 0;
+            let list = (self.XIQueryDevice)(d, 0, &mut n);
+            if list.is_null() {
+                return false;
+            }
+            let all = std::slice::from_raw_parts(list, n as usize);
+            let found = all.iter().any(|i| {
+                let name = std::ffi::CStr::from_ptr(i.name).to_string_lossy();
+                name.starts_with("xwayland-keyboard")
+            });
+            (self.XIFreeDeviceInfo)(list);
+            found
         }
         pub(super) unsafe fn select(&self, d: P, root: Id) {
             // XI_HierarchyChanged: a keyboard came or went. XI_RawButtonPress.
@@ -1369,6 +1385,12 @@ pub fn work(pid: u32, keep: bool) -> io::Result<()> {
         let mut worker = Worker::new(pid, keep)?;
         nboard::settings::watch("");
         worker.run();
+        // The parent process does this too, if it still can.
+        XCloseDisplay(worker.d);
+        restore();
+        if let Some(path) = status_path(pid) {
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(())
 }
@@ -1423,6 +1445,75 @@ fn supervise(worker: &mut Child) -> bool {
     }
 }
 
+/// A window property with text.
+unsafe fn text(d: P, w: Id, name: &str, kind: &str) -> Vec<u8> {
+    let atom = |s: &str| {
+        let s = CString::new(s).unwrap();
+        XInternAtom(d, s.as_ptr(), 0)
+    };
+    let (mut actual, mut format, mut n, mut left, mut data) = (0, 0, 0, 0, null_mut());
+    XGetWindowProperty(
+        d,
+        w,
+        atom(name),
+        0,
+        64,
+        0,
+        atom(kind),
+        &mut actual,
+        &mut format,
+        &mut n,
+        &mut left,
+        &mut data,
+    );
+    if data.is_null() {
+        return vec![];
+    }
+    // A long for each item of 32 bits.
+    let n = if format == 32 {
+        n * std::mem::size_of::<Id>()
+    } else {
+        n
+    };
+    let all = std::slice::from_raw_parts(data.cast::<u8>(), n).to_vec();
+    XFree(data.cast());
+    all
+}
+/// On XWayland the keyboard belongs to the compositor. KWin sends no more keys
+/// once a program takes it, and a portal may get the keys of XTEST instead of
+/// the program. Only where both are known to work is it safe to take it.
+unsafe fn unsuited(d: P, x: &libraries::Api) -> Option<String> {
+    let (mut a, mut b, mut c) = (0, 0, 0);
+    let extension = CString::new("XWAYLAND").unwrap();
+    if XQueryExtension(d, extension.as_ptr(), &mut a, &mut b, &mut c) == 0 && !x.nested(d) {
+        return None;
+    }
+    let root = XDefaultRootWindow(d);
+    let check = text(d, root, "_NET_SUPPORTING_WM_CHECK", "WINDOW");
+    let name = check.try_into().ok().map(|id| {
+        let name = text(d, Id::from_ne_bytes(id), "_NET_WM_NAME", "UTF8_STRING");
+        String::from_utf8_lossy(&name).into_owned()
+    });
+    let name = name.unwrap_or_default();
+    if !["wlroots wm", "GNOME Shell"].contains(&name.as_str()) {
+        return Some(format!(
+            "NBoard chưa hỗ trợ XWayland của {}.",
+            if name.is_empty() {
+                "trình quản lý cửa sổ này"
+            } else {
+                &name
+            }
+        ));
+    }
+    let portal = fs::read_dir("/proc").ok()?.flatten().any(|p| {
+        let line = fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let mut args = line.split(|&b| b == 0);
+        args.next().is_some_and(|p| p.ends_with(b"Xwayland"))
+            && args.any(|a| a == b"-enable-ei-portal")
+    });
+    portal.then(|| "XWayland này chuyển phím giả lập qua cổng cấp quyền của desktop.".into())
+}
+
 pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
     let mut program = args.next();
     let keep = program.as_ref().is_some_and(|p| p == "--keep");
@@ -1445,9 +1536,12 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32
         if d.is_null() {
             return Err(io::Error::other("Cần X11 hoặc XWayland (biến DISPLAY)"));
         }
+        let reason = unsuited(d, &libraries::open()?);
         XCloseDisplay(d);
+        if let Some(reason) = reason {
+            return Err(io::Error::other(reason));
+        }
     }
-    libraries::open()?;
     let mut app = Command::new(program).args(args).spawn()?;
     let mut worker = Command::new(env::current_exe()?)
         .arg("--direct-worker")
@@ -1455,6 +1549,8 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32
         .args(keep.then_some("--keep"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        // Ctrl+C in the terminal ends the rest. It sees that and cleans up.
+        .process_group(0)
         .spawn()?;
     let quit = worker.stdin.take();
     let watch = std::thread::spawn(move || {

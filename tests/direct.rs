@@ -567,6 +567,21 @@ unsafe fn child(nboard: &Path) {
         p.expect("<tiếng ok|> [|]");
         normal(p);
     }
+    // All of it at once, as Ctrl+C in a terminal would.
+    let mut p = Program::start(nboard, true, &[]);
+    desk.toggle();
+    desk.text("tieengs", 5);
+    desk.press(SHIFT, true);
+    desk.press('a' as Id, true);
+    thread::sleep(Duration::from_millis(40));
+    signal(p.child(false), "KILL");
+    signal(p.launcher.id(), "KILL");
+    p.launcher.wait().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    desk.press('a' as Id, false);
+    desk.press(SHIFT, false);
+    assert!(desk.quiet(), "a key stayed down");
+    assert!(desk.map() == map, "the map stayed changed");
     println!("PASS a dead or stuck process gives the keyboard back");
 
     // Another layout takes the letters of NBoard away. The keyboard goes and

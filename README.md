@@ -276,7 +276,7 @@ Chỉ dùng lệnh này khi `nboard run`, `nboard qt` và `nboard xim` không c�
 - **Mật khẩu.** Chương trình như vậy không cho biết ô nào là ô mật khẩu. Vì thế tiếng Việt tắt sẵn, và tự tắt khi bấm Tab hoặc nhấp chuột vì có thể đang sang ô khác. NBoard không biết được khi chính chương trình chuyển sang ô mật khẩu, ví dụ sau Enter: hãy bấm Ctrl+Space để tắt trước. Trong terminal, NBoard tự nhường phím khi có lệnh đang hỏi mật khẩu, trừ khi lệnh đó chạy ở máy khác qua `ssh` hoặc trong `tmux`.
 - `nboard direct --keep CHƯƠNG_TRÌNH` giữ tiếng Việt khi đổi ô. Chỉ dùng cho chương trình không có ô mật khẩu.
 - Nếu chính chương trình đổi ô khi một từ còn dở, từ đó vào ô mới. Nếu cửa sổ khác nhận tiêu điểm, từ đang dở bị bỏ.
-- Chỉ có trên X11 và cho chương trình X11 chạy qua XWayland. Trên Wayland, trình quản lý cửa sổ không cho bộ gõ biết khi nào người dùng nhấp sang chỗ khác, nên chưa có cách an toàn để làm việc này.
+- Chỉ có trên X11 và cho chương trình X11 chạy qua XWayland của Sway và GNOME. Ở nơi khác lệnh báo lý do rồi dừng, chương trình không được mở. KWin 5.27 ngừng gửi phím khi có chương trình giữ bàn phím. Hyprland chưa được thử. Trên Wayland, trình quản lý cửa sổ không cho bộ gõ biết khi nào người dùng nhấp sang chỗ khác, nên chưa có cách an toàn để làm việc này.
 - NBoard mượn các mã phím trống trong bảng phím X11 cho chữ có dấu và trả lại khi chương trình kết thúc, kể cả khi NBoard bị dừng đột ngột.
 
 Lệnh này không đổi gì trong máy. Muốn quay lại thì mở chương trình như thường. `nboard doctor` liệt kê các chương trình đang chạy qua `nboard direct` và trạng thái của chúng.
