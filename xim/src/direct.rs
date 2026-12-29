@@ -821,6 +821,7 @@ impl Worker {
                 self.on.clear();
                 return;
             }
+            self.guard(true);
             self.tell("bật");
             alive(b"g");
         } else if self.held.is_empty() && self.eaten.is_empty() && self.last.elapsed() >= QUIET {
@@ -832,6 +833,7 @@ impl Worker {
     }
     unsafe fn let_go(&mut self) {
         self.drop_word();
+        self.guard(false);
         for code in std::mem::take(&mut self.held) {
             self.x.key(self.d, code, false);
         }
@@ -968,7 +970,6 @@ impl Worker {
             if step.show.is_empty() {
                 self.hide();
             } else {
-                self.guard(true);
                 self.show(&step.show);
                 self.notice = None;
             }
@@ -997,14 +998,17 @@ impl Worker {
         self.word = Composer::default();
         self.hide();
     }
-    /// A click can lead to another field. It waits until the word is there.
+    /// A click can lead to another field. It waits until all keys before it
+    /// are there, also those that were not looked at yet when it came.
     unsafe fn guard(&mut self, on: bool) {
         if on == self.guarded {
             return;
         }
         self.guarded = on;
         for button in 1..=3 {
-            for mods in [0, 1, 2, 3, 16, 17, 18, 19] {
+            // Shift, Caps Lock, Ctrl, Num Lock and AltGr. The other ones
+            // belong to the window manager, and end a word by themselves.
+            for mods in (0..=0x97).filter(|m| m & !0x97 == 0) {
                 if on {
                     XGrabButton(self.d, button, mods, self.root, 0, 1 << 2, 0, 1, 0, 0);
                 } else {
@@ -1127,7 +1131,6 @@ impl Worker {
         XFlush(self.d);
     }
     unsafe fn hide(&mut self) {
-        self.guard(false);
         if self.notice.is_none() {
             XUnmapWindow(self.d, self.owner);
         }
@@ -1193,8 +1196,12 @@ impl Worker {
                 };
                 if kind == 11 {
                     self.keyboards();
-                } else if kind == 15 && !self.guarded {
-                    self.leave();
+                } else if kind == 15 {
+                    let mut state = State::default();
+                    XkbGetState(self.d, 0x100, &mut state);
+                    if !self.guarded || u32::from(state.mods) & !0x97 != 0 {
+                        self.leave();
+                    }
                 } else if self.grabbed.contains(&id) {
                     self.last = Instant::now();
                     self.key(code, kind == 2);

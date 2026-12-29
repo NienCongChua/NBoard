@@ -450,6 +450,16 @@ unsafe fn child(nboard: &Path) {
     desk.press(CTRL, false);
     p.expect("shortcut 73");
     normal(p);
+    // A click that comes right after the keys may not overtake them.
+    for _ in 0..10 {
+        let mut p = Program::start(nboard, true, &[]);
+        desk.toggle();
+        desk.text("tieengs", 0);
+        desk.click(120, 180);
+        desk.text("Vieetj ", 0);
+        p.expect("<tiếng|> [Việt |]");
+        normal(p);
+    }
     println!("PASS words, keys that end them, clicks and shortcuts");
 
     // Without --keep, the next field may be for a password.
