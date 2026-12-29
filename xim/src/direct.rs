@@ -32,8 +32,6 @@ const ALIVE: Duration = Duration::from_millis(300);
 /// So long without a key, and a keyboard changes hands between two of them.
 const QUIET: Duration = Duration::from_millis(40);
 const NOTICE: Duration = Duration::from_millis(900);
-/// A program may still have to look up a letter it was sent.
-const RECENT: Duration = Duration::from_secs(5);
 /// The most frequent letters first, for a map with few unused keycodes.
 const LETTERS: &str = "đảàáạôưếộấơêườâốớóểựìíòủầúậềăờợọồùãắễứữừởịỏổẻẹéèỉụđẫặằệẽẩửỡĩõỗũỳýỷỹỵẳẵẻẽỔ";
 
@@ -139,6 +137,9 @@ extern "C" {
     fn XRefreshKeyboardMapping(event: P) -> i32;
     fn XDisplayKeycodes(d: P, least: *mut i32, most: *mut i32) -> i32;
     fn XkbGetState(d: P, device: u32, state: *mut State) -> i32;
+    fn XkbGetMap(d: P, which: u32, device: u32) -> P;
+    fn XkbSetMap(d: P, which: u32, map: P) -> i32;
+    fn XkbFreeKeyboard(map: P, which: u32, all: i32);
     fn XkbLookupKeySym(d: P, code: u8, state: u32, used: *mut u32, sym: *mut Id) -> i32;
     fn XGrabKey(d: P, code: i32, mods: u32, w: Id, owner: i32, pointer: i32, keys: i32) -> i32;
     fn XUngrabKey(d: P, code: i32, mods: u32, w: Id) -> i32;
@@ -356,7 +357,22 @@ fn pair(c: char) -> (char, char) {
 struct Pool {
     spare: Vec<u8>,
     given: Vec<(u8, char, Option<Instant>)>,
+    /// Every letter that ever was in the map. A keyboard may bring it back.
+    written: HashSet<(u8, Id)>,
+    modifiers: Vec<u8>,
     checked: bool,
+    /// The map may differ from the one of the keyboards that are taken.
+    changed: bool,
+}
+/// While a keyboard is taken, the server leaves it out when the map changes,
+/// and uses its old map again later. Give it the present one.
+unsafe fn share(d: P) {
+    let map = XkbGetMap(d, 0xff, 0x100);
+    if !map.is_null() {
+        XkbSetMap(d, 0xff, map);
+        XkbFreeKeyboard(map, 0, 1);
+    }
+    XSync(d, 0);
 }
 unsafe fn symbols(d: P) -> (u8, usize, Vec<Id>) {
     let (mut least, mut most, mut per) = (0, 0, 0);
@@ -380,7 +396,7 @@ unsafe fn list(d: P) -> (Id, Vec<[Id; 3]>) {
         root,
         atom,
         0,
-        4096,
+        65536,
         0,
         6,
         &mut actual,
@@ -439,14 +455,15 @@ impl Pool {
             modifiers = std::slice::from_raw_parts((*map).codes, n).to_vec();
             XFreeModifiermap(map);
         }
-        let spare = all.chunks_exact(per).enumerate();
-        let spare = spare.filter(|(_, syms)| syms.iter().all(|&s| s == 0));
-        let spare = spare.map(|(i, _)| least + i as u8);
         let mut pool = Self {
-            spare: spare.filter(|c| !modifiers.contains(c)).collect(),
+            spare: vec![],
             given: vec![],
+            written: HashSet::new(),
+            modifiers,
             checked: true,
+            changed: false,
         };
+        pool.collect(least, per, &all);
         for c in LETTERS.chars() {
             if pool.spare.is_empty() {
                 break;
@@ -457,6 +474,18 @@ impl Pool {
             given.2 = None;
         }
         pool
+    }
+    /// The keycodes that nothing uses.
+    fn collect(&mut self, least: u8, per: usize, all: &[Id]) {
+        let free = all.chunks_exact(per).enumerate();
+        let free = free.filter(|(_, syms)| syms.iter().all(|&s| s == 0));
+        let free = free.map(|(i, _)| least + i as u8);
+        let taken = |c: &u8| self.modifiers.contains(c) || self.given.iter().any(|g| g.0 == *c);
+        self.spare = free.filter(|c| !taken(c)).collect();
+    }
+    /// Whether the letters of any word fit.
+    fn room(&self) -> bool {
+        self.spare.len() + self.given.len() >= 4
     }
     /// A keycode for this letter and its capital.
     unsafe fn find(&mut self, d: P, owner: Id, c: char) -> Option<u8> {
@@ -469,7 +498,6 @@ impl Pool {
         let code = self.spare.pop().or_else(|| {
             // The one that was not needed for the longest time.
             let old = self.given.iter().enumerate();
-            let old = old.filter(|(_, g)| g.2.map_or(true, |t| now - t > RECENT));
             let (i, _) = old.min_by_key(|(_, g)| g.2)?;
             Some(self.given.remove(i).0)
         })?;
@@ -477,13 +505,15 @@ impl Pool {
         self.set(d, owner, code, low, up);
         Some(code)
     }
-    unsafe fn set(&self, d: P, owner: Id, code: u8, low: char, up: char) {
+    unsafe fn set(&mut self, d: P, owner: Id, code: u8, low: char, up: char) {
         let syms = [keysym(low), keysym(up)];
-        let (atom, mut all) = list(d);
-        all.retain(|e| e[1] != code.into());
-        all.push([owner, code.into(), syms[0]]);
-        // First the note, so that nothing is ever left without one.
-        save(d, atom, &all);
+        self.changed = true;
+        if self.written.insert((code, syms[0])) {
+            // First the note, so that nothing is ever left without one.
+            let (atom, mut all) = list(d);
+            all.push([owner, code.into(), syms[0]]);
+            save(d, atom, &all);
+        }
         XChangeKeyboardMapping(d, code.into(), 2, syms.as_ptr(), 1);
         XSync(d, 0);
     }
@@ -498,17 +528,16 @@ impl Pool {
             let syms = all.get(at..at + per).unwrap_or_default();
             if syms.first() == Some(&keysym(low)) {
                 self.given.push((code, low, None));
-            } else if syms.iter().all(|&s| s == 0) {
+            } else if syms
+                .iter()
+                .all(|&s| s == 0 || self.written.contains(&(code, syms[0])))
+            {
                 self.set(d, owner, code, low, pair(low).1);
                 self.given.push((code, low, None));
             }
             // Otherwise the new layout needs this key itself.
         }
-        self.spare.retain(|&code| {
-            let at = usize::from(code - least) * per;
-            all.get(at..at + per)
-                .is_some_and(|s| s.iter().all(|&s| s == 0))
-        });
+        self.collect(least, per, &all);
     }
 }
 
@@ -535,6 +564,8 @@ struct Worker {
     held: Vec<u8>,
     eaten: HashSet<u8>,
     word: Composer,
+    /// The keys of the word as they came.
+    typed: String,
     /// Where the word began.
     place: Id,
     waiting: bool,
@@ -644,6 +675,7 @@ impl Worker {
             held: vec![],
             eaten: HashSet::new(),
             word: Composer::default(),
+            typed: String::new(),
             place: 0,
             waiting: false,
             last: Instant::now(),
@@ -822,6 +854,7 @@ impl Worker {
                 return;
             }
             self.guard(true);
+            self.pool.changed = false;
             self.tell("bật");
             alive(b"g");
         } else if self.held.is_empty() && self.eaten.is_empty() && self.last.elapsed() >= QUIET {
@@ -842,6 +875,9 @@ impl Worker {
         }
         self.eaten.clear();
         XSync(self.d, 0);
+        if std::mem::take(&mut self.pool.changed) {
+            share(self.d);
+        }
         // A key that came just before that is still ours to pass on. Its
         // release may already have gone to the program itself.
         let mut event = [0usize; 24];
@@ -962,6 +998,10 @@ impl Worker {
         }
         if letter == Some(' ') {
             self.finish();
+        } else if let Some(c) = letter {
+            self.typed.push(c);
+        } else {
+            self.typed.pop();
         }
         let step = self.word.key(key);
         if !step.show.is_empty() || letter.is_none() {
@@ -985,8 +1025,13 @@ impl Worker {
     /// Whether a word may begin here.
     unsafe fn begin(&mut self) -> bool {
         self.place = self.focus;
+        self.typed.clear();
         self.pool.check(self.d, self.owner);
         let pid = self.target.and_then(|w| self.ours(w));
+        if !self.pool.room() {
+            self.tell("bật, nhưng bố cục này không còn mã phím trống");
+            return false;
+        }
         !pid.is_some_and(asks_for_secret)
     }
     unsafe fn finish(&mut self) {
@@ -1047,6 +1092,7 @@ impl Worker {
         while XCheckTypedEvent(self.d, 34, p) != 0 {
             XRefreshKeyboardMapping(p);
             self.pool.checked = false;
+            self.pool.changed = true;
         }
         self.pool.check(self.d, self.owner);
         let mut state = State::default();
@@ -1056,8 +1102,12 @@ impl Worker {
             match self.find(c, state.group & 3) {
                 Some(key) => keys.push(key),
                 None => {
-                    XUngrabServer(self.d);
-                    return self.tell("bật (hết mã phím trống)");
+                    // The layout that just came uses every key.
+                    keys.clear();
+                    for c in self.typed.clone().chars() {
+                        keys.extend(self.find(c, state.group & 3));
+                    }
+                    break;
                 }
             }
         }
@@ -1189,6 +1239,7 @@ impl Worker {
             34 => {
                 XRefreshKeyboardMapping(p);
                 self.pool.checked = false;
+                self.pool.changed = true;
             }
             35 => {
                 let Some((kind, id, code)) = self.device(p) else {
@@ -1333,6 +1384,7 @@ unsafe fn restore() {
         return;
     }
     XSetErrorHandler(failed);
+    share(d);
     tidy(d);
     let mut keys = [0u8; 32];
     XQueryKeymap(d, keys.as_mut_ptr());

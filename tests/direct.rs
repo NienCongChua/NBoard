@@ -601,6 +601,49 @@ unsafe fn child(nboard: &Path) {
     desk.text(" Vieetj ", 5);
     p.expect("<tiếng Việt |> [|]");
     normal(p);
+    // On and off, with more letters than there are unused keycodes.
+    let mut p = Program::start(nboard, true, &[]);
+    let words = [
+        ("ddeen thaays nhuwngx", "đên thấy những"),
+        ("quowr trawngs ddoofng", "quở trắng đồng"),
+        ("khoer ngoox vieejc", "khỏe ngỗ việc"),
+        ("suwowng buwowcs cuwar", "sương bước cửa"),
+        ("moojt hai ddieeuf", "một hai điều"),
+    ];
+    let mut all = String::new();
+    desk.toggle();
+    for _ in 0..4 {
+        for (keys, text) in words {
+            desk.text(keys, 20);
+            desk.text(" ", 20);
+            all.push_str(text);
+            all.push(' ');
+            p.expect(&format!("<{all}|> [|]"));
+            desk.toggle();
+            desk.text(". ", 5);
+            all.push_str(". ");
+            thread::sleep(Duration::from_millis(60));
+            desk.toggle();
+        }
+    }
+    normal(p);
+    // A layout that was chosen while the keyboard was taken stays.
+    let mut p = Program::start(nboard, true, &[]);
+    desk.toggle();
+    desk.text("dda ", 5);
+    run("setxkbmap", &["de"]);
+    desk.text("ddeer ", 5);
+    p.expect("<đa để |> [|]");
+    desk.toggle();
+    let german = desk.code('z' as Id);
+    desk.text("zy ", 5);
+    p.expect("<đa để zy |> [|]");
+    assert_eq!(desk.code('z' as Id), german, "the old layout came back");
+    p.stop();
+    desk.text("z", 5);
+    assert_eq!(desk.code('z' as Id), german, "the old layout came back");
+    run("setxkbmap", &["us"]);
+    assert!(desk.map() == map, "the map of the keyboard changed");
     println!("PASS another layout, a keyboard that goes and comes back, AltGr");
 
     let mut p = Program::start(nboard, true, &[("TEST_SERVED", "1")]);
