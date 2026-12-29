@@ -91,6 +91,8 @@ static VK_MANAGER: Interface = interface!(
 struct Update {
     terminal: bool,
     activation: Option<bool>,
+    /// The field before was left in the same group.
+    left: bool,
     allowed: Option<bool>,
     text: Option<(String, u32, u32)>,
     external: bool,
@@ -108,12 +110,23 @@ struct Field {
     last_key: Option<Instant>,
     refreshing: bool,
     skip_refresh: bool,
+    /// The field that had the focus was announced once more. niri does so for
+    /// Firefox, which asks for the focus again without telling, until the
+    /// next thing it says. Then the keys that wait are for this field.
+    again: bool,
     /// Until when text waits after a key like Left. Firefox reports the new
     /// place some time before it deletes there.
     moved: Option<Instant>,
+    /// The end of what was written while composing, with the Returns in it.
+    wrote: String,
     /// A key like Left went out and nothing was reported since.
     stale: bool,
+    /// That was not Return, and no letter was typed since: the word before
+    /// the caret is another one.
+    strayed: bool,
     disabled: bool,
+    /// This compositor says nothing about a text that is empty.
+    keeps_quiet: bool,
     /// It is for a password, as the accessibility service or its hidden text
     /// told, and which question about this field was the latest.
     secret: bool,
@@ -171,6 +184,9 @@ struct Field {
     /// can report it as if the user had changed something.
     halfway: Option<(String, u32, u32)>,
     length: usize,
+    /// The whole text after the edit and the caret in it. Firefox can report
+    /// the one with a caret that does not know of the deletion yet.
+    whole: Option<(String, u32)>,
     /// When an edit went out, and the time until it is surely done: Firefox
     /// lets the page handle the deletion and the insertion like two keys.
     edited: Option<Instant>,
@@ -194,6 +210,11 @@ struct Field {
     blind: Option<Instant>,
     /// Keys went out before the one ahead of them was confirmed.
     outrun: bool,
+    /// The text was another one, and letters seem to be missing in it. Or the
+    /// page took them away: then it stays as it is.
+    missing: bool,
+    /// When the text was last another one than before.
+    moving: Option<Instant>,
     /// The text as it is if the application inserts and does not delete.
     ignored: Option<(String, u32, u32)>,
     /// How many edits in a row were never confirmed, and how the words are
@@ -302,6 +323,12 @@ impl Field {
         if expected {
             return true;
         }
+        if emptied(left, typed) {
+            lost.have = left.to_owned();
+            self.editor.reset();
+            self.editor.sync(left, cursor, cursor);
+            return false;
+        }
         let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
         let done = ends.rfind(|&i| left.ends_with(&typed[..i])).unwrap_or(0);
         let base = &left[..left.len() - done];
@@ -324,6 +351,10 @@ impl Field {
             s.get(start..end)?;
             s.replace_range(start..end, "");
             (at == anchor).then_some((s, start as u32, start as u32))
+        });
+        self.whole = self.halfway.clone().map(|(mut s, at, _)| {
+            s.insert_str(at as usize, text);
+            (s, at + text.len() as u32)
         });
         self.ignored = self.seen.clone().and_then(|(mut s, at, anchor)| {
             s.get(..at as usize)?;
@@ -358,6 +389,23 @@ impl Field {
         self.probed += u8::from(ask);
         ask
     }
+    /// Whether the key after the last word took effect, or the page did
+    /// something else with it. A report from before then ends earlier.
+    fn gone_on(&self, text: &Option<(String, u32, u32)>) -> bool {
+        text.clone().map(plain).is_some_and(|(text, at, _)| {
+            let left = text.get(..at as usize).unwrap_or_default();
+            // Firefox may tell no more than the line.
+            let shows = |end: &str| left.ends_with(end) || !left.is_empty() && end.ends_with(left);
+            let mut ends = self.wrote.char_indices().skip(1).map(|(i, _)| i);
+            shows(&self.wrote) || !ends.any(|i| shows(&self.wrote[..i]))
+        })
+    }
+    fn write(&mut self, text: &str) {
+        self.wrote.push_str(text);
+        if let Some((i, _)) = self.wrote.char_indices().rev().nth(47) {
+            self.wrote.drain(..i);
+        }
+    }
     /// No report confirmed the last key in time.
     fn missed(&mut self) {
         if self.length != usize::MAX {
@@ -366,6 +414,7 @@ impl Field {
         }
         self.steady = false;
         self.outrun = false;
+        self.missing = false;
         self.doubt = false;
         if self.strikes >= STRIKES {
             self.lost = None;
@@ -559,6 +608,7 @@ impl Field {
             let told = change.text.as_ref().is_some_and(|(s, ..)| !s.is_empty());
             // A click announces the same field once more.
             let same = self.pace.chatty && self.active;
+            self.again = active && self.active && !change.left;
             let mute = active && (same || change.allowed.is_none() && !told);
             self.active = active;
             // An application that does not say has an ordinary field.
@@ -601,17 +651,26 @@ impl Field {
             self.probed = if mute { 2 } else { 0 };
             self.ignored = None;
             self.strikes = 0;
-            self.composer = None;
+            if self.composer.take().is_some() {
+                self.wrote.clear();
+                self.moved = None;
+            }
             self.late = false;
             self.stale = false;
+            self.strayed = false;
             self.steady = false;
             self.direct = false;
             self.repeat = None;
             self.outrun = false;
+            self.missing = false;
             self.doubt = false;
             self.lost = None;
             self.flying = Some(String::new());
             self.ended = None;
+            if self.again && change.text.is_some() {
+                // This answers any question about the text.
+                self.last_key = Some(Instant::now());
+            }
         }
         if let Some(allowed) = change.allowed {
             self.allowed = allowed;
@@ -631,7 +690,24 @@ impl Field {
         if let Some((text, ..)) = change.text.as_ref().filter(|(s, ..)| !s.is_empty()) {
             self.secret = masked(text);
         }
+        let asked = self.refreshing || self.waiting.is_some() && self.asked > 0;
+        if asked
+            && self.keeps_quiet
+            && self.surrounding
+            && change.activation.is_none()
+            && change.text.is_none()
+        {
+            // Chromium leaves out a text that is empty. wlroots repeats the
+            // one before then, but Smithay passes that on as it is.
+            change.text = Some(<_>::default());
+        }
         self.pace.reply(Instant::now());
+        let edited = self.waiting.is_some() && self.length != usize::MAX && self.asked >= 2;
+        if let (Some((text, at)), Some(told)) = (&self.whole, &mut change.text) {
+            if edited && told.0 == *text && told.1 == told.2 {
+                (told.1, told.2) = (*at, *at);
+            }
+        }
         let halfway =
             self.waiting.is_some() && change.text.is_some() && change.text == self.halfway;
         let listen = self.active && self.allowed;
@@ -648,8 +724,15 @@ impl Field {
                 let soon = Instant::now() + Duration::from_millis(100);
                 self.waiting = self.waiting.map(|t| t.min(soon));
             }
+            if news {
+                self.moving = Some(Instant::now());
+            }
+            if news && self.composer.is_some() && self.gone_on(&change.text) {
+                self.moved = None;
+            }
             self.seen.clone_from(&change.text);
             self.stale = false;
+            self.strayed = false;
         }
         if !listen || self.disabled || self.secret {
             self.editor.reset();
@@ -667,6 +750,7 @@ impl Field {
             // and done. Use that new serial for the next conversion.
             if self.probe.is_none() {
                 self.waiting = None;
+                self.refreshing = false;
             }
         } else if let Some((text, cursor, anchor)) = change.text.map(plain) {
             if self.probe.take().is_some() {
@@ -725,6 +809,25 @@ impl Field {
                 }
                 return listen;
             }
+            let typed = self.flying.as_deref().filter(|_| cursor == anchor);
+            // An old text can end like that by chance.
+            let emptied = news && typed.is_some_and(|typed| emptied(left, typed));
+            if self.waiting.is_some() && emptied {
+                // Whoever caused that, the last letter is there.
+                self.typed = None;
+                self.waiting = None;
+                self.editor.reset();
+            }
+            if self.missing && !news && self.asked >= 2 {
+                // A slow page may only be behind, and shows one after another.
+                let quiet = self.patience.limit(ASK_MOST, SLOWEST / 2) * 2;
+                let last = self.typed.max(self.moving);
+                if self.typed.is_some() && last.is_some_and(|t| t.elapsed() >= quiet) {
+                    self.typed = None;
+                    self.waiting = None;
+                    self.editor.reset();
+                }
+            }
             let confirmed = self.waiting.is_some() && self.editor.confirmed(&text, cursor, anchor);
             if self.waiting.is_some()
                 && !self.refreshing
@@ -735,6 +838,7 @@ impl Field {
                 if self.even() {
                     self.waiting = None;
                     self.outdated = true;
+                    self.flying = Some(String::new());
                 } else if news && behind {
                     let soon = Instant::now() + EXTRA * 3;
                     self.waiting = self.waiting.map(|t| t.max(soon));
@@ -752,6 +856,7 @@ impl Field {
                 let soon = Instant::now() + EXTRA * 3;
                 self.waiting = self.waiting.map(|t| t.max(soon));
                 self.outrun = true;
+                self.missing = true;
                 self.outdated = false;
                 return listen;
             }
@@ -765,7 +870,8 @@ impl Field {
             if let Some(typed) = self.typed.take().filter(|_| plain_key) {
                 // Firefox marks what it reports by itself.
                 self.prompted = self.asked > 0 && !change.external;
-                if !self.prompted {
+                // A page that empties its field later does not answer the key.
+                if !self.prompted && confirmed {
                     self.patience.answered(typed.elapsed());
                 }
             }
@@ -787,6 +893,7 @@ impl Field {
             }
             self.outdated = false;
             self.outrun = false;
+            self.missing = false;
             self.flying = Some(String::new());
             if self.blind.is_some() {
                 self.aside.hear(&text, cursor, anchor);
@@ -859,6 +966,8 @@ const EXTRAS: u8 = 6;
 /// How long the next field after Tab may take to announce itself. One for a
 /// password does not in some applications, and then the keys are passed on.
 const CROSSING: Duration = Duration::from_millis(80);
+/// Nobody is in the middle of a word after that.
+const CALM: Duration = Duration::from_millis(150);
 /// When to ask for the text after a key, if another one waits for it.
 const ASK_LEAST: Duration = Duration::from_millis(3);
 const ASK_MOST: Duration = Duration::from_millis(25);
@@ -1031,6 +1140,8 @@ struct Flight {
     tries: u8,
     /// A key for the application, to follow the edit.
     key: Option<(u32, u32)>,
+    /// The key that became this text, if nothing else was changed.
+    source: Option<(u32, u32)>,
 }
 
 struct Client {
@@ -1048,6 +1159,10 @@ struct Client {
     /// The old field is gone after Tab, and until then the next one may
     /// still announce itself. The keys wait for it with the grab held.
     crossing: Option<Instant>,
+    /// The keys go on as they are until then, unless more of them come. The
+    /// field has nothing for NBoard, but a grab that ends between two quick
+    /// keys can swap them.
+    ending: Option<Instant>,
     /// Whether this compositor drops outdated commits, once known. wlroots
     /// does. Hyprland ignores the serial, and Smithay leaves the decision to
     /// the application, which should take the text.
@@ -1060,6 +1175,10 @@ struct Client {
     vk_manager: Obj,
     method: Obj,
     grab: Obj,
+    /// The grab given back last, until the compositor has read that. It may
+    /// have sent more keys by then, which nobody else gets.
+    past_grab: Obj,
+    parting: Obj,
     virtual_kb: Obj,
     layout: Layout,
     field: Field,
@@ -1130,6 +1249,7 @@ impl Client {
             pulsed: Instant::now(),
             tabbed: None,
             crossing: None,
+            ending: None,
             awake: None,
             extras: 0,
             // Without reported text there is no way to find out later.
@@ -1142,10 +1262,13 @@ impl Client {
             vk_manager: null_mut(),
             method: null_mut(),
             grab: null_mut(),
+            past_grab: null_mut(),
+            parting: null_mut(),
             virtual_kb: null_mut(),
             layout: Layout::default(),
             field: Field {
                 disabled: !nboard::settings::starts_vietnamese(""),
+                keeps_quiet: strict(|name| std::env::var(name).unwrap_or_default()) == Some(false),
                 ..Field::default()
             },
             queue: VecDeque::new(),
@@ -1173,6 +1296,7 @@ impl Client {
             asked: 0,
             tries: 0,
             key: None,
+            source: None,
         });
         self.try_launch();
     }
@@ -1242,6 +1366,18 @@ impl Client {
                 wl_proxy_destroy(f.sync);
             }
         }
+    }
+    /// The field is gone before a letter got there, like the "ư" of a "w" that
+    /// was typed right after Tab. The next field gets the key.
+    unsafe fn take_back(&mut self) {
+        let waiting = self.flight.as_ref().filter(|f| f.held);
+        let Some((time, code)) = waiting.and_then(|f| f.source) else {
+            return;
+        };
+        if !self.eaten.remove(&code) {
+            self.queue.push_front(Event::Key(time, code, 0));
+        }
+        self.queue.push_front(Event::Key(time, code, 1));
     }
     /// The edit is settled, one way or the other.
     unsafe fn settle(&mut self) {
@@ -1360,8 +1496,16 @@ impl Client {
     /// which often announces itself a moment after the old one is gone.
     unsafe fn leave(&mut self, listening: bool) {
         let now = Instant::now();
-        let followed = self.tabbed.take().is_some_and(|t| now - t < SLOWEST);
-        if !(followed || self.crossing.is_some()) || self.virtual_kb.is_null() {
+        let tabbed = self.tabbed.take().filter(|t| now - *t < SLOWEST);
+        let followed = tabbed.is_some();
+        if listening && !self.queue.is_empty() {
+            // It can still turn out to be a field for a password: Chromium
+            // announces it as an ordinary one first.
+            self.tabbed = tabbed;
+        }
+        if self.field.again && listening {
+            self.crossing = None;
+        } else if !(followed || self.crossing.is_some()) || self.virtual_kb.is_null() {
             self.crossing = None;
             self.queue.clear();
         } else if listening {
@@ -1377,21 +1521,29 @@ impl Client {
     /// would be without NBoard. A password misses none that way.
     unsafe fn arrive(&mut self) {
         self.crossing = None;
+        self.pass();
+        self.tabbed = None;
+        self.ending = Some(Instant::now() + CALM);
+    }
+    unsafe fn pass(&mut self) {
         while let Some(event) = self.queue.pop_front() {
             match event {
                 Event::Key(time, code, 0) if self.held.contains(&code) => {
                     self.forward(time, code, 0);
                 }
                 Event::Key(_, _, 0) => {}
-                Event::Key(time, code, down) => self.forward(time, code, down),
+                Event::Key(time, code, down) => {
+                    self.forward(time, code, down);
+                    if self.ending.is_some() {
+                        self.ending = Some(Instant::now() + CALM);
+                    }
+                }
                 Event::Modifiers(d, l, k, g) => {
                     self.layout.modifiers(d, l, k, g);
                     wl_proxy_marshal(self.virtual_kb, 2, d, l, k, g);
                 }
             }
         }
-        self.tabbed = None;
-        self.release();
     }
     /// Pass on that keys came up. An application repeats a key by itself if
     /// it only hears of that after the wait for something else.
@@ -1466,8 +1618,8 @@ impl Client {
     }
     /// How long the next key may have to wait.
     fn deadline(&mut self) -> Option<Instant> {
-        if self.crossing.is_some() {
-            return self.crossing;
+        if self.crossing.is_some() || self.ending.is_some() {
+            return self.crossing.or(self.ending);
         }
         let next = self.next_step();
         let held = self.field.repeat.filter(|_| self.flight.is_none());
@@ -1488,7 +1640,9 @@ impl Client {
     fn next_step(&mut self) -> Option<Instant> {
         if self.flight.is_none() && self.field.waiting.is_none() {
             if let Some(until) = self.held_back() {
-                return Some(until);
+                let asks = self.field.composer.is_some() && self.pulse.is_null();
+                let ask = self.field.ask.filter(|_| asks);
+                return Some(ask.map_or(until, |t| t.min(until)));
             }
         }
         if self.flight.as_ref().is_some_and(|f| f.held) {
@@ -1508,11 +1662,23 @@ impl Client {
         Some(ask.map_or(waiting, |t| t.min(waiting)))
     }
     unsafe fn release(&mut self) {
+        self.ending = None;
         self.land();
         if !self.grab.is_null() {
+            self.part();
             wl_proxy_marshal(self.grab, 0);
-            wl_proxy_destroy(self.grab);
-            self.grab = null_mut();
+            self.past_grab = std::mem::replace(&mut self.grab, null_mut());
+            let data = std::ptr::addr_of_mut!(*self).cast();
+            self.parting = wl_proxy_marshal_constructor_versioned(
+                self.display,
+                0,
+                &wl_callback_interface,
+                1,
+                null_mut::<c_void>(),
+            );
+            if listen(self.parting, data, parted) < 0 {
+                self.part();
+            }
         }
         self.eaten.clear();
         self.queue.clear();
@@ -1527,6 +1693,25 @@ impl Client {
             }
         }
         self.layout.modifiers(0, 0, 0, 0);
+    }
+    /// Nothing more comes from the grab before.
+    unsafe fn part(&mut self) {
+        for proxy in [&mut self.past_grab, &mut self.parting] {
+            let proxy = std::mem::replace(proxy, null_mut());
+            if !proxy.is_null() {
+                wl_proxy_destroy(proxy);
+            }
+        }
+    }
+    /// The compositor sent this key before it knew that the grab was over. It
+    /// hears of the end itself, so do not leave the key down.
+    unsafe fn belated(&mut self, time: u32, code: u32, down: u32) {
+        if !self.grab.is_null() {
+            self.queue.push_back(Event::Key(time, code, down));
+        } else if down != 0 && !self.virtual_kb.is_null() {
+            wl_proxy_marshal(self.virtual_kb, 1, time, code, 1u32);
+            wl_proxy_marshal(self.virtual_kb, 1, time, code, 0u32);
+        }
     }
     unsafe fn drop_keyboard(&mut self) {
         self.held.clear();
@@ -1635,6 +1820,16 @@ impl Client {
             }
             return;
         }
+        if let Some(until) = self.ending {
+            self.pass();
+            let now = Instant::now();
+            if now >= until && self.held.is_empty() {
+                self.release();
+            } else if now >= until {
+                self.ending = Some(now + CALM);
+            }
+            return;
+        }
         self.let_go();
         self.convert();
         self.hold();
@@ -1724,14 +1919,20 @@ impl Client {
                     self.field.last_key = Some(Instant::now());
                 }
                 if self.field.refreshing {
-                    self.field.skip_refresh = true;
+                    self.field.skip_refresh = self.field.surrounding;
                     self.field.refreshing = false;
                 } else if self.field.surrounding {
                     self.field.missed();
                 }
                 self.field.waiting = None;
             }
-            if self.held_back().is_some() || self.early() || self.finding_out() {
+            if self.held_back().is_some() {
+                if self.field.composer.is_some() {
+                    self.inquire();
+                }
+                return;
+            }
+            if self.early() || self.finding_out() {
                 return;
             }
             match self.queue.pop_front() {
@@ -1972,6 +2173,22 @@ impl Client {
                 if let Some(composer) = &mut self.field.composer {
                     let idle = composer.idle();
                     let step = composer.key(key);
+                    self.field.write(&step.commit);
+                    if !step.consumed {
+                        // Firefox drops Return if the next word begins before
+                        // the page has seen that key.
+                        let usual = self.field.patience.usual().unwrap_or_default();
+                        let now = Instant::now();
+                        let limit = if key == Key::Break {
+                            self.field.write("\n");
+                            (usual * 4).clamp(EXTRA, SLOWEST / 2)
+                        } else {
+                            EXTRA / 2
+                        };
+                        self.field.moved = Some(now + limit);
+                        self.field.asked = 0;
+                        self.field.ask = Some(now + SLOW);
+                    }
                     if step.consumed {
                         self.eaten.insert(code);
                     } else if idle {
@@ -1996,6 +2213,7 @@ impl Client {
                     && self.field.ask_text()
                 {
                     self.queue.push_front(Event::Key(time, code, down));
+                    self.field.refreshing = true;
                     self.field.waiting = Some(Instant::now() + Duration::from_millis(35));
                     // What it answers does not tell that it answers keys.
                     self.field.pace.texts += 1;
@@ -2020,8 +2238,12 @@ impl Client {
                 let last = self.field.last_key.replace(Instant::now());
                 let paused = last.map_or(true, |t| t.elapsed() >= PAUSE);
                 let rested = last.map_or(true, |t| t.elapsed() >= SLOWEST);
-                if rested && self.field.lost.take().is_some() {
-                    self.field.editor.reset();
+                if rested {
+                    // It had the time to catch up.
+                    self.field.late = false;
+                    if self.field.lost.take().is_some() {
+                        self.field.editor.reset();
+                    }
                 }
                 if (paused || self.field.unidentified() && self.field.looked.is_none())
                     && !self.field.surrounding
@@ -2078,6 +2300,13 @@ impl Client {
                     wl_proxy_marshal(self.method, 3, self.field.serial);
                     return;
                 }
+                if self.field.surrounding
+                    && matches!(key, Key::Char(_))
+                    && std::mem::take(&mut self.field.strayed)
+                {
+                    // It does not tell where the caret went.
+                    self.field.editor.reset();
+                }
                 // GTK 3 can announce both ends of a selection as two
                 // collapsed cursors. Preserve the intent of Ctrl+A and
                 // Shift+navigation until the next non-modifier key.
@@ -2087,6 +2316,7 @@ impl Client {
                 self.field.selecting = key == Key::Select;
                 let moves = !matches!(key, Key::Char(_) | Key::Backspace);
                 self.field.stale |= moves;
+                self.field.strayed |= moves && key != Key::Break;
                 let left = self.field.editor.left();
                 self.field.ended = (key == Key::Break).then(|| left.to_owned());
                 self.field.moved = moves.then(|| Instant::now() + Duration::from_millis(50));
@@ -2195,6 +2425,7 @@ impl Client {
                 self.field.asked = 0;
                 self.field.length = usize::MAX;
                 self.field.halfway = None;
+                self.field.whole = None;
                 if self.field.surrounding && matches!(key, Key::Char(_) | Key::Backspace) {
                     let now = Instant::now();
                     // Once it has to be asked, the time does not start anew.
@@ -2260,6 +2491,10 @@ impl Client {
                         after = 0;
                     }
                     self.start(bytes, after as u32, text, None);
+                    if let Some(f) = self.flight.as_mut().filter(|f| f.held) {
+                        let alone = action.count == 0 && f.after == 0 && !action.forward;
+                        f.source = alone.then_some((time, code));
+                    }
                     if action.forward {
                         if let Some(f) = &mut self.flight {
                             f.key = Some((time, code));
@@ -2298,6 +2533,11 @@ unsafe extern "C" fn pulsed(data: Obj, sync: Obj, _: u32, _: *const Message, _: 
     0
 }
 
+unsafe extern "C" fn parted(data: Obj, _: Obj, _: u32, _: *const Message, _: *const Arg) -> i32 {
+    (*data.cast::<Client>()).part();
+    0
+}
+
 unsafe extern "C" fn method(
     data: Obj,
     im: Obj,
@@ -2311,6 +2551,7 @@ unsafe extern "C" fn method(
         0 | 1 => {
             *next = Update {
                 activation: Some(event == 0),
+                left: event == 1 || next.left,
                 ..Update::default()
             }
         }
@@ -2330,7 +2571,11 @@ unsafe extern "C" fn method(
         }
         5 => {
             let refocused = next.activation.is_some();
-            if refocused {
+            if refocused && c.field.active && !c.field.pending.left {
+                // It is the same field.
+                c.settle();
+            } else if refocused {
+                c.take_back();
                 c.land();
             }
             if let Some(f) = &mut c.flight {
@@ -2345,6 +2590,9 @@ unsafe extern "C" fn method(
             if refocused {
                 c.leave(listening);
             }
+            if listening {
+                c.ending = None;
+            }
             if refocused && listening && !c.field.terminal && super::sway::in_terminal() {
                 c.field.terminal = true;
                 c.field.pace.frames = true;
@@ -2358,7 +2606,7 @@ unsafe extern "C" fn method(
                 c.settle();
             }
             if !listening {
-                if c.crossing.is_none() {
+                if c.crossing.is_none() && c.ending.is_none() {
                     c.release();
                 }
             } else if c.grab.is_null() {
@@ -2417,6 +2665,12 @@ unsafe extern "C" fn keyboard(
         }
         if fresh || changed {
             wl_proxy_marshal(c.virtual_kb, 0, u(0), file.as_raw_fd(), u(2));
+        }
+    } else if kb == c.past_grab && c.error.is_none() {
+        if event == 1 {
+            c.belated(u(1), u(2), u(3));
+        } else if event == 2 && c.grab.is_null() && !c.virtual_kb.is_null() {
+            wl_proxy_marshal(c.virtual_kb, 2, u(1), u(2), u(3), u(4));
         }
     } else if kb == c.grab && c.error.is_none() {
         match event {
@@ -2526,6 +2780,7 @@ pub(super) unsafe fn run(display: Obj, app: Option<Vec<std::ffi::OsString>>) -> 
     })();
     let c = &mut client;
     c.release();
+    c.part();
     c.drop_keyboard();
     for proxy in [c.pulse, c.method, c.manager, c.vk_manager, c.seat, reg] {
         if !proxy.is_null() {
@@ -3258,5 +3513,111 @@ mod tests {
         assert!(field.done());
         assert_eq!(field.serial, 1);
         assert!(field.waiting.is_none());
+    }
+
+    #[test]
+    fn the_same_field_can_be_announced_again() {
+        let mut field = Field {
+            pending: activation("la", true),
+            ..Field::default()
+        };
+        assert!(field.done() && !field.again);
+        // niri does so for Firefox. No field was left.
+        field.pending = activation("la", true);
+        assert!(field.done() && field.again);
+        field.pending = Update {
+            left: true,
+            ..activation("", true)
+        };
+        assert!(field.done() && !field.again);
+    }
+
+    #[test]
+    fn a_question_without_an_answer_means_an_empty_field() {
+        for (keeps_quiet, left) in [(true, ""), (false, "tin")] {
+            let mut field = Field {
+                pending: activation("tin", true),
+                surrounding: true,
+                keeps_quiet,
+                ..Field::default()
+            };
+            assert!(field.done());
+            field.surrounding = true;
+            field.refreshing = true;
+            field.waiting = Some(Instant::now() + Duration::from_millis(100));
+            assert!(field.done());
+            assert_eq!(field.editor.left(), left);
+        }
+    }
+
+    #[test]
+    fn a_slow_page_is_not_one_that_emptied_its_field() {
+        let mut field = Field {
+            pending: activation("a", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        field.surrounding = true;
+        field.editor.reset();
+        field.flying = Some(String::new());
+        for c in "xin cha".chars() {
+            field.editor.press(Key::Char(c));
+            field.flying.as_mut().unwrap().push(c);
+        }
+        field.typed = Some(Instant::now());
+        field.waiting = Some(Instant::now() + SLOWEST);
+        field.length = usize::MAX;
+        // The text from before Return, which ends like the new one.
+        field.pending.text = Some(("a".into(), 1, 1));
+        field.done();
+        assert!(field.waiting.is_some());
+        assert_eq!(field.editor.left(), "xin cha");
+        // The page shows one letter after another, and is asked meanwhile.
+        for (text, asked) in [("", 0), ("xin", 1), ("xin", 3)] {
+            field.asked = asked;
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert!(field.waiting.is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_word_waits_until_return_took_effect() {
+        let mut field = Field {
+            pending: activation("xin", true),
+            ..Field::default()
+        };
+        assert!(field.done());
+        field.composer = Some(Composer::default());
+        field.write("chào ");
+        field.write("\n");
+        // From before the space, before Return, and with both.
+        for (text, done) in [
+            ("xin chào", false),
+            ("xin chào ", false),
+            ("xin chào \n", true),
+        ] {
+            field.moved = Some(Instant::now() + SLOWEST);
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert_eq!(field.moved.is_none(), done, "{text:?}");
+        }
+        // Firefox only tells the line the caret is in.
+        field.write("em \n");
+        for (text, done) in [("em ", false), ("em \n", true)] {
+            field.moved = Some(Instant::now() + SLOWEST);
+            let at = text.len() as u32;
+            field.pending.text = Some((text.into(), at, at));
+            field.done();
+            assert_eq!(field.moved.is_none(), done, "{text:?}");
+        }
+        // A chat sends the text and empties its field.
+        field.write("em \n");
+        field.moved = Some(Instant::now() + SLOWEST);
+        field.pending.text = Some((String::new(), 0, 0));
+        field.done();
+        assert!(field.moved.is_none());
     }
 }

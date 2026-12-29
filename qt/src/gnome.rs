@@ -128,6 +128,8 @@ struct Field {
     deadline: Option<Instant>,
     /// The application has not reported the predicted text yet.
     pending: bool,
+    /// Only since a composed word was handed over: it may not say so.
+    handed: bool,
     /// The predicted text was reported, but it was the same some keys ago.
     early: bool,
     /// Everything was selected at that time. GTK 3 reports this as a caret at
@@ -147,6 +149,8 @@ struct Field {
     /// How to make up for that: what to delete on both sides, and the text.
     mend: Option<(usize, usize, String)>,
     mending: bool,
+    /// That was done, and is right once it is reported.
+    mended: bool,
     /// Whether it reports plain keys, and edits, before it is asked.
     tells: [bool; 2],
     /// The last key was an edit.
@@ -154,6 +158,9 @@ struct Field {
     /// The last edit kept the length of the text. Firefox does not notice
     /// such an edit and goes on reporting the text before it.
     even: bool,
+    /// It did so once. Such an application first tells the old text after any
+    /// key as well, so there is no use in waiting for it to tell the new one.
+    hazy: bool,
     /// Letters it has not reported yet, with no edit among them.
     flying: Option<String>,
     /// It was taken as done without a report: the old text means nothing.
@@ -319,6 +326,7 @@ impl Field {
         self.editor.reset();
         self.composer.forget();
         self.typed.clear();
+        self.handed = false;
         self.deadline = None;
         self.selecting = None;
         self.pending = false;
@@ -340,6 +348,7 @@ impl Field {
                 self.delete(count + text.chars().count(), after);
                 self.commit(&text);
                 self.last = Some(Instant::now());
+                self.mended = true;
             }
             return;
         }
@@ -350,7 +359,12 @@ impl Field {
         if self.settle || !self.pending {
             return;
         }
-        if self.early && self.asked > 3 {
+        if self.handed && self.asked > 2 {
+            // The page may have changed the text meanwhile. Leave it alone.
+            self.text = None;
+            self.handed = false;
+            self.give_up();
+        } else if self.early && self.asked > 3 {
             // Nothing else came: it skipped the texts in between.
             self.give_up();
         } else if self.heard {
@@ -367,6 +381,7 @@ impl Field {
                     self.asked = 0;
                     self.heard = false;
                     self.assumed = true;
+                    self.hazy = true;
                 }
             } else if self.asked > 10 {
                 self.give_up();
@@ -396,7 +411,7 @@ impl Field {
     /// arrives while Chromium has a report to send makes it drop the report,
     /// and it then ignores the next deletion. So let it finish.
     fn patience(&self) -> Duration {
-        if self.asked == 1 && self.tells[usize::from(self.edit)] {
+        if self.asked == 1 && !self.hazy && self.tells[usize::from(self.edit)] {
             TELLS
         } else {
             ASK * (1 << self.asked.saturating_sub(1).min(5))
@@ -428,6 +443,7 @@ impl Field {
                 .editor
                 .confirmed(&text, cursor.min(anchor), cursor.min(anchor));
         self.completion = completed;
+        self.handed = false;
         let (cursor, anchor) = if completed {
             (cursor.min(anchor), cursor.min(anchor))
         } else {
@@ -438,6 +454,9 @@ impl Field {
             self.silent = 0;
         }
         self.mending = false;
+        if known && std::mem::take(&mut self.mended) {
+            self.strikes = 0;
+        }
         if self.edit && self.ignored.is_some() {
             if self
                 .ignored
@@ -463,6 +482,13 @@ impl Field {
         let report = Some((text.clone(), cursor, anchor));
         let new = self.text != report;
         let changed = self.text.as_ref().is_some_and(|old| old.0 != text);
+        let done = cursor as usize == self.editor.left().len();
+        let skewed = self.text.is_some() && cursor == anchor && (!changed || done);
+        if self.pending && new && !known && skewed {
+            // Firefox puts the caret of the new text into an old one.
+            self.heard |= self.asked > 1;
+            return self.deadline.is_none();
+        }
         // Saying it twice does not make it later.
         self.early =
             known && self.pending && (self.early && !new || self.editor.early(&text, cursor));
@@ -536,6 +562,7 @@ impl Field {
     /// What the application last said counts, predicted or not.
     fn give_up(&mut self) {
         self.deadline = None;
+        self.mended = false;
         self.pending = false;
         self.early = false;
         self.settle = false;
@@ -805,6 +832,8 @@ impl Field {
         self.strikes = 0;
         self.mend = None;
         self.mending = false;
+        self.mended = false;
+        self.hazy = false;
         self.last = None;
         self.fresh = false;
         self.refreshing = false;
@@ -1006,6 +1035,7 @@ unsafe fn surrounding(field: &mut Field, args: P, composed: bool) -> Option<bool
     let text = text.replace('\u{a0}', " ");
     let cursor = offset(&text, cursor, field.utf16)?;
     let anchor = offset(&text, anchor, field.utf16)?;
+    let mut rest = String::new();
     if !field.surrounding {
         let again =
             |(old, at, end): &(String, u32, u32)| *old == text && *at == cursor && *end == anchor;
@@ -1014,13 +1044,23 @@ unsafe fn surrounding(field: &mut Field, args: P, composed: bool) -> Option<bool
         }
         field.left = None;
         field.surrounding = true;
-        let rest = field.composer.take();
+        rest = field.composer.take();
         if !rest.is_empty() {
             field.preedit("");
             field.commit(&rest);
         }
     }
-    Some(field.report(text, cursor, anchor))
+    if rest.is_empty() || cursor != anchor {
+        return Some(field.report(text, cursor, anchor));
+    }
+    // The next key may belong to the word that was just written.
+    let ready = field.report(text.clone(), cursor, anchor);
+    field.editor.follow(&text, cursor, &rest);
+    field.pending = true;
+    field.handed = true;
+    field.edit = false;
+    field.flying = None;
+    Some(ready)
 }
 
 /// `Err(())` keeps the call open: a queued key is answered later.
@@ -1067,6 +1107,7 @@ unsafe fn call(
                 queue: VecDeque::new(),
                 deadline: None,
                 pending: false,
+                handed: false,
                 early: false,
                 selecting: None,
                 last: None,
@@ -1077,6 +1118,8 @@ unsafe fn call(
                 strikes: 0,
                 mend: None,
                 mending: false,
+                mended: false,
+                hazy: false,
                 tells: [false; 2],
                 edit: false,
                 even: false,

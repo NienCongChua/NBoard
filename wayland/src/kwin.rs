@@ -1,6 +1,7 @@
 //! KWin translates text-input-v2/v3 to input-method-v1. Forwarded key
 //! events and text edits travel through different queues in the client.
 use super::*;
+use crate::editing::emptied;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ const FIRST_REPLY: Duration = Duration::from_millis(100);
 const EDIT_REPLY: Duration = Duration::from_millis(600);
 const REFRESH: Duration = Duration::from_millis(35);
 const ASK: Duration = Duration::from_millis(20);
+/// Firefox answers at once, but with the text from before.
+const SOON: Duration = Duration::from_millis(2);
 const ROUND: Duration = Duration::from_millis(15);
 const STABLE: Duration = Duration::from_millis(40);
 const PAUSE: Duration = Duration::from_millis(120);
@@ -109,6 +112,17 @@ pub(super) struct Queue {
     letter: Option<(Instant, char)>,
     /// Ask the application again.
     again: bool,
+    /// The report from before a shortcut. Chromium does not tell that Ctrl+L
+    /// selects the address, and says the caret is at its end.
+    shortcut: Option<(String, u32)>,
+    /// The first letter is on its way into an empty field.
+    pub(super) probing: bool,
+    /// The last key was a letter.
+    wrote: bool,
+    /// Ask at this time what became of a letter, and how often that was done.
+    /// Firefox first reports the old text with the new caret, and the new text
+    /// only to the next question.
+    ask: Option<(Instant, u32)>,
     /// Its reports were wrong or late before.
     careful: bool,
     erasure: Option<Erasure>,
@@ -232,6 +246,8 @@ impl Queue {
         self.letter = None;
         self.erased = None;
         self.again = false;
+        self.probing = false;
+        self.ask = None;
         self.erasure = None;
         self.confirmed = None;
         self.insertion = None;
@@ -293,6 +309,11 @@ impl Queue {
         true
     }
 
+    /// Whether the application did not report this text the last time.
+    pub(super) fn news(&self, text: &str) -> bool {
+        self.last.as_ref().is_some_and(|(old, _)| old != text)
+    }
+
     /// What stands before the caret and behind it, if that is certain.
     pub(super) fn report(&self) -> Option<(String, u32, u32)> {
         let (text, cursor) = self.confirmed.as_ref()?;
@@ -340,8 +361,26 @@ impl Queue {
         true
     }
 
+    /// Whether to ask what became of the last letter.
+    fn unanswered(&mut self, now: Instant) -> bool {
+        let waits = self.deadline.is_some() && !self.refreshing && self.insertion.is_none();
+        self.ask = self.ask.filter(|_| waits);
+        let Some((at, count)) = &mut self.ask else {
+            return false;
+        };
+        if now < *at || *count >= 4 {
+            return false;
+        }
+        *count += 1;
+        *at = now + ASK * *count;
+        true
+    }
+
     /// When `doubtful` or `repair` may have something to do.
     fn check(&self) -> Option<Instant> {
+        if let Some((at, _)) = self.ask.filter(|(_, count)| *count < 4) {
+            return Some(at);
+        }
         let edit = self.insertion.as_ref().filter(|i| i.can_retry)?;
         let from = if edit.reports >= 2 {
             edit.since
@@ -367,14 +406,32 @@ impl Queue {
     }
 
     pub(super) fn commit(&mut self, editor: &mut Editor) {
-        let Some((text, cursor, anchor)) = self.text.take() else {
+        let Some((mut text, mut cursor, mut anchor)) = self.text.take() else {
             return;
         };
+        if text.is_empty() && self.probing {
+            // From before that letter.
+            return;
+        }
+        self.probing = false;
+        let start = cursor.min(anchor);
+        if self.wrote && start > 0 && start < cursor.max(anchor) {
+            // A page suggests the rest of the word and selects it. What comes
+            // next replaces that, so it is as if it were not there.
+            if cursor.max(anchor) as usize == text.len() && text.is_char_boundary(start as usize) {
+                text.truncate(start as usize);
+                (cursor, anchor) = (start, start);
+            }
+        }
+        let before = self.last.take();
         self.last = (cursor == anchor).then(|| (text.clone(), cursor));
         if self.refreshing && self.search.is_some() {
             return;
         }
         if let Some(e) = &mut self.erasure {
+            if e.asked == 0 && before.is_some_and(|(old, _)| old == text) {
+                e.until = e.until.min(Instant::now() + SOON);
+            }
             e.done |= cursor == anchor && cursor as usize == e.cursor && text == e.left;
             return;
         }
@@ -393,7 +450,18 @@ impl Queue {
             }
             if !editor.confirmed(&text, cursor, anchor) {
                 // A deletion can be acknowledged before the replacement.
-                return;
+                let old = before.is_some_and(|(old, _)| old == text);
+                if let Some((at, _)) = self.ask.as_mut().filter(|ask| old && ask.1 == 0) {
+                    *at = (*at).min(Instant::now() + SOON);
+                }
+                let left = text.get(..cursor as usize).unwrap_or_default();
+                // The letter replaced all there was: Ctrl+L selects the address,
+                // and no report tells.
+                let alone = !old && left == text && text.chars().count() == 1;
+                let alone = alone && editor.left().ends_with(left);
+                if cursor != anchor || !(alone || emptied(left, editor.left())) {
+                    return;
+                }
             }
             self.echoes_edits = true;
         }
@@ -408,6 +476,9 @@ impl Queue {
             self.last_key = Some(Instant::now());
             self.refreshing = false;
             self.silent = false;
+            // Nothing is confirmed at the start of the text. Asking again
+            // for the same key would never end.
+            self.refreshed = true;
             let left = text.get(..cursor as usize).unwrap_or_default();
             if self.over(left) {
                 editor.reset();
@@ -419,6 +490,7 @@ impl Queue {
             }
         }
         self.deadline = None;
+        self.ask = None;
         self.insertion = None;
         editor.sync(&text, cursor, anchor);
         self.confirmed = (cursor > 0 && editor.confirmed(&text, cursor, anchor))
@@ -437,6 +509,10 @@ impl Queue {
                 .is_some_and(|t| now.duration_since(t) >= PAUSE);
         let unknown = self.search.is_some()
             || !std::mem::take(&mut self.refreshed) && self.confirmed.is_none();
+        if paused && !self.careful {
+            // The application has long told where the caret went.
+            self.search = None;
+        }
         if (paused || unknown) && !empty && !self.selecting && matches!(key, Key::Char(_)) {
             if paused && self.careful {
                 self.search.get_or_insert_with(Search::default);
@@ -479,10 +555,22 @@ impl Queue {
             self.confirmed = None;
         }
         self.ended = (key == Key::Break).then(|| editor.left().to_owned());
+        if matches!(key, Key::Cancel | Key::Escape) {
+            self.shortcut = self.last.clone();
+        } else if self
+            .shortcut
+            .take()
+            .is_some_and(|old| self.last == Some(old))
+        {
+            editor.reset();
+            self.confirmed = None;
+        }
         self.empty_since = None;
+        self.wrote = matches!(key, Key::Char(_));
         if !matches!(key, Key::Char(_) | Key::Backspace) {
             self.confirmed = None;
-            if self.careful {
+            let moves = matches!(key, Key::Left | Key::Right | Key::Home | Key::End);
+            if self.careful || moves {
                 self.moving();
             }
         }
@@ -494,6 +582,7 @@ impl Queue {
             };
             self.deadline = Some(now + timeout);
             self.typing = matches!(key, Key::Char(_));
+            self.ask = self.typing.then_some((now + ASK, 0));
         }
         false
     }
@@ -735,7 +824,7 @@ impl Input {
                 }
                 continue;
             }
-            if q.doubtful(now) {
+            if q.doubtful(now) || q.unanswered(now) {
                 wl_proxy_marshal(self.context, 1, self.serial, name!(""));
             }
             if self.turn.pending(now) {
@@ -1165,5 +1254,79 @@ mod tests {
         unsafe { im.close() };
         let q = im.kwin.unwrap();
         assert!(q.events.is_empty() && q.text.is_none() && q.mask.is_none());
+    }
+
+    fn said(q: &mut Queue, e: &mut Editor, text: &str, cursor: u32, anchor: u32) {
+        q.update(text, cursor, anchor);
+        q.commit(e);
+    }
+    fn typed(q: &mut Queue, e: &mut Editor, c: char) {
+        q.expect(e, Key::Char(c), Instant::now());
+        e.press(Key::Char(c));
+    }
+
+    #[test]
+    fn the_start_of_a_text_is_asked_for_once() {
+        let (mut q, mut e, now) = (Queue::default(), Editor::default(), Instant::now());
+        said(&mut q, &mut e, "là", 3, 3);
+        q.expect(&mut e, Key::Home, now);
+        q.search = None;
+        assert!(q.prepare(&mut e, Key::Char('d'), now));
+        said(&mut q, &mut e, "là", 0, 0);
+        assert!(q.confirmed.is_none());
+        assert!(!q.prepare(&mut e, Key::Char('d'), Instant::now()));
+    }
+
+    #[test]
+    fn an_old_text_is_asked_about_at_once() {
+        let (mut q, mut e, now) = (Queue::default(), Editor::default(), Instant::now());
+        said(&mut q, &mut e, "l", 1, 1);
+        typed(&mut q, &mut e, 'a');
+        assert!(!q.unanswered(now));
+        // The caret is new, the text is not.
+        said(&mut q, &mut e, "l", 2, 2);
+        assert!(q.deadline.is_some());
+        assert!(q.unanswered(Instant::now() + SOON));
+        said(&mut q, &mut e, "la", 2, 2);
+        assert!(q.deadline.is_none() && !q.unanswered(now + PAUSE));
+        assert_eq!(e.press(Key::Char('f')).text, "à");
+    }
+
+    #[test]
+    fn a_selected_suggestion_is_not_part_of_the_word() {
+        let (mut q, mut e, now) = (Queue::default(), Editor::default(), Instant::now());
+        typed(&mut q, &mut e, 't');
+        typed(&mut q, &mut e, 'a');
+        said(&mut q, &mut e, "tam giác", 9, 2);
+        assert!(q.deadline.is_none());
+        assert_eq!(q.confirmed, Some(("ta".into(), 2)));
+        // What the user selects stays selected.
+        q.expect(&mut e, Key::Left, now);
+        said(&mut q, &mut e, "tam", 3, 2);
+        assert!(q.confirmed.is_none());
+    }
+
+    #[test]
+    fn a_page_can_empty_the_field_between_two_letters() {
+        let (mut q, mut e) = (Queue::default(), Editor::default());
+        said(&mut q, &mut e, "đây ", 6, 6);
+        typed(&mut q, &mut e, 'l');
+        said(&mut q, &mut e, "l", 1, 1);
+        assert!(q.deadline.is_none());
+        assert_eq!(e.left(), "l");
+    }
+
+    #[test]
+    fn a_shortcut_ends_the_word_unless_the_text_changes() {
+        for (text, left) in [("nong", "x"), ("thêm nong", "thêm nõng")] {
+            let (mut q, mut e, now) = (Queue::default(), Editor::default(), Instant::now());
+            said(&mut q, &mut e, "nong", 4, 4);
+            q.expect(&mut e, Key::Cancel, now);
+            // Chromium says so after Ctrl+L, which selects all of it.
+            let at = text.len() as u32;
+            said(&mut q, &mut e, text, at, at);
+            typed(&mut q, &mut e, 'x');
+            assert_eq!(e.left(), left);
+        }
     }
 }

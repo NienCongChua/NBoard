@@ -435,11 +435,27 @@ const SUGGEST_PAGE: &str = r#"<!doctype html><meta charset=utf-8>
     <div id=plain contenteditable autofocus style="height:9em"></div>
     <input id=combo role=combobox aria-autocomplete=list aria-controls=list>
     <ul id=list role=listbox></ul>
+    <input id=inline><input id=secret type=password>
     <script>
     const title=s=>document.title='NBoard regression '+s;
+    secret.onfocus=()=>title('secret');
     plain.onfocus=()=>title('ready');
     combo.onfocus=()=>title('combo');
     if(document.activeElement===plain) title('ready');
+    inline.onfocus=()=>title('inline');
+    // The page writes the rest of the word itself and selects it.
+    inline.oninput=e=>{
+        const s=inline.value, all='đường Huế';
+        if(e.inputType.startsWith('insert') && s && all.startsWith(s)){
+            inline.value=all; inline.setSelectionRange(s.length,all.length);
+        }
+        title('value-'+s.replace(/[ \u00a0]/g,'_')+'!');
+        e.stopPropagation();
+    };
+    secret.oninput=e=>{
+        title('value-'+inline.value.replaceAll(' ','_')+'|'+secret.value+'!');
+        e.stopPropagation();
+    };
     document.oninput=e=>{
         const s=e.target===combo?combo.value:plain.textContent;
         title('value-'+s.replace(/[ \u00a0]/g,'_')+'!');
@@ -476,7 +492,44 @@ unsafe fn suggest_test(d: P, window: usize) {
         }
         key(d, 0xff09, false);
     }
-    println!("PASS Chromium bare contenteditable and combo box suggestions");
+    for (delay, tab) in [(40, 40), (10, 10), (0, 0)] {
+        wait_field(window, "inline");
+        for c in "dduwowngf Huees".chars() {
+            key(d, c as usize, false);
+            thread::sleep(Duration::from_millis(delay));
+        }
+        wait_value(window, "đường Huế");
+        // The first letters follow Tab before the browser has moved.
+        key(d, 0xff09, false);
+        for c in "wowsers9".chars() {
+            thread::sleep(Duration::from_millis(tab));
+            key(d, c as usize, false);
+        }
+        wait_value(window, "đường Huế|wowsers9");
+        // Both fields empty again, and back to the first.
+        for sym in ['a' as usize, 0xff08] {
+            key(d, sym, sym == 'a' as usize);
+        }
+        wait_value(window, "đường Huế|");
+        let shift = XKeysymToKeycode(d, 0xffe1);
+        XTestFakeKeyEvent(d, shift.into(), 1, 0);
+        key(d, 0xff09, false);
+        XTestFakeKeyEvent(d, shift.into(), 0, 0);
+        XSync(d, 0);
+        wait_field(window, "inline");
+        for sym in ['a' as usize, 0xff08] {
+            key(d, sym, sym == 'a' as usize);
+        }
+        wait_value(window, "");
+        thread::sleep(Duration::from_millis(300));
+        // The next round starts as this one did.
+        key(d, 0xff09, false);
+        XTestFakeKeyEvent(d, shift.into(), 1, 0);
+        key(d, 0xff09, false);
+        XTestFakeKeyEvent(d, shift.into(), 0, 0);
+        XSync(d, 0);
+    }
+    println!("PASS Chromium bare contenteditable, suggestions, and a password after Tab");
 }
 
 // Managed browsers can allow HTTP while blocking file: and data: URLs.

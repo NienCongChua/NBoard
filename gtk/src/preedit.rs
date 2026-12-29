@@ -8,9 +8,10 @@
 //! or other key, so Backspace can still reopen the word ("daauf", Space,
 //! Backspace, "d").
 //!
-//! VS Code and its variants always use the direct ATK path instead: never
-//! this preedit, even with no dedicated profile and no accessible field,
-//! unless the user explicitly forces it with NBOARD_PREEDIT=1.
+//! VS Code and its variants use the direct ATK path instead, even with no
+//! dedicated profile and no accessible field. Two things lead here: the
+//! editor itself says that it is not accessible (see `Field::mute`), or the
+//! user asks for it with NBOARD_PREEDIT=1.
 use super::*;
 use nboard::compose::{Composer, Step};
 
@@ -19,6 +20,8 @@ pub(super) struct Preedit {
     composer: RefCell<Composer>,
     // What get_preedit_string reports while the signals are emitted.
     visible: RefCell<String>,
+    // The editor of VS Code, see `Field::mute`.
+    editor: Cell<bool>,
 }
 
 impl Default for Preedit {
@@ -27,14 +30,14 @@ impl Default for Preedit {
             on: Cell::new(wanted()),
             composer: RefCell::default(),
             visible: RefCell::default(),
+            editor: Cell::default(),
         }
     }
 }
 
 /// NBOARD_PREEDIT=1 force-selects composition, even for VS Code and its
-/// variants. Otherwise this is always off for them: accessible::focused
-/// and accessible::tree_empty decide the direct-ATK vs. pass-through
-/// behavior for every other program, never this preedit path.
+/// variants. Otherwise the field decides: see accessible::focused and
+/// accessible::tree_empty, and Field::mute for those.
 pub(super) fn wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| matches!(std::env::var("NBOARD_PREEDIT").as_deref(), Ok("1")))
@@ -51,8 +54,14 @@ impl Preedit {
         self.on.set(true);
     }
 
+    pub(super) fn enable_editor(&self) {
+        self.enable();
+        self.editor.set(true);
+    }
+
     pub(super) fn new_field(&self) {
         self.forget();
+        self.editor.set(false);
         self.on.set(wanted());
     }
 
@@ -139,8 +148,31 @@ impl Preedit {
         if self.composer.borrow_mut().vim_command(key) {
             return false;
         }
-        let step = self.composer.borrow_mut().key(key);
-        self.apply(ctx, step)
+        let idle = self.composer.borrow().idle();
+        let mut step = self.composer.borrow_mut().key(key);
+        // The editor closes a bracket or a quote only if that is all of an
+        // insertion.
+        let ends = !idle && step.show.is_empty() && self.editor.get();
+        let sign = match key {
+            Key::Char(c) if ends && !c.is_alphanumeric() && step.commit.ends_with(c) => {
+                step.commit.pop()
+            }
+            _ => None,
+        };
+        let consumed = self.apply(ctx, step);
+        if let Some(sign) = sign {
+            commit_next(ctx, sign);
+        }
+        consumed
+    }
+
+    /// Whether Tab would end a word the editor has not seen yet, so that it
+    /// had no time to suggest how the word goes on.
+    pub(super) fn ends_word(&self, sym: u32, flags: u32) -> bool {
+        self.editor.get() && sym == 0xff09 && flags & 0x1c00_00cd == 0 && {
+            let word = self.visible.borrow();
+            word.ends_with(char::is_alphanumeric)
+        }
     }
 
     pub(super) unsafe fn get(&self, text: *mut Str, attrs: *mut Ptr, pos: *mut i32) {
@@ -160,6 +192,36 @@ impl Preedit {
             *pos = word.chars().count() as i32;
         }
     }
+}
+
+// Commit on its own, still before the next key.
+unsafe fn commit_next(ctx: Ptr, sign: char) {
+    extern "C" {
+        fn g_object_ref(p: Ptr) -> Ptr;
+        fn g_timeout_add_full(
+            priority: i32,
+            interval: u32,
+            tick: unsafe extern "C" fn(Ptr) -> i32,
+            data: Ptr,
+            drop: unsafe extern "C" fn(Ptr),
+        ) -> u32;
+    }
+    unsafe extern "C" fn commit(data: Ptr) -> i32 {
+        let (ctx, sign) = &*data.cast::<(Ptr, char)>();
+        if let Ok(text) = CString::new(sign.to_string()) {
+            g_signal_emit_by_name(*ctx, cstr!("commit"), text.as_ptr());
+        }
+        0
+    }
+    unsafe extern "C" fn drop(data: Ptr) {
+        extern "C" {
+            fn g_object_unref(p: Ptr);
+        }
+        let data = Box::from_raw(data.cast::<(Ptr, char)>());
+        g_object_unref(data.0);
+    }
+    let data = Box::into_raw(Box::new((g_object_ref(ctx), sign)));
+    g_timeout_add_full(-100, 0, commit, data.cast(), drop);
 }
 
 #[cfg(test)]

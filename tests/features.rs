@@ -607,3 +607,27 @@ fn tab_and_language_switch_respect_locks_and_shortcuts() {
         }
     }
 }
+
+/// Two words without a Space between them, and a key hit twice, are repaired.
+/// Neither may cost an English word that only looks like such a slip.
+#[test]
+fn slips_are_repaired_but_english_words_are_not() {
+    let slips = [
+        ("cungfbanj ", "cùng bạn "),
+        ("lucstooi ", "lúc tôi "),
+        ("lamfmootj ", "làm một "),
+        ("coongty ", "công ty "),
+    ];
+    let words = "after benefits cartoon cartoons banshee confirm confirms career \
+        therefore transfer sixteen thirteen reflex vortex software defense unfair \
+        injury inflow marquee trustee restroom letters apps llama gamma better \
+        setters keepers didn't isn't doesn't ";
+    let english: Vec<String> = words.split_whitespace().map(|w| format!("{w} ")).collect();
+    let english: Vec<_> = english.iter().map(|w| (w.as_str(), w.as_str())).collect();
+    all(&slips, Settings::default());
+    all(&english, Settings::default());
+    let typo = Settings::parse("typo = on", "");
+    all(&slips, typo.clone());
+    all(&english, typo.clone());
+    all(&[("ttieens ", "tiến "), ("vvieetj ", "việt ")], typo);
+}

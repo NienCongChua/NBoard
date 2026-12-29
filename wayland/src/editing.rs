@@ -37,6 +37,14 @@ fn suffix(left: &str) -> &str {
     &left[start..]
 }
 
+/// The page emptied the field between two of the letters typed, and only the
+/// later ones are left: all of them have arrived.
+#[allow(dead_code)]
+pub fn emptied(left: &str, typed: &str) -> bool {
+    let first = typed.chars().next();
+    !left.is_empty() && !left.starts_with(|c| Some(c) == first) && typed.ends_with(left)
+}
+
 impl Editor {
     pub fn reset(&mut self) {
         self.input.clear();
@@ -142,17 +150,26 @@ impl Editor {
         let mut ends = typed.char_indices().map(|(i, _)| i).chain([typed.len()]);
         let done = ends.rfind(|&i| left.ends_with(&typed[..i]));
         let rest = &typed[done.unwrap_or(0)..];
-        if rest.is_empty() {
+        if rest.is_empty() || emptied(left, typed) {
             return false;
         }
+        self.follow(text, cursor, rest);
+        true
+    }
+    /// These letters are on their way to the caret of this text.
+    #[allow(dead_code)]
+    pub fn follow(&mut self, text: &str, cursor: u32, rest: &str) {
+        let at = cursor as usize;
+        let (Some(left), Some(right)) = (text.get(..at), text.get(at..)) else {
+            return;
+        };
         let mut whole = left.to_owned();
         self.reset();
         for c in rest.chars() {
             whole.push(c);
             self.expected.push_back(suffix(&whole).to_owned());
         }
-        self.input.sync(&whole, &text[cursor as usize..], false);
-        true
+        self.input.sync(&whole, right, false);
     }
     /// The text known before the caret.
     #[allow(dead_code)]
@@ -618,6 +635,16 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_page_empties_a_field_between_two_letters() {
+        assert!(super::emptied("l", "đây l"));
+        assert!(super::emptied("là", "đây là"));
+        // All of it is there, or it is another text.
+        for left in ["", "đây l", "đ", "m"] {
+            assert!(!super::emptied(left, "đây l"), "{left}");
         }
     }
 }

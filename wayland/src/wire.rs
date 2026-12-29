@@ -1,7 +1,7 @@
 //! Minimal libwayland-client ABI and the v1 adapter. All proxies are
 //! owned by one connection on one thread. No global keyboard hook.
 use crate::{
-    editing::{Action, Aside, Editor},
+    editing::{emptied, Action, Aside, Editor},
     keyboard::Layout,
 };
 use nboard::compose::Composer;
@@ -269,6 +269,8 @@ mod v2;
 
 /// How long the first letter in an empty field may take to be reported.
 const PROBE: Duration = Duration::from_millis(100);
+/// Firefox may have to be asked for it.
+const PROBE_ASK: Duration = Duration::from_millis(20);
 
 struct Input {
     display: Obj,
@@ -304,6 +306,8 @@ struct Input {
     /// The first letter went straight into an empty field, to see whether the
     /// application reports it until then.
     probe: Option<(char, Instant)>,
+    /// When to ask for it.
+    probe_ask: Instant,
     probed: bool,
     /// The last words may still be converted by a report until then.
     late: Option<Instant>,
@@ -348,6 +352,7 @@ impl Input {
             composer: Composer::default(),
             composed: false,
             probe: None,
+            probe_ask: Instant::now(),
             probed: false,
             late: None,
             blind: None,
@@ -481,7 +486,11 @@ impl Input {
         let word = self.word.trim_end();
         // After a key like Left the caret is elsewhere.
         let here = left.ends_with(self.word.as_str()) || (self.moved && text.contains(word));
-        if !self.composed || (!word.is_empty() && here) {
+        // A space tells nothing by itself, but GTK does not say which text was
+        // there before the first key.
+        let news = self.kwin.as_ref().is_some_and(|q| q.news(text));
+        let space = !self.failed && !self.word.is_empty() && !left.trim().is_empty() && news;
+        if !self.composed || ((!word.is_empty() || space) && here) {
             self.reports |= !text.is_empty();
         }
     }
@@ -504,9 +513,16 @@ impl Input {
         }
         self.probed = true;
         self.composed = true;
+        // It was typed, not found there: "coffee" needs to know all the keys.
+        self.editor.reset();
+        self.editor.press(key);
         self.word = c.to_string();
         self.commit(&c.to_string());
         self.probe = Some((c, Instant::now() + PROBE));
+        self.probe_ask = Instant::now() + PROBE_ASK;
+        if let Some(q) = &mut self.kwin {
+            q.probing = true;
+        }
         true
     }
     /// Until when the next key has to wait for the first letter. Without an
@@ -514,7 +530,12 @@ impl Input {
     unsafe fn probing(&mut self, now: Instant) -> Option<Instant> {
         let (c, until) = self.probe?;
         if !self.reports && now < until {
-            return Some(until);
+            if now < self.probe_ask {
+                return Some(self.probe_ask);
+            }
+            self.probe_ask = now + PROBE_ASK;
+            self.commit("");
+            return Some(self.probe_ask.min(until));
         }
         self.probe = None;
         if self.reports {
@@ -524,7 +545,11 @@ impl Input {
             wl_proxy_marshal(self.context, 10, self.serial, 0u32, 14u32, down);
         }
         self.word.clear();
+        self.editor.reset();
         self.composed = false;
+        if let Some(q) = &mut self.kwin {
+            q.probing = false;
+        }
         // Text would overtake the key.
         Some(now + self.kwin.as_mut()?.compose_later(c, now))
     }

@@ -650,6 +650,9 @@ pub struct Pending {
     resumed: bool,
     // Since when a swallowed key has postponed this edit.
     held: Option<Instant>,
+    /// The old letters are being deleted with keys. The text comes behind.
+    /// The text goes to this position.
+    pub(super) erasing: Option<i32>,
 }
 
 // The range a commit was meant to replace, its text, and the length of the
@@ -1135,6 +1138,7 @@ impl Field {
             redo: None,
             resumed: false,
             held: None,
+            erasing: None,
         };
         if after > 0 {
             // The same acknowledgement code verifies both endpoints
@@ -1152,6 +1156,8 @@ impl Field {
             }
             p.end = to;
             p.selecting = Some(start);
+        } else if n > 0 && !p.field.selected && !p.field.unresolved && !replacing_all && p.erase(s)
+        {
         } else if n > 0 {
             p.editor_selection = EditorSelection::capture(&p.field);
             let Some(end) = p.field.select_from(start) else {
@@ -1264,8 +1270,9 @@ impl Pending {
 
     /// The page may have completed the word that was just written.
     unsafe fn notice(&self, current: &mut Field) {
+        // It may stand in for an earlier suggestion. That one starts before
+        // `end`, so the two cannot be mistaken for each other.
         let ours = self.selecting.is_none()
-            && self.selection.is_none()
             && self.batch.is_none()
             && current.target == self.field.target
             && current.selected
@@ -1405,6 +1412,7 @@ impl Pending {
 
     fn queued(&self) -> bool {
         self.redo.is_some()
+            || self.erasing.is_some()
             || self.selecting.is_some()
             || self.start < self.end
             || !self.text.is_empty()
@@ -1575,6 +1583,18 @@ impl Pending {
     unsafe fn advance(&mut self, ctx: Ptr, current: &Field) -> bool {
         self.focus_gap.set(None);
         self.silent = self.before == Some(current.shape());
+        if self.erasing.is_some() {
+            if state(ctx).erasing.get() == 0 {
+                self.erased(ctx);
+                return true;
+            }
+            if self.since.elapsed() < ERASE_LIMIT {
+                return true;
+            }
+            // The keys went to another window.
+            state(ctx).astray.set(state(ctx).erasing.take());
+            return false;
+        }
         if self.in_flight {
             // The text immediately before a commit and immediately after
             // its Backspace can be identical. Do not acknowledge the
@@ -1693,6 +1713,17 @@ impl Pending {
             if !stale && !self.confirmed(current) {
                 return self.after_clear(ctx, current);
             }
+            let next = self.start + current.caret - self.end;
+            if !stale && next < current.caret {
+                let old = (self.start, self.end);
+                (self.start, self.end) = (next, current.caret);
+                if !current.selected && self.erase(state(ctx)) {
+                    self.rebase = false;
+                    self.alternate_offset = 0;
+                    return true;
+                }
+                (self.start, self.end) = old;
+            }
             if self.field.has_class_native_edit_context()
                 && defer_edit_context_selection(
                     self.since.elapsed(),
@@ -1751,6 +1782,85 @@ impl Pending {
         }
         true
     }
+}
+
+const ERASE_LIMIT: Duration = Duration::from_millis(1000);
+
+impl Pending {
+    /// Delete the old letters with BackSpace keys. The editor of VS Code
+    /// ignores a selection made up to 100 ms after it last drew itself, but
+    /// takes keys and text strictly in their order.
+    unsafe fn erase(&mut self, s: &State) -> bool {
+        let n = usize::try_from(self.end - self.start).unwrap_or(0);
+        if n == 0 || !self.field.code_editor() || s.erasing.get() > 0 {
+            return false;
+        }
+        let Some(code) = x11::key_code(0xff08) else {
+            return false;
+        };
+        s.erasing.set(n as i32);
+        if !x11::press(&vec![(code, 0); n]) {
+            s.erasing.set(0);
+            return false;
+        }
+        self.erasing = Some(self.start);
+        self.selecting = None;
+        self.editor_commit = None;
+        self.since = Instant::now();
+        true
+    }
+
+    /// All of the old letters are gone.
+    unsafe fn erased(&mut self, ctx: Ptr) {
+        let Some(from) = self.erasing.take() else {
+            return;
+        };
+        self.end = from;
+        // Later keys can have changed letters before these.
+        if self.start < from && self.erase(state(ctx)) {
+            return;
+        }
+        if self.start < from || self.text.is_empty() {
+            self.expected.clear();
+            self.since = Instant::now();
+        } else {
+            self.write(ctx);
+        }
+    }
+}
+
+/// The last of our BackSpace keys has been passed on.
+pub(super) unsafe fn resume_erased(ctx: Ptr) {
+    unsafe extern "C" fn resume(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        if s.busy.get() {
+            return 1;
+        }
+        let Some(mut p) = s.pending.take() else {
+            return 0;
+        };
+        p.erased(ctx);
+        *s.pending.borrow_mut() = Some(p);
+        0
+    }
+    // Behind the key itself, but before the next one.
+    g_timeout_add_full(-100, 0, resume, g_object_ref(ctx), g_object_unref);
+}
+
+/// Whether old letters in the editor are still to be deleted with keys, or the
+/// text behind them has not gone out.
+pub(super) unsafe fn erasing(s: &State) -> bool {
+    s.erasing.get() > 0
+        || s.pending.borrow().as_ref().is_some_and(|p| {
+            p.erasing.is_some() || p.start < p.end && p.batch.is_none() && p.field.code_editor()
+        })
+}
+
+/// Other keys may not overtake such an edit.
+pub(super) unsafe fn behind_erasing(s: &State, sym: u32, flags: u32) -> bool {
+    !(0xffe1..=0xffee).contains(&sym)
+        && !matches!(Key::from_sym(sym, flags), Key::Char(_) | Key::Backspace)
+        && erasing(s)
 }
 
 impl Pending {
@@ -1946,6 +2056,7 @@ pub unsafe fn deleting(ctx: Ptr, s: &State) -> bool {
         redo: None,
         resumed: false,
         held: None,
+        erasing: None,
     }
     .schedule(ctx, s);
     true
@@ -2233,6 +2344,20 @@ impl Field {
                 || Self::has_class(self.obj, "native-edit-context"))
     }
 
+    /// An editor that takes keys but never tells what it holds. Without its
+    /// screen reader mode the one of VS Code is empty for everybody else, and
+    /// says so in its name.
+    pub(super) unsafe fn mute(&self) -> bool {
+        if !self.code_editor() {
+            return false;
+        }
+        let Some(name) = symbol!("atk_object_get_name", unsafe extern "C" fn(Ptr) -> Str) else {
+            return false;
+        };
+        let name = name(self.obj);
+        !name.is_null() && says_mute(&CStr::from_ptr(name).to_string_lossy())
+    }
+
     pub(super) unsafe fn has_class_native_edit_context(&self) -> bool {
         code_profile() && Self::has_class(self.obj, "native-edit-context")
     }
@@ -2280,101 +2405,190 @@ impl Field {
 
 /// Chromium moves the focus some milliseconds after Tab, and only then says
 /// so. A letter typed in between was handled in the old field, as part of a
-/// word there: a password could end up in plain sight. Such letters wait.
-#[derive(Clone, Copy)]
+/// word there: a password could end up in plain sight. The page itself takes
+/// Tab and the letters in their order, so they are passed on as they are.
+/// Once the next field shows them, they become the word they stand for.
 pub(super) struct Crossing {
     since: Instant,
     /// The old field, only to compare.
     from: Ptr,
     /// The context lost the focus and did not get it back.
     left: bool,
+    /// Letters that came before Tab could go out. They follow it at once.
+    early: String,
+    /// What was passed on since Tab.
+    keys: String,
+    /// When the next field was found. Later letters wait in `State::deferred`.
+    found: Option<Instant>,
 }
 /// Longer than any page takes that is not frozen.
 const CROSSING_LIMIT: Duration = Duration::from_millis(300);
 
 impl Crossing {
-    /// Some if the focus is where it will be: whether NBoard may write there.
-    unsafe fn landed(&self, s: &State) -> Option<bool> {
+    /// Some if the focus is where it will be, with the field if NBoard may
+    /// write there.
+    unsafe fn landed(&self, s: &State) -> Option<Option<Field>> {
         if self.left {
             // A password, or something that takes no text.
-            return Some(false);
+            return Some(None);
         }
         let field = focused(s);
-        let tab =
-            |f: &Field| f.caret > 0 && f.read(f.caret - 1, f.caret, |c| c == "\t") == Some(true);
+        let tab = |f: &Field| {
+            let start = f.caret - self.keys.chars().count() as i32;
+            start > 0 && f.read(start - 1, start, |c| c == "\t") == Some(true)
+        };
         if field.as_ref().is_some_and(|f| f.obj != self.from || tab(f)) {
-            return Some(true);
+            return Some(field);
         }
-        (self.since.elapsed() >= CROSSING_LIMIT).then_some(false)
+        (self.since.elapsed() >= CROSSING_LIMIT).then_some(field)
+    }
+    unsafe fn pass(&mut self, ctx: Ptr, more: Option<char>) {
+        self.early.extend(more);
+        let text = std::mem::take(&mut self.early);
+        self.keys.push_str(&text);
+        if let Ok(text) = CString::new(text) {
+            if !text.as_bytes().is_empty() {
+                g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+            }
+        }
     }
 }
 
 /// The context got or lost the focus. Returns whether letters are waiting.
 pub(super) fn crossed(s: &State, entered: bool) -> bool {
-    let Some(mut c) = s.crossing.get() else {
-        return false;
-    };
-    c.left = !entered;
-    s.crossing.set(Some(c));
-    true
+    let mut crossing = s.crossing.borrow_mut();
+    if let Some(c) = crossing.as_mut() {
+        c.left = !entered;
+    }
+    crossing.is_some()
 }
 
 /// Tab has just been passed on.
 pub(super) unsafe fn set_out(ctx: Ptr, s: &State) {
     unsafe extern "C" fn look(ctx: Ptr) -> i32 {
         let s = state(ctx);
-        let Some(c) = s.crossing.get() else { return 0 };
         if s.busy.replace(true) {
             return 1;
         }
-        let landed = c.landed(s);
-        if let Some(known) = landed {
-            arrive(ctx, s, known);
-        }
+        let done = advance_crossing(ctx, s);
         s.busy.set(false);
-        i32::from(landed.is_none())
+        i32::from(!done)
     }
     let waiting = s.crossing.replace(Some(Crossing {
         since: Instant::now(),
         from: s.cached.get(),
         left: false,
+        early: s.deferred.take(),
+        keys: String::new(),
+        found: None,
     }));
     if waiting.is_none() {
-        g_timeout_add_full(0, 2, look, g_object_ref(ctx), g_object_unref);
+        // Before the next event, so before the browser hears of the focus.
+        g_timeout_add_full(-100, 0, first, g_object_ref(ctx), g_object_unref);
     }
-}
-
-/// The letters go to the field that has the focus now. As they were typed if
-/// it may be for a password.
-unsafe fn arrive(ctx: Ptr, s: &State, known: bool) {
-    s.crossing.set(None);
-    if known {
-        drain_chars(ctx, s);
-    }
-    if let Ok(text) = CString::new(s.deferred.take()) {
-        if !text.as_bytes().is_empty() {
-            g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+    unsafe extern "C" fn first(ctx: Ptr) -> i32 {
+        let s = state(ctx);
+        let c = s.crossing.take();
+        if let Some(mut c) = c {
+            c.pass(ctx, None);
+            s.crossing.replace(Some(c));
+            g_timeout_add_full(0, 2, look, g_object_ref(ctx), g_object_unref);
         }
+        0
     }
 }
 
-/// A key while the focus is on its way. Returns whether it has to wait.
-pub(super) unsafe fn cross(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {
-    if (0xffe1..=0xffee).contains(&sym) {
-        return false;
-    }
-    let Some(c) = s.crossing.get() else {
+/// Returns whether the focus has arrived and the letters are taken care of.
+unsafe fn advance_crossing(ctx: Ptr, s: &State) -> bool {
+    let Some(mut c) = s.crossing.take() else {
+        return true;
+    };
+    let Some(field) = c.landed(s) else {
+        s.crossing.replace(Some(c));
         return false;
     };
-    let landed = c.landed(s);
-    if landed.is_none() {
-        if let Key::Char(c) = Key::from_sym(sym, flags) {
-            s.deferred.borrow_mut().push(c);
-            return true;
+    let Some(field) = field.filter(|_| !sensitive(ctx, nil()) && ENABLED.load(Relaxed)) else {
+        // As they were typed if it may be for a password.
+        if let Ok(text) = CString::new(s.deferred.take()) {
+            if !text.as_bytes().is_empty() {
+                g_signal_emit_by_name(ctx, cstr!("commit"), text.as_ptr());
+            }
+        }
+        return true;
+    };
+    let found = *c.found.get_or_insert_with(Instant::now);
+    if !c.keys.is_empty() && !field.shows(&c.keys) && found.elapsed() < CROSSING_LIMIT {
+        s.crossing.replace(Some(c));
+        return false;
+    }
+    if !c.keys.is_empty() && field.shows(&c.keys) && !field.code_terminal() {
+        field.retype(ctx, s, &c.keys);
+    }
+    drain_chars(ctx, s);
+    true
+}
+
+/// A key while the focus is on its way. Returns whether it is taken care of.
+pub(super) unsafe fn cross(ctx: Ptr, s: &State, sym: u32, flags: u32) -> bool {
+    if (0xffe1..=0xffee).contains(&sym) || advance_crossing(ctx, s) {
+        return false;
+    }
+    let Some(mut c) = s.crossing.take() else {
+        return false;
+    };
+    let taken = match Key::from_sym(sym, flags) {
+        Key::Char(key) if c.found.is_some() => {
+            s.deferred.borrow_mut().push(key);
+            true
+        }
+        Key::Char(key) => {
+            c.pass(ctx, Some(key));
+            true
+        }
+        Key::Backspace if s.deferred.borrow_mut().pop().is_some() => true,
+        Key::Backspace if c.found.is_none() => {
+            c.pass(ctx, None);
+            c.keys.pop();
+            s.crossing.replace(Some(c));
+            // Not a letter of the old field.
+            return false;
+        }
+        _ => {
+            c.pass(ctx, None);
+            return false;
+        }
+    };
+    s.crossing.replace(Some(c));
+    taken
+}
+
+impl Field {
+    /// These keys stand before the caret as they were typed. Write what they
+    /// would have written here.
+    unsafe fn retype(self, ctx: Ptr, s: &State, keys: &str) {
+        let mut raw = String::new();
+        let start = (self.caret - 64).max(0);
+        self.read(start, self.caret, |text| text.clone_into(&mut raw));
+        let Some(before) = raw.strip_suffix(keys) else {
+            return;
+        };
+        let mut input = nboard::Session::default();
+        input.sync(before, "", false);
+        for c in keys.chars() {
+            input.press(Key::Char(c));
+        }
+        let text = input.prefix();
+        let same = |(a, b): &(char, char)| a == b;
+        let kept = raw.chars().zip(text.chars()).take_while(same).count();
+        let (old, new) = (
+            raw.chars().count() - kept,
+            text.chars().skip(kept).collect(),
+        );
+        s.input.replace(input);
+        if old > 0 {
+            self.submit(ctx, s, old as i32, 0, new, false);
         }
     }
-    arrive(ctx, s, landed == Some(true));
-    false
 }
 
 pub unsafe fn drain_chars(ctx: Ptr, s: &State) {
@@ -2424,13 +2638,20 @@ unsafe fn suggesting(obj: Ptr) -> bool {
         && Field::attribute(obj, "autocomplete", |value| value == "list")
 }
 
+// Every translation keeps the shortcut that turns the mode on. With the mode
+// on, the name is that of the file.
+fn says_mute(name: &str) -> bool {
+    name.starts_with("The editor is not accessible at this time.")
+        || name.contains(" Shift+Alt+F") && !name.contains('/')
+}
+
 fn is_code_executable(name: &str) -> bool {
     matches!(name, "code" | "code-oss" | "code-insiders" | "codium")
 }
 
 #[path = "terminal.rs"]
 mod terminal;
-pub(super) use terminal::{code_terminal, Terminal};
+pub(super) use terminal::{code_terminal, Terminal, SUGGESTION};
 
 // A combo box with aria-activedescendant exposes focus on the selected
 // suggestion while its entry still receives the keystrokes: VS Code's

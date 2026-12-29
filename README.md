@@ -286,7 +286,9 @@ Trong thư mục mã nguồn, chạy `make vscode` sau khi đã cài NBoard. L�
 
 Bộ gõ vẫn hoạt động khi danh sách gợi ý từ (IntelliSense) đang mở. Khi VS Code khựng, chữ được giữ lại và hiện ra sau khi VS Code chạy tiếp.
 
-Trong terminal tích hợp của VS Code, chữ có thể hiện chậm hơn khi máy bận. Hãy kiểm tra dòng lệnh trước khi bấm Enter.
+Khi chưa chạy `make vscode`, VS Code không cho đọc chữ trong trình soạn thảo. NBoard soạn tạm từng từ ở đó, nên từ đang gõ có gạch chân và không sửa được dấu của từ đã gõ trước.
+
+Trong terminal tích hợp của VS Code, chữ có thể hiện chậm hơn khi máy bận. Phím Enter chờ chữ đứng trước nó được ghi xong.
 
 </details>
 
@@ -362,7 +364,7 @@ GNOME, KDE Plasma, Sway, Hyprland, niri, labwc, river và COSMIC được `nboar
 
 `nboard default` chọn **NBoard Telex (Wayland)** làm bàn phím ảo của KDE và lưu lựa chọn cũ để `nboard rollback` trả lại. Cũng có thể chọn bằng tay trong **System Settings → Virtual Keyboard**. Đăng nhập lại sau khi đổi.
 
-Ứng dụng GTK và Qt sửa chữ ngay trong ô nhập. Nếu Firefox hoặc Chromium báo chữ cho KWin quá chậm, NBoard cần soạn tạm và trình duyệt có thể tự gạch chân từ đang gõ. Trong Firefox, thêm dấu vào một từ cũ sau khi di chuyển con trỏ có thể không có tác dụng: phím dấu hiện ra như chữ thường.
+Ứng dụng GTK và Qt sửa chữ ngay trong ô nhập. Nếu Firefox hoặc Chromium báo chữ cho KWin quá chậm, NBoard cần soạn tạm và trình duyệt có thể tự gạch chân từ đang gõ. Trong Firefox, khi gõ rất nhanh (dưới 45 ms mỗi phím) ngay sau Tab, vài phím đầu ở ô mới được giữ nguyên như đã gõ, để không làm sai mật khẩu.
 
 Chromium cần được bật giao thức nhập liệu Wayland:
 
