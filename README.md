@@ -61,7 +61,7 @@ Xem [cách sửa chữ, gõ tắt, dùng Vim và chuyển bảng mã](docs/su-du
 
 ## Giới hạn đã biết
 
-- **Tên miền, email và mã nguồn** có thể bị đổi dấu. Trong bài kiểm thử trên `main`, lõi giữ được `vans.com` khi bấm Space. Trên `v0.3.2` hoặc khi soạn tạm, kết quả vẫn có thể là `ván.com`. Tắt chuyển đổi trước khi gõ chuỗi cần giữ nguyên. [Xem các trường hợp đã thử](docs/doi-chieu.md#tên-miền-và-email).
+- **Tên miền, email và mã nguồn** có thể bị đổi dấu. Từ `v0.3.3`, lõi giữ nguyên `vans.com` khi bấm Space với thiết lập mặc định. Khi soạn tạm, kết quả vẫn có thể là `ván.com`. Tắt chuyển đổi trước khi gõ chuỗi cần giữ nguyên. [Xem các trường hợp đã thử](docs/doi-chieu.md#tên-miền-và-email).
 - **Sửa từ cũ** cần ứng dụng báo đúng văn bản và vị trí con trỏ. Khi soạn tạm, từ có thể bị gạch chân và không sửa lại được sau khi đã ghi. [Firefox Snap và Flatpak trên X11, GTK 4 Snap và Qt cũ](docs/tuong-thich.md#flatpak-và-snap) còn hạn chế.
 - **Mật khẩu** có thể không được nhận diện qua XIM hoặc trong terminal. Tránh nhập bí mật qua XIM. Tắt chuyển đổi trước khi nhập mật khẩu trong terminal.
 - **Khi trang web hoặc KWin bị treo**, phím sau Tab có thể mất hoặc đảo thứ tự. Khi [Chromium hoặc VS Code](docs/tuong-thich.md#chromium-và-electron) không phản hồi, NBoard có thể bỏ phần chữ chưa được xác nhận. Thời gian chờ với phím đang xếp hàng là 4 giây.

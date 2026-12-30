@@ -1,54 +1,38 @@
-## Cài đặt
+## Điểm mới trong NBoard 0.3.3
 
-Chạy lệnh sau bằng tài khoản thường, không dùng sudo. Lệnh cũng nâng cấp từ bản cũ.
+- **Gõ tiếng Việt xen tiếng Anh** ít bị tách nhầm các từ như `after`, `server` và `cartoon`. Khi thiếu khoảng trắng, gõ `tooiyeeu` rồi nhấn Space có thể cho “tôi yêu”.
+- **Tên miền, tên tệp và mã nguồn** được nhận diện tốt hơn khi sửa trực tiếp. Với thiết lập mặc định, lõi giữ nguyên `vans.com`, `vans.txt` và `vans_count` khi nhấn Space.
+- **Sửa phím gõ lặp** bằng tùy chọn `typo`. Chạy `~/.local/bin/nboard set typo on` để thử gõ `ttieens` thành “tiến”. Tùy chọn này mặc định tắt.
+
+## Lỗi đã sửa
+
+- **Chromium** xử lý các phím sau Tab theo thứ tự và chờ ghi chữ trước khi gửi Enter. NBoard cũng xử lý tốt hơn các gợi ý liên tiếp của trang web.
+- **Firefox trên Wayland** giảm lỗi sửa nhầm vị trí khi con trỏ nằm trong văn bản cũ trên GNOME và KDE Plasma. Trên Sway và niri, NBoard giữ thứ tự Enter và từ tiếp theo khi trang phản hồi chậm.
+- **Ô mật khẩu trên Wayland** nhận nguyên phím đầu tiên khi gõ nhanh ngay sau Tab trong các trường hợp NBoard nhận diện được ô.
+- **VS Code** chuyển sang soạn tạm khi trình soạn thảo không báo lại văn bản. Trong terminal, NBoard chờ ứng dụng đọc chữ trước khi gửi Enter để giảm nguy cơ chạy lệnh thiếu ký tự.
+
+## Cài đặt hoặc nâng cấp
+
+Chạy bằng tài khoản thường trên Linux, không dùng `sudo`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/NienCongChua/NBoard/main/install.sh | sh
 ```
 
-GNOME (Wayland) gõ được ngay. KDE Plasma và X11 cần đăng xuất rồi đăng nhập lại.
-
-## Gói trong bản này
+Trên KDE Plasma và X11, đăng xuất rồi đăng nhập lại. Trên GNOME Wayland, có thể gõ ngay nếu dịch vụ khởi động thành công.
 
 | Gói | Dành cho |
 | --- | --- |
-| `nboard-0.3.2-x86_64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho x86-64 có glibc 2.34 trở lên (Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 và mới hơn) |
-| `nboard-0.3.2-aarch64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho ARM64, cùng yêu cầu glibc |
-| `nboard-0.3.2-*-linux-musl.tar.gz` | Bộ gõ đầy đủ cho Alpine và hệ dùng musl, x86-64 và ARM64 |
-| `nboard-0.3.2-*-cli.tar.gz` | Chương trình chuyển văn bản dòng lệnh, dựng tĩnh cho x86-64, i686, ARM64 và ARMv7 |
-| `SHA256SUMS` | Mã kiểm tra SHA-256 của các gói |
-
-## Điểm mới
-
-- **Email:** gõ `vans@example.com` không còn thành `ván@example.com`.
-- **Địa danh Tây Nguyên:** gõ được Đắk Lắk, Đắk Nông, Đak Đoa.
-- **Sway, Hyprland, niri và labwc:** NBoard nhận ra ô mật khẩu và sửa được từ cũ trong Chromium và ứng dụng GTK đời cũ (như của Ubuntu 22.04). Khi máy thiếu dịch vụ trợ năng AT-SPI, NBoard có dịch vụ dự phòng.
-- **Ứng dụng GTK đời cũ tắt trợ năng:** gõ được tiếng Việt trên Hyprland và niri. Trên Sway, ứng dụng Flatpak loại này gõ được từ lần mở sau.
-- **Sửa dấu ở giữa từ:** đúng cả khi dấu nằm sau con trỏ, và với chữ có dấu rời (NFD).
-- **Phím tắt:** chỉ Ctrl+Space bật tắt bộ gõ, Ctrl+Super+Space được để lại cho màn hình nền.
-- **Bàn phím số** gõ được dấu VNI, chữ đang soạn tạm không còn gạch chân ở nơi ứng dụng cho phép.
-- **Chuyển bảng mã** nhanh hơn nhiều, và phần lõi xử lý mỗi phím nhanh khoảng gấp đôi.
-
-## Lỗi đã sửa
-
-- **KDE Plasma:** ô mật khẩu giữ đủ phím ngay sau Tab, từ mới sau Enter không dính vào từ trước, và gõ đúng ngay sau Ctrl+A hoặc Backspace khi máy bận.
-- **VS Code:** không chạy lệnh thiếu chữ cuối khi terminal bị đứng, và vẫn sửa được chữ sai chỗ sau Ctrl+S.
-- **Tab** kết thúc từ đúng cả khi bật Caps Lock, Num Lock hoặc dùng bố cục bàn phím thứ hai.
-- **GTK trước 3.24.36 và 4.10 trên Hyprland, niri:** không còn mất chữ "đ" khi sửa dấu.
-- **Tệp cài đặt và gõ tắt** giữ quyền riêng tư sau khi lưu.
-
-## Đã thử
-
-Tự động trên Debian 12 và 13, Ubuntu 22.04, 24.04 và 26.04, Fedora, Arch, openSUSE Tumbleweed và Alpine, cùng Debian và Alpine trên ARM64. Các bộ thử giao diện gồm X11, GNOME, KDE Plasma, Sway và niri.
-
-Thử thêm bằng tay: foot, Alacritty và Kitty trên Hyprland (máy ảo) và niri, ứng dụng Flatpak dùng nền GNOME 40, 41 và 42.
+| `nboard-0.3.3-x86_64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho x86-64 với glibc 2.34 trở lên |
+| `nboard-0.3.3-aarch64-linux-gnu.tar.gz` | Bộ gõ đầy đủ cho ARM64, cùng yêu cầu glibc |
+| `nboard-0.3.3-*-linux-musl.tar.gz` | Bộ gõ đầy đủ cho Alpine và hệ dùng musl trên x86-64 và ARM64 |
+| `nboard-0.3.3-*-cli.tar.gz` | Công cụ chuyển văn bản dòng lệnh cho x86-64, i686, ARM64 và ARMv7 |
+| `SHA256SUMS` | Mã kiểm tra SHA-256 của tám gói |
 
 ## Giới hạn đã biết
 
-- Mọi phép thử chạy trên màn hình ảo, chưa có GPU thật.
-- Tên trần trùng với cách gõ Telex, như `vans.com`, `vans.txt` hoặc `vans_count`, vẫn được hiểu là tiếng Việt. Trong Chromium và trên KDE Plasma, phần trước dấu chấm của email như `ddawng.nhaapj@` vẫn giữ dấu. Tắt bộ gõ bằng Ctrl+Space khi gõ chúng.
-- Trên Sway và labwc, ứng dụng GTK đời cũ tắt trợ năng cần Ctrl+Shift+Space để gõ tiếng Việt.
-- Terminal của VS Code có thể sai chữ khi máy quá tải (sáu cửa sổ VS Code cùng lúc trên bốn nhân, không GPU).
-- Trên X11, ứng dụng GTK 4 bản Snap và ứng dụng Snap dựng bằng Qt 5 đời cũ (như FeatherPad) chưa gõ được tiếng Việt.
-- Trên X11, Firefox bản Snap và Flatpak chưa sửa được dấu của từ đã gõ xong.
-- KDE Plasma khi trình quản lý cửa sổ gần như đứng hẳn: vài phím gõ ngay sau Tab có thể bị đảo thứ tự hoặc mất.
+- Khi soạn tạm, `vans.com` vẫn có thể thành `ván.com`. Nhấn Ctrl+Space để tắt chuyển đổi trước khi gõ chuỗi cần giữ nguyên.
+- Khi trang web hoặc KWin bị treo, phím sau Tab vẫn có thể mất hoặc đảo thứ tự. Chromium và VS Code có thể mất chữ chưa được xác nhận khi quá tải.
+- XIM và terminal có thể không báo ô mật khẩu. Tránh nhập bí mật qua XIM và tắt chuyển đổi trước khi gõ mật khẩu trong terminal.
+
+Xem [hướng dẫn sử dụng](https://github.com/NienCongChua/NBoard/blob/v0.3.3/docs/su-dung.md), [khả năng tương thích](https://github.com/NienCongChua/NBoard/blob/v0.3.3/docs/tuong-thich.md) và [toàn bộ thay đổi từ v0.3.2](https://github.com/NienCongChua/NBoard/compare/v0.3.2...v0.3.3).
